@@ -1,4 +1,11 @@
+// src/edvin.dva - Public entry point for Edvin web server package.
+
+#use "ring_buf"
+#use "http"
+#use "parser"
+#use "serializer"
+
 #public
 
-hello: () => String
-hello = !=> "Hello from edvin!"
+version: () => String
+version = !=> "0.1.0"

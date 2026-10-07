@@ -1,0 +1,517 @@
+// src/parser.dva - Incremental HTTP/1.1 request head, body, and trailer parser.
+
+#use libc
+#use str
+#use "ring_buf"
+#use "http"
+
+#public
+
+#type ParserPhase <
+   ReqLine,
+   Headers,
+   BodyIdentity,
+   BodyChunkHeader,
+   BodyChunkData,
+   BodyChunkCrLf,
+   Trailers,
+   Completed,
+   Failed
+>
+
+#type ParserLimits: (
+   max_req_line: Int,
+   max_headers_size: Int,
+   max_headers_count: Int,
+   max_body_size: Int
+)
+
+default_limits: () => ParserLimits
+default_limits = !=> (8192, 32768, 100, 16777216)
+
+#type Parser: (
+   phase: ParserPhase,
+   limits: ParserLimits,
+   head: http::RequestHead,
+   bytes_scanned: Int,
+   headers_start: Int,
+   body_remaining: Int,
+   body_consumed: Int,
+   chunk_size: Int,
+   chunk_remaining: Int
+)
+
+new_parser: ParserLimits => Parser
+new_parser = lim =>
+   empty_head = (
+      http::Method(Get),
+      "",
+      "",
+      "",
+      http::Version(Http11),
+      http::HeaderSpans(),
+      -1,
+      <->,
+      <+>
+   )
+   (
+      ParserPhase(ReqLine),
+      lim,
+      empty_head,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+   )
+
+reset_for_next: Parser => ()
+reset_for_next = p =>
+   empty_head = (
+      http::Method(Get),
+      "",
+      "",
+      "",
+      http::Version(Http11),
+      http::HeaderSpans(),
+      -1,
+      <->,
+      <+>
+   )
+   p.phase = ParserPhase(ReqLine)
+   p.head = empty_head
+   p.bytes_scanned = 0
+   p.headers_start = 0
+   p.body_remaining = 0
+   p.body_consumed = 0
+   p.chunk_size = 0
+   p.chunk_remaining = 0
+
+// Finds index of next newline '\n' in rb starting at logical offset `from`.
+// Returns <+ pos +> or <-->.
+find_newline: ring_buf::RingBuf, Int => < Int | >
+find_newline = rb, from =>
+   cnt = ring_buf::count(rb)
+   hit' = <-->
+   from..cnt @ i =>
+      b = ring_buf::peek(rb, i)
+      b | val =>
+         val == 10
+            |
+               hit' = <+ i +>
+               -->
+   hit'
+
+// Incremental parsing step over ring buffer `rb`.
+step: Parser, ring_buf::RingBuf => http::ParseOutcome
+step = p, rb =>
+   p.phase
+      [ReqLine] step_req_line(p, rb)
+      [Headers] step_headers(p, rb)
+      [BodyIdentity] step_body_identity(p, rb)
+      [BodyChunkHeader] step_chunk_header(p, rb)
+      [BodyChunkData] step_chunk_data(p, rb)
+      [BodyChunkCrLf] step_chunk_crlf(p, rb)
+      [Trailers] step_trailers(p, rb)
+      [Completed] http::ParseOutcome(EndOfBody)
+      | http::ParseOutcome(Error, (400, "Parser is in failed state"))
+
+step_req_line: Parser, ring_buf::RingBuf => http::ParseOutcome
+step_req_line = p, rb =>
+   nl_opt = find_newline(rb, p.bytes_scanned)
+   nl_opt
+      | nl_pos =>
+         line_len = nl_pos
+         line_len > p.limits.max_req_line
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (414, "Request-URI Too Long"))
+
+         // Strip trailing \r if present
+         end_pos' = nl_pos
+         end_pos' > 0
+            |
+               prev = ring_buf::peek(rb, end_pos' - 1)
+               prev | pv =>
+                  pv == 13 | end_pos' = end_pos' - 1
+
+         line_str = ring_buf::extract_string(rb, 0, end_pos')
+         // Parse method, target, version separated by single spaces
+         sp1' = -1
+         sp2' = -1
+         llen = ?line_str
+         llen @ i =>
+            line_str(i) == ' '
+               |
+                  sp1' < 0
+                     | sp1' = i
+                     | sp2' < 0
+                        | sp2' = i
+                        | -->
+
+         sp1' !> 0 || sp2' !> sp1'
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (400, "Malformed Request Line"))
+
+         m_str = line_str(0..sp1')
+         target_str = line_str((sp1' + 1)..sp2')
+         ver_str = line_str((sp2' + 1)..)
+
+         method = http::str_to_method(m_str)
+         ver = ver_str
+            ["HTTP/1.1"] http::Version(Http11)
+            ["HTTP/1.0"] http::Version(Http10)
+            | http::Version(Unknown)
+
+         ver [Unknown]
+            p.phase = ParserPhase(Failed)
+            --| http::ParseOutcome(Error, (505, "HTTP Version Not Supported"))
+
+         // Split target into path and query
+         q_pos' = -1
+         tlen = ?target_str
+         tlen @ i =>
+            target_str(i) == '?' | (q_pos' = i; -->)
+
+         path = q_pos' < 0 | target_str | target_str(0..q_pos')
+         query = q_pos' < 0 | "" | target_str((q_pos' + 1)..)
+
+         p.head.method = method
+         p.head.raw_target = target_str
+         p.head.path = path
+         p.head.query = query
+         p.head.version = ver
+         p.head.headers = http::HeaderSpans()
+
+         // Advance bytes_scanned past newline
+         p.bytes_scanned = nl_pos + 1
+         p.headers_start = p.bytes_scanned
+         p.phase = ParserPhase(Headers)
+         step_headers(p, rb)
+      |
+         ring_buf::count(rb) > p.limits.max_req_line
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (414, "Request-URI Too Long"))
+         http::ParseOutcome(NeedMore)
+
+step_headers: Parser, ring_buf::RingBuf => http::ParseOutcome
+step_headers = p, rb =>
+   res' = http::ParseOutcome(NeedMore)
+   0.. @
+      nl_opt = find_newline(rb, p.bytes_scanned)
+      nl_opt
+         | nl_pos =>
+            line_start = p.bytes_scanned
+            line_len = nl_pos - line_start
+
+            // Check aggregate headers size
+            (nl_pos - p.headers_start) > p.limits.max_headers_size
+               |
+                  p.phase = ParserPhase(Failed)
+                  res' = http::ParseOutcome(Error, (431, "Request Header Fields Too Large"))
+                  -->
+
+            // Check if empty line (end of headers)
+            prev_cr = ring_buf::peek(rb, line_start) | v => v == 13 | <->
+            is_empty = line_len == 0 || (line_len == 1 && prev_cr)
+            is_empty
+               |
+                  // Advance past newline
+                  p.bytes_scanned = nl_pos + 1
+                  res' = finish_headers(p, rb)
+                  -->
+               |
+                  // Parse single header line: Name: Value
+                  err_opt = parse_header_line(p, rb, line_start, nl_pos)
+                  err_opt
+                     | err =>
+                        p.phase = ParserPhase(Failed)
+                        res' = http::ParseOutcome(Error, err)
+                        -->
+                     |
+                        p.bytes_scanned = nl_pos + 1
+         |
+            // No newline yet
+            (ring_buf::count(rb) - p.headers_start) > p.limits.max_headers_size
+               |
+                  p.phase = ParserPhase(Failed)
+                  res' = http::ParseOutcome(Error, (431, "Request Header Fields Too Large"))
+                  -->
+            res' = http::ParseOutcome(NeedMore)
+            -->
+   res'
+
+parse_header_line: Parser, ring_buf::RingBuf, Int, Int => < (Int, String) | >
+parse_header_line = p, rb, start_pos, end_pos =>
+   ?p.head.headers !< p.limits.max_headers_count
+      | --| <+ (431, "Too Many Header Fields") +>
+
+   // Strip trailing \r
+   val_end' = end_pos
+   val_end' > start_pos
+      |
+         pv = ring_buf::peek(rb, val_end' - 1)
+         pv | v =>
+            v == 13 | val_end' = val_end' - 1
+
+   // Find colon ':'
+   colon' = -1
+   start_pos..val_end' @ i =>
+      b = ring_buf::peek(rb, i)
+      b | val =>
+         val == 58 | (colon' = i; -->)
+
+   colon' < 0 | --| <+ (400, "Header line missing colon") +>
+   name_len = colon' - start_pos
+   name_len == 0 | --| <+ (400, "Empty header name") +>
+
+   // Reject space in header name per RFC 9112 §5.1
+   start_pos..colon' @ i =>
+      b = ring_buf::peek(rb, i)
+      b | val =>
+         (val == 32 || val == 9) | --| <+ (400, "Whitespace in header name") +>
+
+   // Trim leading whitespace from value
+   val_start' = colon' + 1
+   0.. @
+      val_start' !< val_end' | -->
+      b = ring_buf::peek(rb, val_start')
+      val = b | v => v | -1
+      (val == 32 || val == 9) | val_start' = val_start' + 1 | -->
+
+   // Trim trailing whitespace from value
+   0.. @
+      val_end' !> val_start' | -->
+      b = ring_buf::peek(rb, val_end' - 1)
+      val = b | v => v | -1
+      (val == 32 || val == 9) | val_end' = val_end' - 1 | -->
+
+   val_len = val_end' - val_start'
+   val_len < 0 | val_len = 0
+
+   span = (start_pos, name_len, val_start', val_len)
+   p.head.headers += span
+   <-->
+
+finish_headers: Parser, ring_buf::RingBuf => http::ParseOutcome
+finish_headers = p, rb =>
+   // Validate framing: Content-Length and Transfer-Encoding
+   te_opt = http::get_header(rb, p.head.headers, "transfer-encoding")
+   cl_opt = http::get_header(rb, p.head.headers, "content-length")
+
+   has_te = <>(te_opt)
+   has_cl = <>(cl_opt)
+
+   has_te && has_cl
+      |
+         p.phase = ParserPhase(Failed)
+         --| http::ParseOutcome(Error, (400, "Conflicting Content-Length and Transfer-Encoding"))
+
+   has_te
+      |
+         te_val = te_opt | s => s | ""
+         is_ch = str::cmp(te_val, "chunked") == 0
+         !is_ch
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (501, "Unsupported Transfer-Encoding"))
+         p.head.is_chunked = <+>
+         p.head.content_length = -1
+         p.phase = ParserPhase(BodyChunkHeader)
+
+   !has_te && has_cl
+      |
+         cl_val = cl_opt | s => s | ""
+         parsed = parse_positive_int(cl_val)
+         parsed
+            | cl_int =>
+               cl_int > p.limits.max_body_size
+                  |
+                     p.phase = ParserPhase(Failed)
+                     --| http::ParseOutcome(Error, (413, "Payload Too Large"))
+               p.head.content_length = cl_int
+               p.head.is_chunked = <->
+               p.body_remaining = cl_int
+               cl_int > 0
+                  | p.phase = ParserPhase(BodyIdentity)
+                  | p.phase = ParserPhase(Completed)
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (400, "Invalid Content-Length"))
+
+   !has_te && !has_cl
+      |
+         p.head.content_length = 0
+         p.head.is_chunked = <->
+         p.phase = ParserPhase(Completed)
+
+   is_http11' = <->
+   p.head.version [Http11] is_http11' = <+>
+   is_ka' = is_http11'
+   conn_opt = http::get_header(rb, p.head.headers, "connection")
+   conn_val = conn_opt | cv => cv | ""
+   ?conn_val > 0
+      | is_ka' = is_http11' | conn_val != "close" | conn_val == "keep-alive"
+   p.head.is_keep_alive = is_ka'
+
+   http::ParseOutcome(HeadReady, p.head)
+
+parse_positive_int: String => < Int | >
+parse_positive_int = s =>
+   slen = ?s
+   slen == 0 | --| <-->
+   val' = 0
+   slen @ i =>
+      c = s(i)
+      !str::is_digit(c) | --| <-->
+      val' = val' * 10 + (c - '0')
+   <+ val' +>
+
+step_body_identity: Parser, ring_buf::RingBuf => http::ParseOutcome
+step_body_identity = p, rb =>
+   p.body_remaining == 0
+      |
+         p.phase = ParserPhase(Completed)
+         --| http::ParseOutcome(EndOfBody)
+
+   avail = ring_buf::count(rb) - p.bytes_scanned
+   avail !> 0 | --| http::ParseOutcome(NeedMore)
+
+   take = avail < p.body_remaining | avail | p.body_remaining
+   chunk_start = p.bytes_scanned
+   p.body_remaining = p.body_remaining - take
+   p.body_consumed = p.body_consumed + take
+   p.bytes_scanned = p.bytes_scanned + take
+
+   p.body_remaining == 0 | p.phase = ParserPhase(Completed)
+
+   http::ParseOutcome(BodyChunk, (chunk_start, take))
+
+step_chunk_header: Parser, ring_buf::RingBuf => http::ParseOutcome
+step_chunk_header = p, rb =>
+   nl_opt = find_newline(rb, p.bytes_scanned)
+   nl_opt
+      | nl_pos =>
+         line_end' = nl_pos
+         line_end' > p.bytes_scanned
+            |
+               pv = ring_buf::peek(rb, line_end' - 1)
+               pv | v =>
+                  v == 13 | line_end' = line_end' - 1
+
+         line_str = ring_buf::extract_string(rb, p.bytes_scanned, line_end' - p.bytes_scanned)
+         // Cut off chunk extensions after ';'
+         semi' = -1
+         llen = ?line_str
+         llen @ i =>
+            line_str(i) == ';' | (semi' = i; -->)
+
+         hex_str = semi' < 0 | line_str | line_str(0..semi')
+         csize_opt = parse_hex_chunk_size(hex_str)
+         csize_opt
+            | csz =>
+               p.body_consumed + csz > p.limits.max_body_size
+                  |
+                     p.phase = ParserPhase(Failed)
+                     --| http::ParseOutcome(Error, (413, "Payload Too Large"))
+
+               p.bytes_scanned = nl_pos + 1
+               csz == 0
+                  |
+                     // Last chunk
+                     p.phase = ParserPhase(Trailers)
+                     step_trailers(p, rb)
+                  |
+                     p.chunk_size = csz
+                     p.chunk_remaining = csz
+                     p.phase = ParserPhase(BodyChunkData)
+                     step_chunk_data(p, rb)
+            |
+               p.phase = ParserPhase(Failed)
+               http::ParseOutcome(Error, (400, "Invalid Chunk Header"))
+      |
+         (ring_buf::count(rb) - p.bytes_scanned) > 256
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (400, "Chunk Header Too Long"))
+         http::ParseOutcome(NeedMore)
+
+parse_hex_chunk_size: String => < Int | >
+parse_hex_chunk_size = s =>
+   slen = ?s
+   slen == 0 | --| <-->
+   val' = 0
+   slen @ i =>
+      c = s(i)
+      !str::is_hex(c) | --| <-->
+      d = str::is_digit(c)
+         | c - '0'
+         | c !< 'A' && c !> 'F'
+            | c - 'A' + 10
+            | c - 'a' + 10
+      val' = (val' .<. 4) + d
+   <+ val' +>
+
+step_chunk_data: Parser, ring_buf::RingBuf => http::ParseOutcome
+step_chunk_data = p, rb =>
+   avail = ring_buf::count(rb) - p.bytes_scanned
+   avail !> 0 | --| http::ParseOutcome(NeedMore)
+
+   take = avail < p.chunk_remaining | avail | p.chunk_remaining
+   chunk_start = p.bytes_scanned
+   p.chunk_remaining = p.chunk_remaining - take
+   p.body_consumed = p.body_consumed + take
+   p.bytes_scanned = p.bytes_scanned + take
+
+   p.chunk_remaining == 0 | p.phase = ParserPhase(BodyChunkCrLf)
+
+   http::ParseOutcome(BodyChunk, (chunk_start, take))
+
+step_chunk_crlf: Parser, ring_buf::RingBuf => http::ParseOutcome
+step_chunk_crlf = p, rb =>
+   nl_opt = find_newline(rb, p.bytes_scanned)
+   nl_opt
+      | nl_pos =>
+         p.bytes_scanned = nl_pos + 1
+         p.phase = ParserPhase(BodyChunkHeader)
+         step_chunk_header(p, rb)
+      |
+         (ring_buf::count(rb) - p.bytes_scanned) > 4
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (400, "Missing Chunk CRLF"))
+         http::ParseOutcome(NeedMore)
+
+step_trailers: Parser, ring_buf::RingBuf => http::ParseOutcome
+step_trailers = p, rb =>
+   res' = http::ParseOutcome(NeedMore)
+   0.. @
+      nl_opt = find_newline(rb, p.bytes_scanned)
+      nl_opt
+         | nl_pos =>
+            line_start = p.bytes_scanned
+            line_len = nl_pos - line_start
+            prev_cr = ring_buf::peek(rb, line_start) | v => v == 13 | <->
+            is_empty = line_len == 0 || (line_len == 1 && prev_cr)
+            p.bytes_scanned = nl_pos + 1
+            is_empty
+               |
+                  p.phase = ParserPhase(Completed)
+                  res' = http::ParseOutcome(EndOfBody)
+                  -->
+               |
+                  // Ignore trailer headers for v1
+                  --^
+         |
+            res' = http::ParseOutcome(NeedMore)
+            -->
+   res'
+
+// Advances ring buffer past the entire parsed request and resets parser state.
+consume_request: Parser, ring_buf::RingBuf => ()
+consume_request = p, rb =>
+   ring_buf::advance(rb, p.bytes_scanned)
+   reset_for_next(p)

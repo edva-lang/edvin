@@ -1,0 +1,191 @@
+// src/http.dva - Protocol types, header spans, and HTTP message models.
+
+#use str
+#use "ring_buf"
+
+#public
+
+#type Method <
+   Get,
+   Head,
+   Post,
+   Put,
+   Delete,
+   Options,
+   Patch,
+   Custom(String)
+>
+
+#type Version <
+   Http10,
+   Http11,
+   Unknown
+>
+
+#type HeaderSpan: (
+   name_start: Int,
+   name_len: Int,
+   val_start: Int,
+   val_len: Int
+)
+
+#type HeaderSpans (HeaderSpan){}
+
+#type RequestHead: (
+   method: Method,
+   raw_target: String,
+   path: String,
+   query: String,
+   version: Version,
+   headers: HeaderSpans,
+   content_length: Int,
+   is_chunked: <>,
+   is_keep_alive: <>
+)
+
+#type Header: (
+   name: String,
+   value: String
+)
+
+#type Headers (Header){}
+
+#type FilePayload: (
+   path: String,
+   offset: Int,
+   len: Int
+)
+
+#type ResponseBody <
+   Empty,
+   Bytes(String),
+   Stream,
+   File(FilePayload)
+>
+
+#type Response: (
+   status: Int,
+   headers: Headers,
+   body: ResponseBody
+)
+
+#type ChunkPayload: (
+   offset: Int,
+   len: Int
+)
+
+#type ErrorPayload: (
+   status: Int,
+   msg: String
+)
+
+#type ParseOutcome <
+   NeedMore,
+   HeadReady(RequestHead),
+   BodyChunk(ChunkPayload),
+   EndOfBody,
+   Error(ErrorPayload)
+>
+
+method_to_str: Method => String
+method_to_str = m =>
+   m
+      [Get] "GET"
+      [Head] "HEAD"
+      [Post] "POST"
+      [Put] "PUT"
+      [Delete] "DELETE"
+      [Options] "OPTIONS"
+      [Patch] "PATCH"
+      [Custom s] s
+      | "UNKNOWN"
+
+str_to_method: String => Method
+str_to_method = s =>
+   s
+      ["GET"] Method(Get)
+      ["HEAD"] Method(Head)
+      ["POST"] Method(Post)
+      ["PUT"] Method(Put)
+      ["DELETE"] Method(Delete)
+      ["OPTIONS"] Method(Options)
+      ["PATCH"] Method(Patch)
+      | Method(Custom, s)
+
+version_to_str: Version => String
+version_to_str = v =>
+   v
+      [Http11] "HTTP/1.1"
+      [Http10] "HTTP/1.0"
+      | "HTTP/1.1"
+
+status_reason: Int => String
+status_reason = code =>
+   code
+      [200] "OK"
+      [201] "Created"
+      [204] "No Content"
+      [206] "Partial Content"
+      [301] "Moved Permanently"
+      [302] "Found"
+      [304] "Not Modified"
+      [400] "Bad Request"
+      [403] "Forbidden"
+      [404] "Not Found"
+      [405] "Method Not Allowed"
+      [408] "Request Timeout"
+      [411] "Length Required"
+      [413] "Payload Too Large"
+      [414] "URI Too Long"
+      [416] "Range Not Satisfiable"
+      [431] "Request Header Fields Too Large"
+      [500] "Internal Server Error"
+      [501] "Not Implemented"
+      [502] "Bad Gateway"
+      [503] "Service Unavailable"
+      [504] "Gateway Timeout"
+      [505] "HTTP Version Not Supported"
+      | "Unknown"
+
+// Case-insensitive header value lookup from HeaderSpans against RingBuf.
+get_header: ring_buf::RingBuf, HeaderSpans, String => < String | >
+get_header = rb, spans, name =>
+   tlen = ?name
+   num_spans = ?spans
+   hit' = <-->
+   num_spans @ i =>
+      sp = spans(i)!!
+      sp.name_len == tlen
+         |
+            match = ring_buf::match_case_insensitive(rb, sp.name_start, name)
+            match
+               |
+                  val = ring_buf::extract_string(rb, sp.val_start, sp.val_len)
+                  hit' = <+ val +>
+                  -->
+   hit'
+
+has_header: ring_buf::RingBuf, HeaderSpans, String => <>
+has_header = rb, spans, name =>
+   val_opt = get_header(rb, spans, name)
+   val_opt | _ => <+> | <->
+
+// Response helper constructors
+new_header: String, String => Header
+new_header = name, value => (name, value)
+
+response_empty: Int => Response
+response_empty = status =>
+   (status, Headers(), ResponseBody(Empty))
+
+response_bytes: Int, String, String => Response
+response_bytes = status, ctype, body =>
+   hdrs = Headers()
+   hdrs += ("Content-Type", ctype)
+   (status, hdrs, ResponseBody(Bytes, body))
+
+response_error: Int, String => Response
+response_error = status, msg =>
+   hdrs = Headers()
+   hdrs += ("Content-Type", "text/plain; charset=utf-8")
+   (status, hdrs, ResponseBody(Bytes, msg))

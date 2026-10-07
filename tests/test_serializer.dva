@@ -1,0 +1,86 @@
+// tests/test_serializer.dva - Unit tests for HTTP response serializer.
+
+#use libc
+#use io
+#use str
+#use "src/http"
+#use "src/serializer"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+contains_str: String, String => <>
+contains_str = hay, needle =>
+   nlen = ?needle
+   hlen = ?hay
+   hlen < nlen |->
+   limit = hlen - nlen + 1
+   found' = <->
+   limit @ i =>
+      hay(i..(i + nlen)) == needle
+         |
+            found' = <+>
+            -->
+   found'
+
+main: () => Int
+main = !=>
+   // 1. Basic 200 OK with body
+   res1 = http::response_bytes(200, "text/plain", "Hello, world!")
+   s1 = serializer::serialize_response(res1, <-->)
+
+   assert(contains_str(s1, "HTTP/1.1 200 OK\r\n"), "200 status line")
+   assert(contains_str(s1, "Content-Type: text/plain\r\n"), "content-type header")
+   assert(contains_str(s1, "Content-Length: 13\r\n"), "content-length header")
+   assert(contains_str(s1, "Server: Edvin/0.1.0\r\n"), "server header")
+   assert(contains_str(s1, "\r\n\r\nHello, world!"), "response body")
+
+   // 2. HEAD request: includes Content-Length, omits body
+   head_req = (
+      http::Method(Head),
+      "/test",
+      "/test",
+      "",
+      http::Version(Http11),
+      http::HeaderSpans(),
+      0,
+      <->,
+      <+>
+   )
+   s_head = serializer::serialize_response(res1, <+ head_req +>)
+   assert(contains_str(s_head, "HTTP/1.1 200 OK\r\n"), "HEAD status line")
+   assert(contains_str(s_head, "Content-Length: 13\r\n"), "HEAD content-length")
+   assert(!contains_str(s_head, "Hello, world!"), "HEAD omits body")
+
+   // 3. 204 No Content
+   res204 = http::response_empty(204)
+   s204 = serializer::serialize_response(res204, <-->)
+   assert(contains_str(s204, "HTTP/1.1 204 No Content\r\n"), "204 status line")
+   assert(!contains_str(s204, "Content-Length:"), "204 no content-length")
+
+   // 4. Stream response (chunked)
+   res_stream = (200, http::Headers(), http::ResponseBody(Stream))
+   s_stream = serializer::serialize_response(res_stream, <-->)
+   assert(contains_str(s_stream, "Transfer-Encoding: chunked\r\n"), "transfer-encoding chunked")
+
+   // 5. Chunk formatting
+   c1 = serializer::serialize_chunk("hello")
+   assert(c1 == "5\r\nhello\r\n", "chunk formatting: 5 CRLF hello CRLF")
+   c_end = serializer::serialize_last_chunk!
+   assert(c_end == "0\r\n\r\n", "last chunk formatting: 0 CRLF CRLF")
+
+   // 6. Custom server header preservation
+   hdrs = http::Headers()
+   hdrs += ("Server", "Custom/1.0")
+   res_custom = (200, hdrs, http::ResponseBody(Empty))
+   s_custom = serializer::serialize_response(res_custom, <-->)
+   assert(contains_str(s_custom, "Server: Custom/1.0\r\n"), "custom server header")
+   assert(!contains_str(s_custom, "Server: Edvin"), "no duplicate default server")
+
+   0
+
+main!

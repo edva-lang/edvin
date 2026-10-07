@@ -1,0 +1,117 @@
+// src/ring_buf.dva - Circular byte ring buffer for Edvin HTTP server.
+
+#use libc
+#use str
+
+#public
+
+#type RingBuf: (
+   buf: Builder,
+   cap: Int,
+   r_head: Int,
+   w_head: Int,
+   count: Int
+)
+
+new: Int => RingBuf
+new = capacity =>
+   cap_safe = capacity < 16 | 16 | capacity
+   b = {cap_safe}
+   (b, cap_safe, 0, 0, 0)
+
+cap: RingBuf => Int
+cap = rb => rb.cap
+
+count: RingBuf => Int
+count = rb => rb.count
+
+available: RingBuf => Int
+available = rb => rb.cap - rb.count
+
+is_empty: RingBuf => <>
+is_empty = rb => rb.count == 0
+
+is_full: RingBuf => <>
+is_full = rb => rb.count == rb.cap
+
+write_byte: RingBuf, Int => <>
+write_byte = rb, byte_val =>
+   rb.count !< rb.cap |->
+   raw = &rb.buf
+   @[raw + rb.w_head] = u8(byte_val)
+   rb.w_head = (rb.w_head + 1) % rb.cap
+   rb.count = rb.count + 1
+   <+>
+
+write_str: RingBuf, String => Int
+write_str = rb, s =>
+   slen = ?s
+   space = rb.cap - rb.count
+   to_write = slen < space | slen | space
+   to_write == 0 | --| 0
+   raw = &rb.buf
+   to_write @ i =>
+      @[raw + rb.w_head] = u8(s(i))
+      rb.w_head = (rb.w_head + 1) % rb.cap
+   rb.count = rb.count + to_write
+   to_write
+
+// Peek byte at logical offset from read head (0 <= offset < count).
+peek: RingBuf, Int => < Int | >
+peek = rb, offset =>
+   offset < 0 || offset !< rb.count | --| <-->
+   pos = (rb.r_head + offset) % rb.cap
+   raw = &rb.buf
+   b = Int(@[raw + pos u8])
+   <+ b +>
+
+// Read and consume one byte.
+read_byte: RingBuf => < Int | >
+read_byte = rb =>
+   rb.count == 0 | --| <-->
+   raw = &rb.buf
+   b = Int(@[raw + rb.r_head u8])
+   rb.r_head = (rb.r_head + 1) % rb.cap
+   rb.count = rb.count - 1
+   <+ b +>
+
+// Advance read head by n bytes (consuming them).
+advance: RingBuf, Int => ()
+advance = rb, n =>
+   n !> 0 | --|
+   to_adv = n < rb.count | n | rb.count
+   rb.r_head = (rb.r_head + to_adv) % rb.cap
+   rb.count = rb.count - to_adv
+
+// Extract string of length len starting at logical offset relative to r_head.
+// Handles wrapping around ring buffer capacity transparently.
+extract_string: RingBuf, Int, Int => String
+extract_string = rb, logical_offset, len =>
+   len !> 0 | --| ""
+   logical_offset < 0 || logical_offset + len > rb.count | --| ""
+   start = (rb.r_head + logical_offset) % rb.cap
+   raw = &rb.buf
+   out = {len}
+   len @ i =>
+      pos = (start + i) % rb.cap
+      b = Int(@[raw + pos u8])
+      out += b
+   +out
+
+// ASCII case-insensitive comparison of ring buffer bytes at logical_offset
+// against a target String.
+match_case_insensitive: RingBuf, Int, String => <>
+match_case_insensitive = rb, logical_offset, target =>
+   tlen = ?target
+   logical_offset < 0 || logical_offset + tlen > rb.count |->
+   start = (rb.r_head + logical_offset) % rb.cap
+   raw = &rb.buf
+   diff' = <->
+   tlen @ i =>
+      pos = (start + i) % rb.cap
+      b = Int(@[raw + pos u8])
+      tb = target(i)
+      c1 = b !< 'A' && b !> 'Z' | b + 32 | b
+      c2 = tb !< 'A' && tb !> 'Z' | tb + 32 | tb
+      c1 != c2 | (diff' = <+>; -->)
+   !diff'

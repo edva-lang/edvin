@@ -1,0 +1,69 @@
+// tests/test_ring_buf.dva - Unit tests for circular ring buffer.
+
+#use libc
+#use io
+#use str
+#use "src/ring_buf"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+main: () => Int
+main = !=>
+   // 1. Basic capacity and initial state
+   rb = ring_buf::new(32)
+   assert(ring_buf::cap(rb) == 32, "cap == 32")
+   assert(ring_buf::count(rb) == 0, "count == 0")
+   assert(ring_buf::is_empty(rb), "is_empty")
+   assert(!ring_buf::is_full(rb), "!is_full")
+   assert(ring_buf::available(rb) == 32, "available == 32")
+
+   // 2. Write and peek
+   n = ring_buf::write_str(rb, "hello")
+   assert(n == 5, "wrote 5 bytes")
+   assert(ring_buf::count(rb) == 5, "count == 5")
+   assert(ring_buf::extract_string(rb, 0, 5) == "hello", "extract hello")
+   assert(ring_buf::match_case_insensitive(rb, 0, "HeLLo"), "match case-insensitive")
+   assert(!ring_buf::match_case_insensitive(rb, 0, "world"), "!match world")
+
+   // 3. Consume bytes
+   ring_buf::advance(rb, 3)
+   assert(ring_buf::count(rb) == 2, "count == 2 after advance")
+   assert(ring_buf::extract_string(rb, 0, 2) == "lo", "extract lo")
+
+   // 4. Wrap-around behavior
+   // Buffer capacity is 32. Read head is at 3, write head is at 5.
+   // Write 28 bytes to fill to 30.
+   w2 = ring_buf::write_str(rb, "1234567890123456789012345678")
+   assert(w2 == 28, "wrote 28 bytes")
+   assert(ring_buf::count(rb) == 30, "count == 30")
+
+   // Advance read head by 20 bytes
+   ring_buf::advance(rb, 20)
+   assert(ring_buf::count(rb) == 10, "count == 10")
+
+   // Write 20 bytes which will wrap around the 32-byte boundary
+   w3 = ring_buf::write_str(rb, "abcdefghijklmnopqrst")
+   assert(w3 == 20, "wrote 20 bytes with wrap")
+   assert(ring_buf::count(rb) == 30, "count == 30 with wrap")
+
+   // Extract string across wrap boundary
+   s_wrap = ring_buf::extract_string(rb, 10, 20)
+   assert(s_wrap == "abcdefghijklmnopqrst", "extract string across wrap boundary")
+
+   // Match case-insensitive across wrap boundary
+   assert(ring_buf::match_case_insensitive(rb, 10, "ABCDEFGHIJklmnopqrst"), "match wrap CI")
+
+   // 5. Read byte by byte until empty
+   0..30 @ _ =>
+      b = ring_buf::read_byte(rb)
+      assert(<>(b), "read byte ok")
+
+   assert(ring_buf::is_empty(rb), "empty after reading all")
+   0
+
+main!

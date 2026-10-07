@@ -1,0 +1,174 @@
+// tests/test_parser.dva - Unit tests for incremental HTTP/1.1 parser.
+
+#use libc
+#use io
+#use str
+#use "src/ring_buf"
+#use "src/http"
+#use "src/parser"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+feed_str: ring_buf::RingBuf, String => ()
+feed_str = rb, s =>
+   ring_buf::write_str(rb, s)
+   --|
+
+main: () => Int
+main = !=>
+   // 1. Simple GET request
+   p1 = parser::new_parser(parser::default_limits!)
+   rb1 = ring_buf::new(4096)
+   req1 = "GET /hello?name=world HTTP/1.1\r\nHost: localhost:8080\r\nUser-Agent: test\r\n\r\n"
+   feed_str(rb1, req1)
+
+   res1 = parser::step(p1, rb1)
+   res1
+      [HeadReady h]
+         assert(h.method [Get], "method is GET")
+         assert(h.raw_target == "/hello?name=world", "raw_target")
+         assert(h.path == "/hello", "path is /hello")
+         assert(h.query == "name=world", "query is name=world")
+         assert(h.version [Http11], "version is HTTP/1.1")
+         host = http::get_header(rb1, h.headers, "host") | s => s | ""
+         assert(host == "localhost:8080", "host header")
+         ua = http::get_header(rb1, h.headers, "USER-AGENT") | s => s | ""
+         assert(ua == "test", "case-insensitive user-agent header")
+         assert(h.is_keep_alive, "HTTP/1.1 is keep-alive by default")
+      |
+         assert(<->, "expected HeadReady for GET")
+
+   res1_end = parser::step(p1, rb1)
+   assert(res1_end [EndOfBody], "GET without body ends with EndOfBody")
+
+   // 2. Incremental 1-byte-at-a-time feeding
+   p2 = parser::new_parser(parser::default_limits!)
+   rb2 = ring_buf::new(4096)
+   req2 = "GET /incr HTTP/1.1\r\nHost: example.com\r\n\r\n"
+   rlen = ?req2
+   had_head' = <->
+   rlen @ i =>
+      c = req2(i)
+      ring_buf::write_byte(rb2, c)
+      out = parser::step(p2, rb2)
+      out
+         [HeadReady h]
+            assert(h.path == "/incr", "incremental path == /incr")
+            had_head' = <+>
+         [NeedMore] --^
+         [EndOfBody] --^
+         | assert(<->, "unexpected error during incremental feed")
+
+   assert(had_head', "incremental feeding produced HeadReady")
+
+   // 3. Content-Length body parsing
+   p3 = parser::new_parser(parser::default_limits!)
+   rb3 = ring_buf::new(4096)
+   req3 = "POST /data HTTP/1.1\r\nContent-Length: 11\r\n\r\nhello world"
+   feed_str(rb3, req3)
+
+   res3 = parser::step(p3, rb3)
+   res3
+      [HeadReady h]
+         assert(h.method [Post], "method is POST")
+         assert(h.content_length == 11, "content_length == 11")
+         assert(!h.is_chunked, "!is_chunked")
+      | assert(<->, "expected HeadReady for POST")
+
+   chunk3 = parser::step(p3, rb3)
+   chunk3
+      [BodyChunk cp]
+         assert(cp.len == 11, "body chunk len == 11")
+      | assert(<->, "expected BodyChunk")
+
+   end3 = parser::step(p3, rb3)
+   assert(end3 [EndOfBody], "expected EndOfBody after reading content-length")
+
+   // 4. Chunked Transfer-Encoding parsing
+   p4 = parser::new_parser(parser::default_limits!)
+   rb4 = ring_buf::new(4096)
+   req4 = "POST /stream HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" +
+      "4\r\nwiki\r\n5\r\npedia\r\n0\r\n\r\n"
+   feed_str(rb4, req4)
+
+   res4 = parser::step(p4, rb4)
+   res4
+      [HeadReady h]
+         assert(h.is_chunked, "is_chunked == true")
+      | assert(<->, "expected HeadReady for chunked")
+
+   c4_1 = parser::step(p4, rb4)
+   c4_1
+      [BodyChunk cp]
+         assert(cp.len == 4, "first chunk len == 4")
+      | assert(<->, "expected chunk 1")
+
+   c4_2 = parser::step(p4, rb4)
+   c4_2
+      [BodyChunk cp]
+         assert(cp.len == 5, "second chunk len == 5")
+      | assert(<->, "expected chunk 2")
+
+   c4_end = parser::step(p4, rb4)
+   assert(c4_end [EndOfBody], "expected EndOfBody after last chunk 0")
+
+   // 5. Conflicting framing rejection (Content-Length + Transfer-Encoding)
+   p5 = parser::new_parser(parser::default_limits!)
+   rb5 = ring_buf::new(4096)
+   req5 = "POST /bad HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+   feed_str(rb5, req5)
+
+   res5 = parser::step(p5, rb5)
+   res5
+      [Error ep]
+         assert(ep.status == 400, "conflicting framing rejected with 400")
+      | assert(<->, "expected Error for conflicting framing")
+
+   // 6. Request line limit rejection (414)
+   lim6 = (20, 1024, 10, 1024)
+   p6 = parser::new_parser(lim6)
+   rb6 = ring_buf::new(4096)
+   req6 = "GET /very/long/path/exceeding/limit HTTP/1.1\r\n"
+   feed_str(rb6, req6)
+
+   res6 = parser::step(p6, rb6)
+   res6
+      [Error ep]
+         assert(ep.status == 414, "URI too long rejected with 414")
+      | assert(<->, "expected 414 Error")
+
+   // 7. Pipelined requests in single buffer
+   p7 = parser::new_parser(parser::default_limits!)
+   rb7 = ring_buf::new(4096)
+   pipe = "GET /first HTTP/1.1\r\n\r\nGET /second HTTP/1.1\r\n\r\n"
+   feed_str(rb7, pipe)
+
+   r7_1 = parser::step(p7, rb7)
+   r7_1
+      [HeadReady h]
+         assert(h.path == "/first", "first pipelined request is /first")
+      | assert(<->, "expected HeadReady for /first")
+
+   e7_1 = parser::step(p7, rb7)
+   assert(e7_1 [EndOfBody], "end of /first")
+
+   // Consume first request and reset parser for next pipelined request
+   parser::consume_request(p7, rb7)
+
+   r7_2 = parser::step(p7, rb7)
+   r7_2
+      [HeadReady h]
+         assert(h.path == "/second", "second pipelined request is /second")
+      | assert(<->, "expected HeadReady for /second")
+
+   e7_2 = parser::step(p7, rb7)
+   assert(e7_2 [EndOfBody], "end of /second")
+
+   0
+
+main!

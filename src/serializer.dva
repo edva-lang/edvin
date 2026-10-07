@@ -1,0 +1,117 @@
+// src/serializer.dva - Serializes HTTP/1.1 responses with automatic framing.
+
+#use str
+#use "http"
+
+#public
+
+serialize_response: http::Response, < http::RequestHead | > => String
+serialize_response = res, head_opt =>
+   out = {4096}
+   serialize_into(res, head_opt, out)
+   +out
+
+serialize_into: http::Response, < http::RequestHead | >, Builder => ()
+serialize_into = res, head_opt, out =>
+   is_head' = <->
+   head_opt | h =>
+      h.method [Head] is_head' = <+>
+
+   // 1. Status line
+   out += "HTTP/1.1 "
+   out += str::from_int(res.status)
+   out += " "
+   out += http::status_reason(res.status)
+   out += "\r\n"
+
+   // 2. Check existing headers
+   has_cl' = <->
+   has_te' = <->
+   has_server' = <->
+   ?res.headers @ i =>
+      h = res.headers(i)!!
+      low = to_lower(h.name)
+      low == "content-length" | has_cl' = <+>
+      low == "transfer-encoding" | has_te' = <+>
+      low == "server" | has_server' = <+>
+
+   !has_server' | out += "Server: Edvin/0.1.0\r\n"
+
+   // Emit user headers
+   ?res.headers @ i =>
+      hdr = res.headers(i)!!
+      out += hdr.name
+      out += ": "
+      out += hdr.value
+      out += "\r\n"
+
+   // 3. Body framing
+   is_no_body = res.status == 204 || res.status == 304 || (res.status !< 100 && res.status < 200)
+
+   is_no_body
+      |
+         out += "\r\n"
+         --|
+
+   res.body
+      [Empty]
+         !has_cl' && !has_te' | out += "Content-Length: 0\r\n"
+         out += "\r\n"
+      [Bytes body_str]
+         !has_cl' && !has_te'
+            |
+               out += "Content-Length: "
+               out += str::from_int(?body_str)
+               out += "\r\n"
+         out += "\r\n"
+         !is_head' | out += body_str
+      [Stream]
+         !has_te' | out += "Transfer-Encoding: chunked\r\n"
+         out += "\r\n"
+      [File fp]
+         !has_cl'
+            |
+               out += "Content-Length: "
+               out += str::from_int(fp.len)
+               out += "\r\n"
+         out += "\r\n"
+
+// Format a single chunk in chunked transfer encoding.
+serialize_chunk: String => String
+serialize_chunk = chunk =>
+   clen = ?chunk
+   clen == 0 | --| "0\r\n\r\n"
+   hex = hex_lower(clen)
+   hex + "\r\n" + chunk + "\r\n"
+
+// Format end of chunked stream.
+serialize_last_chunk: () => String
+serialize_last_chunk = !=> "0\r\n\r\n"
+
+to_lower: String => String
+to_lower = s =>
+   slen = ?s
+   out = {slen}
+   slen @ i =>
+      c = s(i)
+      ch = c !< 'A' && c !> 'Z' | c + 32 | c
+      out += ch
+   +out
+
+hex_lower: Int => String
+hex_lower = n =>
+   n == 0 | --| "0"
+   digits = "0123456789abcdef"
+   rev = {16}
+   n' = n
+   0.. @
+      n' == 0 | -->
+      d = n' .&. 15
+      rev += digits(d)
+      n' = n' .>. 4
+   srev = +rev
+   rlen = ?srev
+   b = {rlen}
+   rlen @ i =>
+      b += srev(rlen - 1 - i)
+   +b
