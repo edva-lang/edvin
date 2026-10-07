@@ -52,7 +52,6 @@ percent_decode: String => < String | >
 percent_decode = s =>
    slen = ?s
    out = {slen}
-   err' = <->
    i' = 0
    0.. @
       i' !< slen | -->
@@ -60,30 +59,20 @@ percent_decode = s =>
       c == 37
          |
             // Found '%'
-            i' + 2 !< slen
-               |
-                  err' = <+>
-                  -->
+            i' + 2 !< slen |-->
             h1 = s(i' + 1)
             h2 = s(i' + 2)
-            !str::is_hex(h1) || !str::is_hex(h2)
-               |
-                  err' = <+>
-                  -->
+            !str::is_hex(h1) || !str::is_hex(h2) |-->
             v1 = hex_val(h1)
             v2 = hex_val(h2)
             byte_val = (v1 .<. 4) + v2
             // Reject embedded NUL byte
-            byte_val == 0
-               |
-                  err' = <+>
-                  -->
+            byte_val == 0 |-->
             out += byte_val
             i' = i' + 3
          |
             out += c
             i' = i' + 1
-   err' |-->
    <+ +out +>
 
 hex_val: Int => Int
