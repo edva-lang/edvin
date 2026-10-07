@@ -10,6 +10,8 @@
 #use "net"
 #use "conn"
 #use "worker"
+#use "fs"
+#use "server"
 
 #public
 

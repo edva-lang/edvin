@@ -29,7 +29,8 @@
 #type SiteConfig: (
    host: String,
    root: String,
-   router: router::Router
+   router: router::Router,
+   root_fd: Int
 )
 
 #type Sites (SiteConfig){}
@@ -189,7 +190,12 @@ parse_config = src, filename =>
                                        err' = "Route '" + rname + "' must be a block"
                                        -->
 
-                        ?err' == 0 | cfg'.sites += (site_host, root, site_router)
+                        rfd' = -1
+                        root != ""
+                           |
+                              opened = libc::open(root, 65536 .|. 524288)
+                              opened !< 0 | rfd' = opened
+                        ?err' == 0 | cfg'.sites += (site_host, root, site_router, rfd')
                      |
                         err' = "Site '" + site_host + "' must be a block"
                         -->

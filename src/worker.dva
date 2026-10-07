@@ -13,6 +13,7 @@
 #use "net"
 #use "conn"
 #use "ring_buf"
+#use "fs"
 
 #public
 
@@ -161,10 +162,19 @@ dispatch_request = w, c, head =>
                      c.state = conn::ConnState(WritingResponse)
                      submit_send(w, c)
       |
-         res404 = http::response_error(404, "Not Found")
-         serializer::serialize_into(res404, <+ head +>, c.out_buf)
-         c.state = conn::ConnState(WritingResponse)
-         submit_send(w, c)
+         is_get_head = head.method [Get, Head]
+         can_serve_static = site.root_fd !< 0 && is_get_head
+         can_serve_static
+            |
+               res_static = fs::serve_static_file(site.root_fd, head.path, head, c.in_buf)
+               serializer::serialize_into(res_static, <+ head +>, c.out_buf)
+               c.state = conn::ConnState(WritingResponse)
+               submit_send(w, c)
+            |
+               res404 = http::response_error(404, "Not Found")
+               serializer::serialize_into(res404, <+ head +>, c.out_buf)
+               c.state = conn::ConnState(WritingResponse)
+               submit_send(w, c)
 
 // Advances parser state for a connection, handling pipelined requests or waiting for more bytes.
 step_connection: Worker, conn::Connection => ()

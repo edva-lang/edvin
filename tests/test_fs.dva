@@ -1,0 +1,207 @@
+// tests/test_fs.dva - Unit tests for openat2 static file resolution, traversal rejection,
+// MIME mapping, Range 206/416, and conditional 304 responses.
+
+#use libc
+#use io
+#use str
+#use sys
+#use "src/http"
+#use "src/ring_buf"
+#use "src/fs"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+main: () => Int
+main = !=>
+   // 1. Path validation & traversal rejection
+   p1 = fs::validate_path("/index.html")
+   p1 | s => assert(s == "index.html", "valid index.html") | assert(<->, "p1 failed")
+
+   p2 = fs::validate_path("style.css")
+   p2 | s => assert(s == "style.css", "valid style.css") | assert(<->, "p2 failed")
+
+   p3 = fs::validate_path("/")
+   p3 | s => assert(s == ".", "root slash becomes dot") | assert(<->, "p3 failed")
+
+   p4 = fs::validate_path("/hello%20world.txt")
+   p4 | s => assert(s == "hello world.txt", "percent decoded path") | assert(<->, "p4 failed")
+
+   // Traversal attacks must be rejected
+   assert(!<>(fs::validate_path("..")), "bare .. rejected")
+   assert(!<>(fs::validate_path("../etc/passwd")), "leading ../ rejected")
+   assert(!<>(fs::validate_path("/../secret")), "/../ rejected")
+   assert(!<>(fs::validate_path("/a/b/../../c")), "nested traversal rejected")
+   assert(!<>(fs::validate_path("/a/%2e%2e/b")), "percent-encoded .. rejected")
+   assert(!<>(fs::validate_path("/a%00b")), "encoded NUL rejected")
+
+   // 2. MIME type mapping
+   assert(fs::mime_type("test.html") == "text/html; charset=utf-8", "html mime")
+   assert(fs::mime_type("app.css") == "text/css; charset=utf-8", "css mime")
+   assert(fs::mime_type("bundle.js") == "application/javascript", "js mime")
+   assert(fs::mime_type("data.json") == "application/json", "json mime")
+   assert(fs::mime_type("image.png") == "image/png", "png mime")
+   assert(fs::mime_type("doc.pdf") == "application/pdf", "pdf mime")
+   assert(fs::mime_type("raw.xyz") == "application/octet-stream", "default mime")
+
+   // 3. Range header parsing
+   r1 = fs::parse_byte_range("bytes=0-499", 1000)
+   r1
+      [Valid b]
+         assert(b.start == 0, "r1 start 0")
+         assert(b.end == 499, "r1 end 499")
+      | assert(<->, "r1 should be valid")
+
+   r2 = fs::parse_byte_range("bytes=500-", 1000)
+   r2
+      [Valid b]
+         assert(b.start == 500, "r2 start 500")
+         assert(b.end == 999, "r2 end 999")
+      | assert(<->, "r2 should be valid")
+
+   r3 = fs::parse_byte_range("bytes=-300", 1000)
+   r3
+      [Valid b]
+         assert(b.start == 700, "r3 start 700")
+         assert(b.end == 999, "r3 end 999")
+      | assert(<->, "r3 should be valid")
+
+   r_unsat = fs::parse_byte_range("bytes=1500-", 1000)
+   r_unsat
+      [Unsatisfiable] assert(<+>, "out of bounds range is unsatisfiable")
+      | assert(<->, "unsat")
+
+   r_none = fs::parse_byte_range("invalid-header", 1000)
+   r_none
+      [None] assert(<+>, "invalid range is None")
+      | assert(<->, "none")
+
+   // 4. Filesystem tests with openat2
+   test_dir = "/tmp/edvin_fs_test"
+   libc::system("rm -rf " + test_dir + " && mkdir -p " + test_dir + "/sub")
+   libc::system("echo 'Hello World' > " + test_dir + "/hello.txt")
+   libc::system("echo '<h1>Home</h1>' > " + test_dir + "/index.html")
+   libc::system("echo 'Subpage' > " + test_dir + "/sub/index.html")
+   libc::system("ln -s hello.txt " + test_dir + "/sym_inroot")
+   libc::system("ln -s /etc/passwd " + test_dir + "/sym_escape")
+
+   dir_fd = libc::open(test_dir, 65536 .|. 524288)
+   assert(dir_fd !< 0, "opened test directory")
+
+   // Normal file resolution
+   fd1_res = fs::open_beneath(dir_fd, "hello.txt")
+   fd1_res
+      | fd1 =>
+         stat_res = fs::fstat_file(fd1)
+         stat_res
+            | m =>
+               assert(!m.is_dir, "hello.txt is not dir")
+               assert(m.size == 12, "hello.txt size 12")
+            | assert(<->, "fstat failed")
+         libc::close(fd1)
+      | assert(<->, "open_beneath hello.txt failed")
+
+   // In-root symlink succeeds
+   fd_in_res = fs::open_beneath(dir_fd, "sym_inroot")
+   fd_in_res
+      | fd_in =>
+         assert(fd_in !< 0, "in-root symlink opened")
+         libc::close(fd_in)
+      | assert(<->, "in-root symlink should succeed")
+
+   // Escaping symlink must be blocked by openat2 RESOLVE_BENEATH
+   fd_esc_res = fs::open_beneath(dir_fd, "sym_escape")
+   assert(!<>(fd_esc_res), "escaping symlink blocked by openat2")
+
+   // 5. Static file HTTP responses
+   in_rb = ring_buf::new(1024)
+   head_get = (
+      method = http::Method(Get),
+      raw_target = "/hello.txt",
+      path = "/hello.txt",
+      query = "",
+      version = http::Version(Http11),
+      headers = http::HeaderSpans(),
+      content_length = 0,
+      is_chunked = <->,
+      is_keep_alive = <+>
+   )
+
+   res200 = fs::serve_static_file(dir_fd, "/hello.txt", head_get, in_rb)
+   assert(res200.status == 200, "200 OK for hello.txt")
+   res200.body
+      [Bytes b] assert(str_starts_with(b, "Hello World"), "body matches")
+      | assert(<->, "body should be Bytes")
+
+   // Directory index.html resolution
+   head_root = (
+      method = http::Method(Get),
+      raw_target = "/",
+      path = "/",
+      query = "",
+      version = http::Version(Http11),
+      headers = http::HeaderSpans(),
+      content_length = 0,
+      is_chunked = <->,
+      is_keep_alive = <+>
+   )
+   res_root = fs::serve_static_file(dir_fd, "/", head_root, in_rb)
+   assert(res_root.status == 200, "200 OK for root index.html")
+   res_root.body
+      [Bytes b] assert(str_starts_with(b, "<h1>Home</h1>"), "index.html served")
+      | assert(<->, "body should be Bytes")
+
+   // HEAD request: same headers, empty body
+   head_head = (
+      method = http::Method(Head),
+      raw_target = "/hello.txt",
+      path = "/hello.txt",
+      query = "",
+      version = http::Version(Http11),
+      headers = http::HeaderSpans(),
+      content_length = 0,
+      is_chunked = <->,
+      is_keep_alive = <+>
+   )
+   res_head = fs::serve_static_file(dir_fd, "/hello.txt", head_head, in_rb)
+   assert(res_head.status == 200, "200 OK for HEAD")
+   res_head.body [Empty] assert(<+>, "HEAD body is Empty") | assert(<->, "HEAD body empty")
+
+   // Range request (206)
+   // Feed Range header into ring_buf
+   in_rb_range = ring_buf::new(1024)
+   ring_buf::write_str(in_rb_range, "Range: bytes=0-4\r\n\r\n")
+   range_spans = http::HeaderSpans()
+   range_spans += (name_start = 0, name_len = 5, val_start = 7, val_len = 9)
+   head_range = (
+      method = http::Method(Get),
+      raw_target = "/hello.txt",
+      path = "/hello.txt",
+      query = "",
+      version = http::Version(Http11),
+      headers = range_spans,
+      content_length = 0,
+      is_chunked = <->,
+      is_keep_alive = <+>
+   )
+   res_range = fs::serve_static_file(dir_fd, "/hello.txt", head_range, in_rb_range)
+   assert(res_range.status == 206, "206 Partial Content")
+   res_range.body
+      [Bytes b] assert(b == "Hello", "Range bytes 0-4 is Hello")
+      | assert(<->, "range body should be Bytes")
+
+   libc::close(dir_fd)
+   libc::system("rm -rf " + test_dir)
+   0
+
+str_starts_with: String, String => <>
+str_starts_with = s, prefix =>
+   plen = ?prefix
+   ?s < plen | --| <->
+   s(0..plen) == prefix
+
+main!

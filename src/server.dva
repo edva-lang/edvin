@@ -1,0 +1,112 @@
+// src/server.dva - Multi-worker server orchestrator, lifecycle, and graceful shutdown.
+
+#use libc
+#use str
+#use sys
+#use "http"
+#use "config"
+#use "handler"
+#use "worker"
+#use "conn"
+
+#public
+
+#type Workers (worker::Worker){}
+
+#type Server: (
+   config: config::Config,
+   registry: handler::Registry,
+   workers: Workers,
+   is_running: <>,
+   active_connections: Int,
+   requests_served: Int
+)
+
+// Initializes a server with num_workers independent workers, each with its own
+// io_uring ring and SO_REUSEPORT listener.
+server_new: config::Config, handler::Registry, Int => < Server | String >
+server_new = cfg, reg, num_workers =>
+   n = num_workers < 1 | 1 | num_workers
+   w_list = Workers()
+   err' = ++""
+   n @ i =>
+      w_res = worker::worker_new(i, i, cfg, reg)
+      w_res
+         | w => w_list += w
+         | e => (err' = e; -->)
+
+   ?err' > 0
+      |
+         // Clean up already initialized workers on failure
+         ?w_list @ i =>
+            w = w_list(i)!!
+            worker::worker_close(w)
+         <- "Failed to initialize server workers: " + err' +>
+      |
+         <+ (
+            config = cfg,
+            registry = reg,
+            workers = w_list,
+            is_running = <+>,
+            active_connections = 0,
+            requests_served = 0
+         ) ->
+
+// Non-blocking poll across all workers: submits pending SQEs and reaps ready completions.
+server_poll: Server => Int
+server_poll = srv =>
+   !srv.is_running | --| 0
+   total_cqes' = 0
+   ?srv.workers @ i =>
+      w = srv.workers(i)!!
+      cqes = worker::worker_step(w, 0)
+      total_cqes' = total_cqes' + cqes
+   total_cqes'
+
+// Steps all workers once: submits pending SQEs, reaps completions, and dispatches.
+server_step: Server, Int => Int
+server_step = srv, wait_nr =>
+   !srv.is_running | --| 0
+   total_cqes' = 0
+   ?srv.workers @ i =>
+      w = srv.workers(i)!!
+      cqes = worker::worker_step(w, wait_nr)
+      total_cqes' = total_cqes' + cqes
+   total_cqes'
+
+// Checks timeouts and deadlines across all worker connection tables.
+server_check_timeouts: Server, Int => Int
+server_check_timeouts = srv, now =>
+   total_closed' = 0
+   ?srv.workers @ i =>
+      w = srv.workers(i)!!
+      closed = worker::worker_check_timeouts(w, now)
+      total_closed' = total_closed' + closed
+   total_closed'
+
+// Active connection count across all workers.
+server_active_conns: Server => Int
+server_active_conns = srv =>
+   tot' = 0
+   ?srv.workers @ i =>
+      w = srv.workers(i)!!
+      tot' = tot' + w.conns.active_count
+   tot'
+
+// Gracefully shuts down the server: stops accepting, closes active connections,
+// releases io_uring rings, and closes listening sockets.
+server_close: Server => ()
+server_close = srv =>
+   srv.is_running = <->
+   ?srv.workers @ i =>
+      w = srv.workers(i)!!
+      worker::worker_close(w)
+
+   // Close opened site root directory descriptors
+   ?srv.config.sites @ i =>
+      s = srv.config.sites(i)!!
+      s.root_fd !< 0
+         |
+            libc::close(s.root_fd)
+            s.root_fd = -1
+   --|
