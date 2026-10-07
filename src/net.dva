@@ -1,0 +1,105 @@
+// src/net.dva - TCP socket creation, SO_REUSEPORT listener setup, and IP parsing.
+
+#use libc
+#use str
+#use sys
+
+#public
+
+AF_INET = 2
+SOCK_STREAM = 1
+SOL_SOCKET = 1
+SO_REUSEADDR = 2
+SO_REUSEPORT = 15
+IPPROTO_TCP = 6
+TCP_NODELAY = 1
+
+#type SockAddrIn (
+   sin_family: i16,
+   sin_port: i16,
+   sin_addr: i32,
+   sin_zero: i64
+)
+
+htons: Int => Int
+htons = x => ((x .&. 255) .<. 8) .|. ((x .>. 8) .&. 255)
+
+// Parses an IPv4 dotted decimal string "a.b.c.d" into a 32-bit integer in
+// network byte order.
+parse_ipv4: String => < Int | >
+parse_ipv4 = s =>
+   slen = ?s
+   slen == 0 |-->
+   parts = (Int){}
+   cur' = 0
+   has_digit' = <->
+   slen @ i =>
+      c = s(i)
+      c == '.'
+         |
+            !has_digit' | -->
+            parts += cur'
+            cur' = 0
+            has_digit' = <->
+         |
+            !str::is_digit(c) | -->
+            has_digit' = <+>
+            cur' = cur' * 10 + (c - '0')
+   !has_digit' |-->
+   parts += cur'
+   ?parts != 4 |-->
+
+   b0 = parts(0)!!
+   b1 = parts(1)!!
+   b2 = parts(2)!!
+   b3 = parts(3)!!
+
+   (b0 > 255 || b1 > 255 || b2 > 255 || b3 > 255) |-->
+
+   // In memory on little-endian x86-64, this packs bytes [b0, b1, b2, b3]
+   packed = b0 .|. (b1 .<. 8) .|. (b2 .<. 16) .|. (b3 .<. 24)
+   <+ packed +>
+
+// Creates a non-blocking TCP listener with SO_REUSEADDR and SO_REUSEPORT.
+// SO_REUSEPORT allows multiple worker threads to bind the same port and
+// receive connections independently via their own io_uring rings.
+create_listener: String, Int, Int => < Int | String >
+create_listener = ip_str, port, backlog =>
+   ip_opt = parse_ipv4(ip_str)
+   ip_opt
+      | ip_addr =>
+         sock = libc::socket(AF_INET, SOCK_STREAM, 0)
+         sock < 0 | --| <- "Failed to create socket" +>
+
+         one = {4}
+         @[&one] = 1i32
+         libc::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, 4)
+         libc::setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &one, 4)
+         libc::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, 4)
+
+         addr = SockAddrIn((
+            sin_family = i16(AF_INET),
+            sin_port = i16(htons(port)),
+            sin_addr = i32(ip_addr),
+            sin_zero = 0
+         ))
+
+         bind_res = libc::bind(sock, Addr(addr), 16)
+         bind_res < 0
+            |
+               libc::close(sock)
+               --| <- "Failed to bind to " + ip_str + ":" + str::from_int(port) +>
+
+         listen_res = libc::listen(sock, backlog)
+         listen_res < 0
+            |
+               libc::close(sock)
+               --| <- "Failed to listen on socket" +>
+
+         <+ sock ->
+      | <- "Invalid IPv4 address: " + ip_str +>
+
+close_socket: Int => ()
+close_socket = fd =>
+   fd !< 0 | libc::close(fd)
+   --|

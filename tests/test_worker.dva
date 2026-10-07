@@ -1,0 +1,209 @@
+// tests/test_worker.dva - Integration tests for io_uring worker runtime, request dispatch,
+// keep-alive recycling, deadlines, and connection lifecycle.
+
+#use libc
+#use io
+#use str
+#use sys
+#use "src/http"
+#use "src/router"
+#use "src/handler"
+#use "src/config"
+#use "src/net"
+#use "src/conn"
+#use "src/worker"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+str_starts_with: String, String => <>
+str_starts_with = s, prefix =>
+   plen = ?prefix
+   ?s < plen | --| <->
+   s(0..plen) == prefix
+
+str_contains: String, String => <>
+str_contains = s, sub =>
+   slen = ?s
+   sublen = ?sub
+   slen < sublen | --| <->
+   found' = <->
+   (slen - sublen + 1) @ i =>
+      s(i..i + sublen) == sub
+         |
+            found' = <+>
+            -->
+   found'
+
+str_ends_with: String, String => <>
+str_ends_with = s, suffix =>
+   slen = ?s
+   sublen = ?suffix
+   slen < sublen | --| <->
+   s((slen - sublen)..) == suffix
+
+hello_fast_handler: handler::RequestContext => handler::FastOutcome
+hello_fast_handler = ctx =>
+   name_opt = router::get_param(ctx.params, "name")
+   name = name_opt | n => n | "stranger"
+   res = http::response_bytes(200, "text/plain", "Hello, " + name + "!")
+   handler::FastOutcome(Respond, res)
+
+submit_blocking_handler: handler::OwnedRequest => http::Response
+submit_blocking_handler = req =>
+   http::response_bytes(200, "text/plain", "Submitted successfully")
+
+client_connect: Int => Int
+client_connect = port =>
+   fd = libc::socket(net::AF_INET, net::SOCK_STREAM, 0)
+   assert(fd !< 0, "client socket created")
+   ip_opt = net::parse_ipv4("127.0.0.1")
+   ip_addr = ip_opt | ip => ip | 0
+   addr = net::SockAddrIn((
+      sin_family = i16(net::AF_INET),
+      sin_port = i16(net::htons(port)),
+      sin_addr = i32(ip_addr),
+      sin_zero = 0
+   ))
+   rc = libc::connect(fd, Addr(addr), 16)
+   assert(rc == 0, "client connected to server")
+   fd
+
+client_send_str: Int, String => ()
+client_send_str = fd, msg =>
+   sent = libc::send(fd, msg, ?msg, 0)
+   assert(sent == ?msg, "all request bytes sent")
+
+client_read_str: Int => String
+client_read_str = fd =>
+   b = {4096}
+   n = libc::recv(fd, &b, 4096, 0)
+   assert(n > 0, "bytes received from server")
+   ?b = n
+   +b
+
+main: () => Int
+main = !=>
+   test_port = 19092
+
+   cfg_text = """
+      listen =
+        address = 127.0.0.1
+        port = 19092
+
+      limits =
+        keep_alive_idle_timeout = 5
+        time_to_complete_headers = 2
+        requests_per_connection = 10
+
+      sites =
+        example.test =
+          root = public
+          routes =
+            greeting =
+              method = GET
+              path = /hello/:name
+              handler = app::greeting
+              mode = fast
+            submit =
+              method = POST
+              path = /submit
+              handler = app::submit
+              mode = blocking
+      """
+
+   cfg_res = config::parse_config(cfg_text, "test_worker.ccl")
+   cfg = cfg_res!!
+
+   reg = handler::registry_new!
+   handler::register_fast(reg, "app::greeting", hello_fast_handler)
+   handler::register_blocking(reg, "app::submit", submit_blocking_handler)
+
+   w_res = worker::worker_new(0, 0, cfg, reg)
+   w = w_res!!
+
+   assert(w.worker_id == 0, "worker_id is 0")
+   assert(w.is_running, "worker is running")
+   assert(w.conns.active_count == 0, "no connections initially")
+
+   // 1. Client connects
+   cfd = client_connect(test_port)
+
+   // Worker accepts the incoming connection
+   n_cqe = worker::worker_step(w, 1)
+   assert(n_cqe == 1, "accept CQE reaped")
+   assert(w.conns.active_count == 1, "1 connection accepted")
+
+   // 2. Client sends GET request
+   req1 = "GET /hello/world HTTP/1.1\r\nHost: example.test\r\n\r\n"
+   client_send_str(cfd, req1)
+
+   // Worker reaps recv completion and dispatches request
+   worker::worker_step(w, 1)
+
+   // Worker reaps send completion
+   worker::worker_step(w, 1)
+
+   // Client reads response
+   res1 = client_read_str(cfd)
+   assert(str_starts_with(res1, "HTTP/1.1 200 OK\r\n"), "200 OK response")
+   assert(str_contains(res1, "Server: Edvin/0.1.0\r\n"), "Server header present")
+   assert(str_contains(res1, "Content-Length: 13\r\n"), "Content-Length header present")
+   assert(str_ends_with(res1, "\r\n\r\nHello, world!"), "Response body matches")
+
+   // 3. Keep-alive: send second request on same connection
+   req2 = "GET /hello/edva HTTP/1.1\r\nHost: example.test\r\n\r\n"
+   client_send_str(cfd, req2)
+
+   worker::worker_step(w, 1)
+   worker::worker_step(w, 1)
+
+   res2 = client_read_str(cfd)
+   assert(str_starts_with(res2, "HTTP/1.1 200 OK\r\n"), "keep-alive 200 OK")
+   assert(str_ends_with(res2, "\r\n\r\nHello, edva!"), "second body matches")
+
+   // 4. Route not found (404)
+   req3 = "GET /unknown/path HTTP/1.1\r\nHost: example.test\r\n\r\n"
+   client_send_str(cfd, req3)
+
+   worker::worker_step(w, 1)
+   worker::worker_step(w, 1)
+
+   res3 = client_read_str(cfd)
+   assert(str_starts_with(res3, "HTTP/1.1 404 Not Found\r\n"), "404 Not Found response")
+
+   // 5. Blocking handler route
+   req4 = "POST /submit HTTP/1.1\r\nHost: example.test\r\n\r\n"
+   client_send_str(cfd, req4)
+
+   worker::worker_step(w, 1)
+   worker::worker_step(w, 1)
+
+   res4 = client_read_str(cfd)
+   assert(str_starts_with(res4, "HTTP/1.1 200 OK\r\n"), "blocking handler 200 OK")
+   assert(str_ends_with(res4, "\r\n\r\nSubmitted successfully"), "blocking body")
+
+   // 6. Test deadline / timeout enforcement
+   // Advance simulated time past keep_alive_idle_timeout (5s)
+   conn_opt = conn::table_find_by_id(w.conns, 1)
+   conn_opt
+      | active_c =>
+         simulated_now = active_c.last_active_ts + 10
+         closed_count = worker::worker_check_timeouts(w, simulated_now)
+         assert(closed_count == 1, "timed-out keep-alive connection closed")
+         assert(w.conns.active_count == 0, "active connections is 0 after timeout prune")
+      | assert(<->, "connection 1 must exist")
+
+   libc::close(cfd)
+
+   // 7. Clean worker shutdown
+   worker::worker_close(w)
+   assert(!w.is_running, "worker stopped after close")
+
+   0
+
+main!

@@ -1,0 +1,54 @@
+// tests/test_net.dva - Unit tests for socket creation, IPv4 parsing, and SO_REUSEPORT listeners.
+
+#use libc
+#use io
+#use str
+#use sys
+#use "src/net"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+main: () => Int
+main = !=>
+   // 1. IPv4 parsing
+   ip1_opt = net::parse_ipv4("127.0.0.1")
+   assert(<>(ip1_opt), "valid 127.0.0.1 parsed")
+
+   ip0_opt = net::parse_ipv4("0.0.0.0")
+   assert(<>(ip0_opt), "valid 0.0.0.0 parsed")
+   assert((ip0_opt | n => n | -1) == 0, "0.0.0.0 is integer 0")
+
+   assert(!<>(net::parse_ipv4("256.0.0.1")), "octet > 255 rejected")
+   assert(!<>(net::parse_ipv4("1.2.3")), "too few octets rejected")
+   assert(!<>(net::parse_ipv4("1.2.3.4.5")), "too many octets rejected")
+   assert(!<>(net::parse_ipv4("abc.def.ghi.jkl")), "non-numeric rejected")
+   assert(!<>(net::parse_ipv4("")), "empty string rejected")
+
+   // 2. SO_REUSEPORT listener creation
+   // Port 18081 for testing
+   l1_res = net::create_listener("127.0.0.1", 18081, 128)
+   l1_res
+      | lfd1 =>
+         assert(lfd1 !< 0, "listener 1 created")
+
+         // Second listener on same port succeeds due to SO_REUSEPORT
+         l2_res = net::create_listener("127.0.0.1", 18081, 128)
+         l2_res
+            | lfd2 =>
+               assert(lfd2 !< 0, "listener 2 created on same port via SO_REUSEPORT")
+               net::close_socket(lfd2)
+            | err =>
+               assert(<->, "expected SO_REUSEPORT bind to succeed: " + err)
+
+         net::close_socket(lfd1)
+      | err =>
+         assert(<->, "create_listener failed: " + err)
+
+   0
+
+main!

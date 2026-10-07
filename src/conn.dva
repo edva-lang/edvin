@@ -1,0 +1,143 @@
+// src/conn.dva - Connection lifecycle, buffers, state machine, and connection table.
+
+#use libc
+#use sys
+#use "ring_buf"
+#use "parser"
+#use "http"
+
+#public
+
+#type ConnState <
+   ReadingHead,
+   ReadingBody,
+   WritingResponse,
+   Closed
+>
+
+#type Connection: (
+   fd: Int,
+   conn_id: Int,
+   state: ConnState,
+   in_buf: ring_buf::RingBuf,
+   parser: parser::Parser,
+   out_buf: Builder,
+   out_pos: Int,
+   is_keep_alive: <>,
+   requests_served: Int,
+   last_active_ts: Int,
+   recv_buf: Builder
+)
+
+#type Connections (Connection){}
+
+#type ConnTable: (
+   conns: Connections,
+   max_conns: Int,
+   active_count: Int,
+   next_id: Int
+)
+
+table_new: Int => ConnTable
+table_new = max_c =>
+   (
+      conns = Connections(),
+      max_conns = max_c,
+      active_count = 0,
+      next_id = 1
+   )
+
+conn_new: Int, Int, Int, parser::ParserLimits => Connection
+conn_new = fd, cid, in_cap, limits =>
+   (
+      fd = fd,
+      conn_id = cid,
+      state = ConnState(ReadingHead),
+      in_buf = ring_buf::new(in_cap),
+      parser = parser::new_parser(limits),
+      out_buf = {4096},
+      out_pos = 0,
+      is_keep_alive = <+>,
+      requests_served = 0,
+      last_active_ts = libc::time(sys::addr_null),
+      recv_buf = {4096}
+   )
+
+// Resets connection state to receive the next keep-alive request.
+conn_reset_for_next: Connection => ()
+conn_reset_for_next = c =>
+   c.state = ConnState(ReadingHead)
+   c.out_buf = {4096}
+   c.out_pos = 0
+   c.requests_served = c.requests_served + 1
+   c.last_active_ts = libc::time(sys::addr_null)
+   --|
+
+// Closes socket and marks connection as Closed.
+conn_close: Connection => ()
+conn_close = c =>
+   c.state [Closed] --|
+   c.state = ConnState(Closed)
+   c.fd !< 0 | libc::close(c.fd)
+   c.fd = -1
+   --|
+
+// Feeds raw received bytes from recv_buf into the connection's circular ring buffer.
+conn_feed_recv_bytes: Connection, Int => ()
+conn_feed_recv_bytes = c, num_bytes =>
+   raw = &c.recv_buf
+   num_bytes @ i =>
+      b = Int(@[raw + i u8])
+      ring_buf::write_byte(c.in_buf, b)
+   c.last_active_ts = libc::time(sys::addr_null)
+   --|
+
+// Adds a new connection to the table if under capacity.
+table_add: ConnTable, Int, Int, parser::ParserLimits => < Connection | String >
+table_add = tbl, fd, in_cap, limits =>
+   tbl.active_count !< tbl.max_conns
+      | --| <- "Connection limit reached" +>
+   cid = tbl.next_id
+   tbl.next_id = tbl.next_id + 1
+   c = conn_new(fd, cid, in_cap, limits)
+   tbl.conns += c
+   tbl.active_count = tbl.active_count + 1
+   <+ c ->
+
+is_closed: Connection => <>
+is_closed = c => c.state [Closed]
+
+// Finds active connection in table by connection ID.
+table_find_by_id: ConnTable, Int => < Connection | >
+table_find_by_id = tbl, cid =>
+   hit' = <-->
+   ?tbl.conns @ i =>
+      c = tbl.conns(i)!!
+      c.conn_id == cid && !is_closed(c)
+         |
+            hit' = <+ c +>
+            -->
+   hit'
+
+// Closes connection by ID and decrements active count.
+table_remove: ConnTable, Int => ()
+table_remove = tbl, cid =>
+   ?tbl.conns @ i =>
+      c = tbl.conns(i)!!
+      c.conn_id == cid && !is_closed(c)
+         |
+            conn_close(c)
+            tbl.active_count = tbl.active_count - 1
+            -->
+   --|
+
+// Prunes closed connections from table to reclaim array memory.
+table_prune_closed: ConnTable => ()
+table_prune_closed = tbl =>
+   new_conns = Connections()
+   ?tbl.conns @ i =>
+      c = tbl.conns(i)!!
+      !is_closed(c) | new_conns += c
+   tbl.conns = new_conns
+   tbl.active_count = ?new_conns
+   --|

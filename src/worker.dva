@@ -1,0 +1,305 @@
+// src/worker.dva - Per-core io_uring event loop, connection dispatch, and request lifecycle.
+
+#use libc
+#use str
+#use sys
+#use uring
+#use "http"
+#use "parser"
+#use "serializer"
+#use "router"
+#use "handler"
+#use "config"
+#use "net"
+#use "conn"
+#use "ring_buf"
+
+#public
+
+OP_ACCEPT_TAG = 1
+OP_RECV_TAG = 2
+OP_SEND_TAG = 3
+
+make_user_data: Int, Int => Int
+make_user_data = op_tag, cid => (op_tag .<. 32) .|. (cid .&. 4294967295)
+
+get_op_tag: Int => Int
+get_op_tag = ud => (ud .>. 32) .&. 255
+
+get_conn_id: Int => Int
+get_conn_id = ud => ud .&. 4294967295
+
+#type Worker: (
+   worker_id: Int,
+   cpu_id: Int,
+   ring: uring::Ring,
+   listen_fd: Int,
+   conns: conn::ConnTable,
+   config: config::Config,
+   registry: handler::Registry,
+   is_running: <>
+)
+
+worker_new: Int, Int, config::Config, handler::Registry => < Worker | String >
+worker_new = wid, cpuid, cfg, reg =>
+   ring_res = uring::new(1024)
+   ring_res
+      | ring =>
+         l_res = net::create_listener(cfg.listen.address, cfg.listen.port, 1024)
+         l_res
+            | lfd =>
+               tbl = conn::table_new(10000)
+               w = (
+                  worker_id = wid,
+                  cpu_id = cpuid,
+                  ring = ring,
+                  listen_fd = lfd,
+                  conns = tbl,
+                  config = cfg,
+                  registry = reg,
+                  is_running = <+>
+               )
+               submit_accept(w)
+               <+ w ->
+            | err =>
+               uring::close(ring)
+               <- "Failed to create listener: " + err +>
+      | err => <- "Failed to create io_uring: " + err +>
+
+// Submits an accept operation on the worker's SO_REUSEPORT listener.
+submit_accept: Worker => ()
+submit_accept = w =>
+   !w.is_running | --|
+   ud = make_user_data(OP_ACCEPT_TAG, 0)
+   uring::prep_accept(w.ring, w.listen_fd, sys::addr_null, sys::addr_null, 0, ud)
+   --|
+
+// Submits a recv operation on a connection into its receive buffer.
+submit_recv: Worker, conn::Connection => ()
+submit_recv = w, c =>
+   !w.is_running || conn::is_closed(c) | --|
+   ud = make_user_data(OP_RECV_TAG, c.conn_id)
+   buf_addr = &c.recv_buf
+   uring::prep_recv(w.ring, c.fd, buf_addr, 4096, 0, ud)
+   --|
+
+// Submits a send operation on a connection for its serialized response.
+submit_send: Worker, conn::Connection => ()
+submit_send = w, c =>
+   !w.is_running || conn::is_closed(c) | --|
+   rem = ?c.out_buf - c.out_pos
+   rem !> 0 | --|
+   ud = make_user_data(OP_SEND_TAG, c.conn_id)
+   buf_addr = &c.out_buf + c.out_pos
+   uring::prep_send(w.ring, c.fd, buf_addr, rem, 0, ud)
+   --|
+
+// Selects the site config matching the request's Host header, or defaults to first site.
+find_site: Worker, conn::Connection, http::RequestHead => config::SiteConfig
+find_site = w, c, head =>
+   host_opt = http::get_header(c.in_buf, head.headers, "host")
+   host_val = host_opt | s => s | ""
+   colon' = -1
+   hlen = ?host_val
+   hlen @ i =>
+      host_val(i) == ':' | (colon' = i; -->)
+   bare_host = colon' < 0 | host_val | host_val(0..colon')
+
+   match_site' = w.config.sites(0)!!
+   ?w.config.sites @ i =>
+      s = w.config.sites(i)!!
+      (s.host == bare_host || s.host == "*")
+         |
+            match_site' = s
+            -->
+   match_site'
+
+// Dispatches a parsed request head through the router and handler registry.
+dispatch_request: Worker, conn::Connection, http::RequestHead => ()
+dispatch_request = w, c, head =>
+   c.is_keep_alive = head.is_keep_alive
+   site = find_site(w, c, head)
+   rmatch_opt = router::match_route(site.router, head.method, head.path)
+   rmatch_opt
+      | rmatch =>
+         r = rmatch.route
+         params = rmatch.params
+         r.mode
+            [Fast]
+               h_opt = handler::get_fast(w.registry, r.handler_name)
+               h_opt
+                  | h_fn =>
+                     ctx = (head = head, params = params)
+                     outc = h_fn(ctx)
+                     outc
+                        [Respond res]
+                           serializer::serialize_into(res, <+ head +>, c.out_buf)
+                           c.state = conn::ConnState(WritingResponse)
+                           submit_send(w, c)
+                        |
+                           res_unsupp = http::response_error(501, "Streaming not yet supported")
+                           serializer::serialize_into(res_unsupp, <+ head +>, c.out_buf)
+                           c.state = conn::ConnState(WritingResponse)
+                           submit_send(w, c)
+                  |
+                     res_missing = http::response_error(500, "Handler missing: " + r.handler_name)
+                     serializer::serialize_into(res_missing, <+ head +>, c.out_buf)
+                     c.state = conn::ConnState(WritingResponse)
+                     submit_send(w, c)
+            [Blocking]
+               b_opt = handler::get_blocking(w.registry, r.handler_name)
+               b_opt
+                  | b_fn =>
+                     req = (head = head, params = params, body = "")
+                     res = b_fn(req)
+                     serializer::serialize_into(res, <+ head +>, c.out_buf)
+                     c.state = conn::ConnState(WritingResponse)
+                     submit_send(w, c)
+                  |
+                     res_missing = http::response_error(500, "Handler missing: " + r.handler_name)
+                     serializer::serialize_into(res_missing, <+ head +>, c.out_buf)
+                     c.state = conn::ConnState(WritingResponse)
+                     submit_send(w, c)
+      |
+         res404 = http::response_error(404, "Not Found")
+         serializer::serialize_into(res404, <+ head +>, c.out_buf)
+         c.state = conn::ConnState(WritingResponse)
+         submit_send(w, c)
+
+// Advances parser state for a connection, handling pipelined requests or waiting for more bytes.
+step_connection: Worker, conn::Connection => ()
+step_connection = w, c =>
+   outcome = parser::step(c.parser, c.in_buf)
+   outcome
+      [NeedMore]
+         submit_recv(w, c)
+      [HeadReady head]
+         dispatch_request(w, c, head)
+      [BodyChunk _]
+         step_connection(w, c)
+      [EndOfBody]
+         --|
+      [Error ep]
+         res_err = http::response_error(ep.status, ep.msg)
+         serializer::serialize_into(res_err, <-->, c.out_buf)
+         c.is_keep_alive = <->
+         c.state = conn::ConnState(WritingResponse)
+         submit_send(w, c)
+
+handle_accept: Worker, uring::CQE => ()
+handle_accept = w, cqe =>
+   client_fd = cqe.res
+   client_fd !< 0
+      |
+         c_res = conn::table_add(w.conns, client_fd, 8192, parser::default_limits!)
+         c_res
+            | c =>
+               submit_recv(w, c)
+            | _ =>
+               libc::close(client_fd)
+   submit_accept(w)
+
+handle_recv: Worker, Int, uring::CQE => ()
+handle_recv = w, cid, cqe =>
+   c_opt = conn::table_find_by_id(w.conns, cid)
+   c_opt
+      | c =>
+         bytes_read = cqe.res
+         bytes_read !> 0
+            |
+               conn::conn_close(c)
+               conn::table_remove(w.conns, cid)
+            |
+               conn::conn_feed_recv_bytes(c, bytes_read)
+               step_connection(w, c)
+      | --|
+
+handle_send: Worker, Int, uring::CQE => ()
+handle_send = w, cid, cqe =>
+   c_opt = conn::table_find_by_id(w.conns, cid)
+   c_opt
+      | c =>
+         bytes_sent = cqe.res
+         bytes_sent !> 0
+            |
+               conn::conn_close(c)
+               conn::table_remove(w.conns, cid)
+            |
+               c.out_pos = c.out_pos + bytes_sent
+               c.out_pos < ?c.out_buf
+                  | submit_send(w, c)
+                  |
+                     parser::consume_request(c.parser, c.in_buf)
+                     limit = w.config.limits.requests_per_connection
+                     can_keep = c.is_keep_alive && (c.requests_served + 1 < limit)
+                     can_keep
+                        |
+                           conn::conn_reset_for_next(c)
+                           ring_buf::count(c.in_buf) > 0
+                              | step_connection(w, c)
+                              | submit_recv(w, c)
+                        |
+                           conn::conn_close(c)
+                           conn::table_remove(w.conns, cid)
+      | --|
+
+handle_cqe: Worker, uring::CQE => ()
+handle_cqe = w, cqe =>
+   tag = get_op_tag(cqe.user_data)
+   cid = get_conn_id(cqe.user_data)
+   tag
+      [1] handle_accept(w, cqe)
+      [2] handle_recv(w, cid, cqe)
+      [3] handle_send(w, cid, cqe)
+      | --|
+
+// Checks connection deadlines (keep-alive idle timeout, header timeout, body timeout)
+// and closes connections that have exceeded their deadline. Returns closed count.
+worker_check_timeouts: Worker, Int => Int
+worker_check_timeouts = w, now =>
+   closed_count' = 0
+   ?w.conns.conns @ i =>
+      c = w.conns.conns(i)!!
+      !conn::is_closed(c)
+         |
+            elapsed = now - c.last_active_ts
+            timed_out' = <->
+            c.state
+               [ReadingHead]
+                  is_idle = c.requests_served > 0 && ring_buf::count(c.in_buf) == 0
+                  lim_idle = w.config.limits.keep_alive_idle_timeout
+                  lim_head = w.config.limits.time_to_complete_headers
+                  limit = is_idle | lim_idle | lim_head
+                  timed_out' = elapsed !< limit
+               [ReadingBody]
+                  timed_out' = elapsed !< w.config.limits.body_no_progress_timeout
+               [WritingResponse]
+                  timed_out' = elapsed !< w.config.limits.time_to_complete_headers
+            timed_out'
+               |
+                  conn::table_remove(w.conns, c.conn_id)
+                  closed_count' = closed_count' + 1
+   closed_count' > 0 | conn::table_prune_closed(w.conns)
+   closed_count'
+
+// Performs one event loop iteration: submits pending SQEs, waits for at least
+// wait_nr completions (or 0 for non-blocking poll), and processes them.
+worker_step: Worker, Int => Int
+worker_step = w, wait_nr =>
+   ret = uring::submit_and_wait(w.ring, wait_nr)
+   ret < 0 | --| ret
+   cqes = uring::reap(w.ring)
+   ?cqes @ i =>
+      cqe = cqes(i)!!
+      handle_cqe(w, cqe)
+   ?cqes
+
+worker_close: Worker => ()
+worker_close = w =>
+   w.is_running = <->
+   net::close_socket(w.listen_fd)
+   ?w.conns.conns @ i =>
+      c = w.conns.conns(i)!!
+      conn::conn_close(c)
+   uring::close(w.ring)
+   --|

@@ -26,26 +26,30 @@ dummy_blocking_handler = req =>
 main: () => Int
 main = !=>
    // 1. Parse valid configuration
-   cfg_text = "listen =\n" +
-      "  address = 127.0.0.1\n" +
-      "  port = 9090\n\n" +
-      "limits =\n" +
-      "  max_req_line = 4096\n" +
-      "  max_body_size = 1048576\n\n" +
-      "sites =\n" +
-      "  example.test =\n" +
-      "    root = public\n" +
-      "    routes =\n" +
-      "      greeting =\n" +
-      "        method = GET\n" +
-      "        path = /hello/:name\n" +
-      "        handler = app::greeting\n" +
-      "        mode = fast\n" +
-      "      submit =\n" +
-      "        method = POST\n" +
-      "        path = /submit\n" +
-      "        handler = app::submit\n" +
-      "        mode = blocking\n"
+   cfg_text = """
+      listen =
+        address = 127.0.0.1
+        port = 9090
+
+      limits =
+        max_req_line = 4096
+        max_body_size = 1048576
+
+      sites =
+        example.test =
+          root = public
+          routes =
+            greeting =
+              method = GET
+              path = /hello/:name
+              handler = app::greeting
+              mode = fast
+            submit =
+              method = POST
+              path = /submit
+              handler = app::submit
+              mode = blocking
+      """
 
    res = config::parse_config(cfg_text, "test.ccl")
    res
@@ -79,12 +83,21 @@ main = !=>
          assert(<->, "expected successful config parse")
 
    // 3. Rejection of invalid port
-   bad_port_text = "listen =\n  port = 999999\nsites =\n  test =\n    root = .\n"
+   bad_port_text = """
+      listen =
+        port = 999999
+      sites =
+        test =
+          root = .
+      """
    res_bad_port = config::parse_config(bad_port_text, "bad.ccl")
    assert(!<>(res_bad_port), "invalid port rejected")
 
    // 4. Rejection of config without sites
-   no_sites_text = "listen =\n  port = 8080\n"
+   no_sites_text = """
+      listen =
+        port = 8080
+      """
    res_no_sites = config::parse_config(no_sites_text, "no_sites.ccl")
    assert(!<>(res_no_sites), "config without sites rejected")
 
