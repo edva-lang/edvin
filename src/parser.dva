@@ -92,11 +92,8 @@ reset_for_next = p =>
 // Returns <+ pos +> or <-->.
 find_newline: ring_buf::RingBuf, Int => < Int | >
 find_newline = rb, from =>
-   cnt = ring_buf::count(rb)
-   from..cnt @ i =>
-      b = ring_buf::peek(rb, i)
-      b | val =>
-         val == 10 | --| <+ i +>
+   from..ring_buf::count(rb) @ i =>
+      ring_buf::peek(rb, i)!! == 10 | --| <+ i +>
    <-->
 
 // Incremental parsing step over ring buffer `rb`.
@@ -266,24 +263,21 @@ parse_header_line = p, rb, start_pos, end_pos =>
 
    // Reject space in header name per RFC 9112 §5.1
    start_pos..colon' @ i =>
-      b = ring_buf::peek(rb, i)
-      b | val =>
-         (val == 32 || val == 9) | --| <+ (400, "Whitespace in header name") +>
+      c = ring_buf::peek(rb, i)!!
+      c [32, 9] --| <+ (400, "Whitespace in header name") +>
 
    // Trim leading whitespace from value
    val_start' = colon' + 1
    0.. @
       val_start' !< val_end' | -->
-      b = ring_buf::peek(rb, val_start')
-      val = b | v => v | -1
-      (val == 32 || val == 9) | val_start' = val_start' + 1 | -->
+      c = ring_buf::peek(rb, val_start')!!
+      c [32, 9] (val_start' = val_start' + 1) | -->
 
    // Trim trailing whitespace from value
    0.. @
       val_end' !> val_start' | -->
-      b = ring_buf::peek(rb, val_end' - 1)
-      val = b | v => v | -1
-      (val == 32 || val == 9) | val_end' = val_end' - 1 | -->
+      c = ring_buf::peek(rb, val_end' - 1)!!
+      c [32, 9] (val_end' = val_end' - 1) | -->
 
    val_len = val_end' - val_start'
    val_len < 0 | val_len = 0
@@ -438,11 +432,11 @@ step_chunk_header = p, rb =>
 parse_hex_chunk_size: String => < Int | >
 parse_hex_chunk_size = s =>
    slen = ?s
-   slen == 0 | --| <-->
+   slen == 0 |-->
    val' = 0
    slen @ i =>
       c = s(i)
-      !str::is_hex(c) | --| <-->
+      !str::is_hex(c) |-->
       d = str::is_digit(c)
          | c - '0'
          | c !< 'A' && c !> 'F'
