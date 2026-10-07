@@ -130,21 +130,20 @@ parse_pattern = pattern =>
 // Checks if two route segment lists have an identical matching shape (ambiguous).
 is_shape_ambiguous: Segments, Segments => <>
 is_shape_ambiguous = s1, s2 =>
-   ?s1 != ?s2 | <-> |
-      ambig' = <+>
-      ?s1 @ i =>
-         seg1 = s1(i)!!
-         seg2 = s2(i)!!
-         seg1
-            [Lit l1]
-               seg2
-                  [Lit l2] (l1 != l2 | (ambig' = <->; -->))
-                  [Param _] (ambig' = <->; -->)
-            [Param _]
-               seg2
-                  [Lit _] (ambig' = <->; -->)
-                  [Param _] --^
-      ambig'
+   ?s1 != ?s2 |->
+   ?s1 @ i =>
+      seg1 = s1(i)!!
+      seg2 = s2(i)!!
+      seg1
+         [Lit l1]
+            seg2
+               [Lit l2] (l1 != l2 |->)
+               [Param _] --| <->
+         [Param _]
+            seg2
+               [Lit _] --| <->
+               [Param _] --^
+   <+>
 
 method_eq: http::Method, http::Method => <>
 method_eq = m1, m2 =>

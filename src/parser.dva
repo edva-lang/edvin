@@ -93,15 +93,11 @@ reset_for_next = p =>
 find_newline: ring_buf::RingBuf, Int => < Int | >
 find_newline = rb, from =>
    cnt = ring_buf::count(rb)
-   hit' = <-->
    from..cnt @ i =>
       b = ring_buf::peek(rb, i)
       b | val =>
-         val == 10
-            |
-               hit' = <+ i +>
-               -->
-   hit'
+         val == 10 | --| <+ i +>
+   <-->
 
 // Incremental parsing step over ring buffer `rb`.
 step: Parser, ring_buf::RingBuf => http::ParseOutcome
