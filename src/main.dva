@@ -1,3 +1,198 @@
-#use io
+// src/main.dva - Standalone CLI executable for Edvin HTTP/1.1 web server.
 
-io::out $ "Hello from edvin!"
+#use libc
+#use io
+#use str
+#use sys
+#use "edvin"
+#use "http"
+#use "router"
+#use "handler"
+#use "config"
+#use "server"
+
+shutdown_requested: <>
+shutdown_requested = <->
+
+sig_handler: Int => ()
+sig_handler = sig =>
+   shutdown_requested ::= <+>
+
+greeting_handler: handler::RequestContext => handler::FastOutcome
+greeting_handler = ctx =>
+   name_opt = router::get_param(ctx.params, "name")
+   name = name_opt | n => n | "World"
+   res = http::response_bytes(200, "text/plain", "Hello, " + name + "!\n")
+   handler::FastOutcome(Respond, res)
+
+plaintext_handler: handler::RequestContext => handler::FastOutcome
+plaintext_handler = ctx =>
+   res = http::response_bytes(200, "text/plain", "Hello, World!\n")
+   handler::FastOutcome(Respond, res)
+
+json_handler: handler::RequestContext => handler::FastOutcome
+json_handler = ctx =>
+   res = http::response_bytes(200, "application/json", "{\"message\":\"Hello, World!\"}\n")
+   handler::FastOutcome(Respond, res)
+
+print_help: () => ()
+print_help = !=>
+   help = """edvin - High-performance asynchronous HTTP/1.1 web server in Dva
+
+Usage:
+  edvin [options] [config_path]
+
+Options:
+  -c, --config <path>   Path to configuration file (default: edvin.ccl)
+  -w, --workers <count> Number of worker threads (default: 1)
+  -v, --version         Display version and exit
+  -h, --help            Display this help and exit
+"""
+   io::outs $ help
+
+raise_nofile_limit: () => ()
+raise_nofile_limit = !=>
+   rlim = (cur = 0, max = 0)
+   rc = libc::getrlimit(7, Addr(rlim))
+   rc == 0
+      |
+         rlim.cur < 65536 && rlim.max > rlim.cur
+            |
+               new_cur = rlim.max < 65536 | rlim.max | 65536
+               new_rlim = (cur = new_cur, max = rlim.max)
+               libc::setrlimit(7, Addr(new_rlim))
+   --|
+
+read_file_all: String => < String | String >
+read_file_all = path =>
+   fd = libc::open(path, 0)
+   fd < 0 | --| <- "Cannot open file: " + path +>
+   r = io::reader(fd)
+   // Read up to 16 MiB config file
+   content_opt = io::read_all(r, 16777216)
+   libc::close(fd)
+   content_opt
+      | content => <+ content ->
+      | <- "Failed to read file or file is empty: " + path +>
+
+main: () => Int
+main = !=>
+   cfg_path' = ++"edvin.ccl"
+   workers_opt' = 1
+   show_help' = <->
+   show_version' = <->
+
+   // Parse command line arguments
+   argc = sys::argc
+   i' = 1
+   0.. @
+      i' !< argc | -->
+      arg_opt = sys::argv(i')
+      arg = arg_opt | a => a | ""
+      arg
+         ["-h", "--help"]
+            show_help' = <+>
+            i' = i' + 1
+         ["-v", "--version"]
+            show_version' = <+>
+            i' = i' + 1
+         ["-c", "--config"]
+            i' + 1 < argc
+               |
+                  next_opt = sys::argv(i' + 1)
+                  cfg_path' = next_opt | n => n | "edvin.ccl"
+                  i' = i' + 2
+               |
+                  io::errs $ "edvin: option requires argument: " + arg
+                  libc::exit(1)
+         ["-w", "--workers"]
+            i' + 1 < argc
+               |
+                  next_opt = sys::argv(i' + 1)
+                  w_str = next_opt | n => n | "1"
+                  w_res = str::to_int(w_str)
+                  w_val = w_res | p => p.0 | 1
+                  workers_opt' = w_val > 0 | w_val | 1
+                  i' = i' + 2
+               |
+                  io::errs $ "edvin: option requires argument: " + arg
+                  libc::exit(1)
+         |
+            // Positional config path
+            (?arg > 0 && arg(0) != 45) | cfg_path' = arg
+            i' = i' + 1
+
+   show_version'
+      |
+         io::outs $ "edvin " + edvin::version!
+         --| 0
+
+   show_help'
+      |
+         print_help!
+         --| 0
+
+   raise_nofile_limit!
+
+   // Read and parse configuration file
+   file_res = read_file_all(cfg_path')
+   file_res
+      | cfg_text =>
+         cfg_res = config::parse_config(cfg_text, cfg_path')
+         cfg_res
+            | cfg =>
+               // Build handler registry
+               reg = handler::registry_new!
+               handler::register_fast(reg, "app::greeting", greeting_handler)
+               handler::register_fast(reg, "bench::plaintext", plaintext_handler)
+               handler::register_fast(reg, "bench::json", json_handler)
+
+               // Initialize server
+               srv_res = server::server_new(cfg, reg, workers_opt')
+               srv_res
+                  | srv =>
+                     // Install signal handlers
+                     // SIGPIPE (13) -> SIG_IGN (1)
+                     libc::signal(13, Addr(1))
+                     // SIGINT (2), SIGTERM (15) -> sig_handler
+                     sig_fn_ptr = @[Addr(sig_handler) Addr]
+                     libc::signal(2, sig_fn_ptr)
+                     libc::signal(15, sig_fn_ptr)
+
+                     banner = "edvin " + edvin::version! + " listening on http://" +
+                        cfg.listen.address + ":" + str::from_int(cfg.listen.port) +
+                        " (" + str::from_int(workers_opt') + " worker" +
+                        (workers_opt' > 1 | "s" | "") + ")"
+                     io::outs $ banner
+
+                     last_timeout_ts' = libc::time(Addr(0))
+
+                     // Main event loop
+                     0.. @
+                        shutdown_requested | -->
+                        cqes = server::server_step(srv, 0)
+                        // When idle, sleep 1ms in poll to prevent busy-spinning
+                        cqes == 0 | libc::poll(Addr(0), 0, 1)
+
+                        now = libc::time(Addr(0))
+                        now - last_timeout_ts' !< 1
+                           |
+                              server::server_check_timeouts(srv, now)
+                              last_timeout_ts' = now
+
+                     io::outs $ "Shutting down edvin gracefully..."
+                     server::server_close(srv)
+                     io::outs $ "edvin stopped."
+                     0
+                  | e =>
+                     io::errs $ "edvin: server initialization failed: " + e
+                     1
+            | e =>
+               io::errs $ "edvin: configuration error in " + cfg_path' + ":"
+               io::errs $ "  " + e
+               1
+      | e =>
+         io::errs $ "edvin: " + e
+         1
+
+main!

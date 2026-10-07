@@ -1,0 +1,167 @@
+// tests/test_cli.dva - End-to-end integration test for Edvin CLI and HTTP pipeline.
+
+#use libc
+#use io
+#use str
+#use "src/edvin"
+#use "src/http"
+#use "src/router"
+#use "src/handler"
+#use "src/config"
+#use "src/net"
+#use "src/server"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+hello_handler: handler::RequestContext => handler::FastOutcome
+hello_handler = ctx =>
+   name_opt = router::get_param(ctx.params, "name")
+   name = name_opt | n => n | "World"
+   res = http::response_bytes(200, "text/plain", "Hello, " + name + "!\n")
+   handler::FastOutcome(Respond, res)
+
+bench_handler: handler::RequestContext => handler::FastOutcome
+bench_handler = ctx =>
+   res = http::response_bytes(200, "text/plain", "Hello, World!\n")
+   handler::FastOutcome(Respond, res)
+
+client_connect: Int => Int
+client_connect = port =>
+   fd = libc::socket(net::AF_INET, net::SOCK_STREAM, 0)
+   assert(fd !< 0, "socket created")
+   ip_opt = net::parse_ipv4("127.0.0.1")
+   ip_addr = ip_opt | ip => ip | 0
+   addr = net::SockAddrIn((
+      sin_family = i16(net::AF_INET),
+      sin_port = i16(net::htons(port)),
+      sin_addr = i32(ip_addr),
+      sin_zero = 0
+   ))
+   rc = libc::connect(fd, Addr(addr), 16)
+   assert(rc == 0, "connected to server")
+   fd
+
+client_send: Int, String => ()
+client_send = fd, msg =>
+   sent = libc::send(fd, msg, ?msg, 0)
+   assert(sent == ?msg, "bytes sent")
+
+client_recv: Int => String
+client_recv = fd =>
+   b = {4096}
+   n = libc::recv(fd, &b, 4096, 0)
+   assert(n > 0, "bytes received")
+   ?b = n
+   +b
+
+main: () => Int
+main = !=>
+   test_port = 19095
+
+   cfg_text = """
+      listen =
+        address = 127.0.0.1
+        port = 19095
+
+      limits =
+        keep_alive_idle_timeout = 10
+        time_to_complete_headers = 5
+
+      sites =
+        * =
+          root = public
+          routes =
+            greeting =
+              method = GET
+              path = /hello/:name
+              handler = app::greeting
+              mode = fast
+            bench =
+              method = GET
+              path = /plaintext
+              handler = bench::plaintext
+              mode = fast
+      """
+
+   cfg_res = config::parse_config(cfg_text, "cli_test.ccl")
+   cfg = cfg_res!!
+
+   reg = handler::registry_new!
+   handler::register_fast(reg, "app::greeting", hello_handler)
+   handler::register_fast(reg, "bench::plaintext", bench_handler)
+
+   srv_res = server::server_new(cfg, reg, 2)
+   srv = srv_res!!
+   assert(srv.is_running, "server is running")
+
+   // 1. Test dynamic route /hello/Tester
+   c1 = client_connect(test_port)
+   0..5 @ _ => server::server_poll(srv)
+
+   client_send(c1, "GET /hello/Tester HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   0..5 @ _ => server::server_poll(srv)
+   res1 = client_recv(c1)
+   assert(str_starts_with(res1, "HTTP/1.1 200 OK\r\n"), "c1 200 OK")
+   assert(str_contains(res1, "Hello, Tester!\n"), "c1 greeting body")
+
+   // 2. Test keep-alive pipelined request on same connection
+   client_send(c1, "GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   0..5 @ _ => server::server_poll(srv)
+   res2 = client_recv(c1)
+   assert(str_starts_with(res2, "HTTP/1.1 200 OK\r\n"), "c1 pipelined 200 OK")
+   assert(str_contains(res2, "Hello, World!\n"), "c1 plaintext body")
+   libc::close(c1)
+
+   // 3. Test static file serving /index.html
+   c2 = client_connect(test_port)
+   0..5 @ _ => server::server_poll(srv)
+
+   client_send(c2, "GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   0..5 @ _ => server::server_poll(srv)
+   res3 = client_recv(c2)
+   assert(str_starts_with(res3, "HTTP/1.1 200 OK\r\n"), "c2 static file 200 OK")
+   assert(str_contains(res3, "Content-Type: text/html"), "c2 html content-type")
+   assert(str_contains(res3, "Welcome to Edvin"), "c2 static content")
+   libc::close(c2)
+
+   // 4. Test 404 Not Found
+   c3 = client_connect(test_port)
+   0..5 @ _ => server::server_poll(srv)
+
+   client_send(c3, "GET /nonexistent.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   0..5 @ _ => server::server_poll(srv)
+   res4 = client_recv(c3)
+   assert(str_starts_with(res4, "HTTP/1.1 404 Not Found\r\n"), "c3 404 Not Found")
+   libc::close(c3)
+
+   server::server_close(srv)
+   assert(!srv.is_running, "server cleanly stopped")
+   0
+
+str_starts_with: String, String => <>
+str_starts_with = s, prefix =>
+   plen = ?prefix
+   ?s < plen | --| <->
+   s(0..plen) == prefix
+
+str_contains: String, String => <>
+str_contains = s, sub =>
+   sub_len = ?sub
+   sub_len == 0 | --| <+>
+   s_len = ?s
+   s_len < sub_len | --| <->
+   limit = s_len - sub_len + 1
+   found' = <->
+   limit @ i =>
+      s(i..i + sub_len) == sub
+         |
+            found' = <+>
+            -->
+   found'
+
+main!

@@ -1,0 +1,32 @@
+listen =
+  address = 127.0.0.1
+  port = 8080
+
+limits =
+  keep_alive_idle_timeout = 30
+  time_to_complete_headers = 10
+  body_no_progress_timeout = 30
+  max_req_line = 8192
+  max_headers_size = 32768
+  max_headers_count = 100
+  max_body_size = 16777216
+
+sites =
+  * =
+    root = public
+    routes =
+      greeting =
+        method = GET
+        path = /hello/:name
+        handler = app::greeting
+        mode = fast
+      plaintext =
+        method = GET
+        path = /plaintext
+        handler = bench::plaintext
+        mode = fast
+      json =
+        method = GET
+        path = /json
+        handler = bench::json
+        mode = fast
