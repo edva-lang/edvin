@@ -1,0 +1,6 @@
+edvin-design.md
+build/
+*.ll
+*.o
+edvin
+.edva/
