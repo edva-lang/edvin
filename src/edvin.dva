@@ -4,6 +4,9 @@
 #use "http"
 #use "parser"
 #use "serializer"
+#use "router"
+#use "handler"
+#use "config"
 
 #public
 

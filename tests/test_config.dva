@@ -1,0 +1,93 @@
+// tests/test_config.dva - Unit tests for configuration parsing and registry validation.
+
+#use libc
+#use io
+#use str
+#use "src/http"
+#use "src/router"
+#use "src/handler"
+#use "src/config"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+dummy_fast_handler: handler::RequestContext => handler::FastOutcome
+dummy_fast_handler = ctx =>
+   handler::FastOutcome(Respond, http::response_empty(200))
+
+dummy_blocking_handler: handler::OwnedRequest => http::Response
+dummy_blocking_handler = req =>
+   http::response_empty(200)
+
+main: () => Int
+main = !=>
+   // 1. Parse valid configuration
+   cfg_text = "listen =\n" +
+      "  address = 127.0.0.1\n" +
+      "  port = 9090\n\n" +
+      "limits =\n" +
+      "  max_req_line = 4096\n" +
+      "  max_body_size = 1048576\n\n" +
+      "sites =\n" +
+      "  example.test =\n" +
+      "    root = public\n" +
+      "    routes =\n" +
+      "      greeting =\n" +
+      "        method = GET\n" +
+      "        path = /hello/:name\n" +
+      "        handler = app::greeting\n" +
+      "        mode = fast\n" +
+      "      submit =\n" +
+      "        method = POST\n" +
+      "        path = /submit\n" +
+      "        handler = app::submit\n" +
+      "        mode = blocking\n"
+
+   res = config::parse_config(cfg_text, "test.ccl")
+   res
+      | cfg =>
+         assert(cfg.listen.address == "127.0.0.1", "listen address")
+         assert(cfg.listen.port == 9090, "listen port")
+         assert(cfg.limits.max_req_line == 4096, "custom limit max_req_line")
+         assert(cfg.limits.max_body_size == 1048576, "custom limit max_body_size")
+         assert(cfg.limits.max_headers_size == 32768, "default limit max_headers_size")
+         assert(?cfg.sites == 1, "1 site defined")
+
+         site = cfg.sites(0)!!
+         assert(site.host == "example.test", "site host")
+         assert(site.root == "public", "site root")
+         assert(?site.router.routes == 2, "2 routes registered")
+
+         // 2. Cross-validation with HandlerRegistry
+         reg = handler::registry_new!
+         handler::register_fast(reg, "app::greeting", dummy_fast_handler)
+
+         // Incomplete registry (missing app::submit)
+         v_fail = config::validate_with_registry(cfg, reg)
+         assert(!<>(v_fail), "validation fails when blocking handler is missing")
+
+         // Complete registry
+         handler::register_blocking(reg, "app::submit", dummy_blocking_handler)
+         v_ok = config::validate_with_registry(cfg, reg)
+         assert(<>(v_ok), "validation succeeds when all handlers are registered")
+      | err =>
+         io::out $ "Config parse failed: " + err
+         assert(<->, "expected successful config parse")
+
+   // 3. Rejection of invalid port
+   bad_port_text = "listen =\n  port = 999999\nsites =\n  test =\n    root = .\n"
+   res_bad_port = config::parse_config(bad_port_text, "bad.ccl")
+   assert(!<>(res_bad_port), "invalid port rejected")
+
+   // 4. Rejection of config without sites
+   no_sites_text = "listen =\n  port = 8080\n"
+   res_no_sites = config::parse_config(no_sites_text, "no_sites.ccl")
+   assert(!<>(res_no_sites), "config without sites rejected")
+
+   0
+
+main!

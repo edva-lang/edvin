@@ -1,0 +1,243 @@
+// src/router.dva - URL routing, segment matching, parameter capture, and ambiguity checks.
+
+#use str
+#use "http"
+
+#public
+
+#type Param: (
+   name: String,
+   value: String
+)
+
+#type RouteParams (Param){}
+
+#type Segment <
+   Lit(String),
+   Param(String)
+>
+
+#type Segments (Segment){}
+
+#type HandlerMode <
+   Fast,
+   Blocking
+>
+
+#type Route: (
+   name: String,
+   method: http::Method,
+   pattern: String,
+   segments: Segments,
+   handler_name: String,
+   mode: HandlerMode
+)
+
+#type Routes (Route){}
+
+#type Router: (
+   routes: Routes
+)
+
+#type RouteMatch: (
+   route: Route,
+   params: RouteParams
+)
+
+router_new: () => Router
+router_new = !=> Router((Routes()))
+
+// Percent-decodes a string. Rejects invalid escapes or embedded NUL bytes.
+percent_decode: String => < String | >
+percent_decode = s =>
+   slen = ?s
+   out = {slen}
+   err' = <->
+   i' = 0
+   0.. @
+      i' !< slen | -->
+      c = s(i')
+      c == 37
+         |
+            // Found '%'
+            i' + 2 !< slen
+               |
+                  err' = <+>
+                  -->
+            h1 = s(i' + 1)
+            h2 = s(i' + 2)
+            !str::is_hex(h1) || !str::is_hex(h2)
+               |
+                  err' = <+>
+                  -->
+            v1 = hex_val(h1)
+            v2 = hex_val(h2)
+            byte_val = (v1 .<. 4) + v2
+            // Reject embedded NUL byte
+            byte_val == 0
+               |
+                  err' = <+>
+                  -->
+            out += byte_val
+            i' = i' + 3
+         |
+            out += c
+            i' = i' + 1
+   err' |-->
+   <+ +out +>
+
+hex_val: Int => Int
+hex_val = c =>
+   str::is_digit(c)
+      | c - '0'
+      | c !< 'A' && c !> 'F'
+         | c - 'A' + 10
+         | c - 'a' + 10
+
+// Splits a path string into segment strings by '/' delimiter.
+split_path: String => (String){}
+split_path = path =>
+   out: (String){}
+   plen = ?path
+   plen == 0 | --| out
+   cur = {plen}
+   plen @ i =>
+      c = path(i)
+      c == 47
+         |
+            ?cur > 0
+               |
+                  out += +cur
+                  cur = {plen}
+         |
+            cur += c
+   ?cur > 0 | out += +cur
+   out
+
+// Parses a route pattern like "/hello/:name" into Segments.
+parse_pattern: String => < Segments | String >
+parse_pattern = pattern =>
+   plen = ?pattern
+   plen == 0 || pattern(0) != '/'
+      | --| <- "Route pattern must start with '/'" +>
+   raw_segs = split_path(pattern)
+   num = ?raw_segs
+   segs = Segments()
+   num @ i =>
+      raw = raw_segs(i)!!
+      rlen = ?raw
+      rlen > 0
+         |
+            raw(0) == ':'
+               |
+                  rlen < 2
+                     | --| <- "Empty parameter name in pattern: " + pattern +>
+                  param_name = raw(1..rlen)
+                  segs += Segment(Param, param_name)
+               |
+                  segs += Segment(Lit, raw)
+   <+ segs ->
+
+// Checks if two route segment lists have an identical matching shape (ambiguous).
+is_shape_ambiguous: Segments, Segments => <>
+is_shape_ambiguous = s1, s2 =>
+   ?s1 != ?s2 | <-> |
+      ambig' = <+>
+      ?s1 @ i =>
+         seg1 = s1(i)!!
+         seg2 = s2(i)!!
+         seg1
+            [Lit l1]
+               seg2
+                  [Lit l2] (l1 != l2 | (ambig' = <->; -->))
+                  [Param _] (ambig' = <->; -->)
+            [Param _]
+               seg2
+                  [Lit _] (ambig' = <->; -->)
+                  [Param _] --^
+      ambig'
+
+method_eq: http::Method, http::Method => <>
+method_eq = m1, m2 =>
+   s1 = http::method_to_str(m1)
+   s2 = http::method_to_str(m2)
+   str::cmp(s1, s2) == 0
+
+// Adds a route to the router, validating against ambiguous duplicates.
+add_route: Router, String, http::Method, String, String, HandlerMode => < | String >
+add_route = router, name, method, pattern, handler_name, mode =>
+   segs_res = parse_pattern(pattern)
+   segs_res
+      | segs =>
+         ambig_err' = ++""
+         ?router.routes @ i =>
+            existing = router.routes(i)!!
+            method_eq(existing.method, method)
+               |
+                  is_shape_ambiguous(existing.segments, segs)
+                     |
+                        ambig_err' = "Ambiguous route pattern '" + pattern +
+                           "' conflicts with '" + existing.pattern + "'"
+                        -->
+
+         ?ambig_err' > 0
+            | <- ambig_err' ->
+            |
+               r = (name, method, pattern, segs, handler_name, mode)
+               router.routes += r
+               <++>
+      | err => <- err ->
+
+// Matches a method and path against registered routes.
+// Literal segments take precedence over parameters.
+match_route: Router, http::Method, String => < RouteMatch | >
+match_route = router, method, path =>
+   path_segs = split_path(path)
+   num_segs = ?path_segs
+   best_route' = <-->
+   best_params' = RouteParams()
+   best_score' = -1
+
+   ?router.routes @ i =>
+      r = router.routes(i)!!
+      method_eq(r.method, method) && ?r.segments == num_segs
+         |
+            matched' = <+>
+            score' = 0
+            params = RouteParams()
+            num_segs @ j =>
+               r_seg = r.segments(j)!!
+               p_val = path_segs(j)!!
+               r_seg
+                  [Lit l]
+                     l == p_val
+                        | (score' = score' * 2 + 2)
+                        | (matched' = <->; -->)
+                  [Param pname]
+                     dec_opt = percent_decode(p_val)
+                     dec_opt
+                        | dec_val =>
+                           params += (pname, dec_val)
+                           score' = score' * 2 + 1
+                        | (matched' = <->; -->)
+
+            matched' && score' > best_score'
+               |
+                  best_score' = score'
+                  best_route' = <+ r +>
+                  best_params' = params
+
+   best_route'
+      | r => <+ (r, best_params') +>
+      | <-->
+
+get_param: RouteParams, String => < String | >
+get_param = params, name =>
+   hit' = <-->
+   ?params @ i =>
+      p = params(i)!!
+      p.name == name
+         |
+            hit' = <+ p.value +>
+            -->
+   hit'

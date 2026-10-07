@@ -31,9 +31,9 @@ serialize_into = res, head_opt, out =>
    ?res.headers @ i =>
       h = res.headers(i)!!
       low = to_lower(h.name)
-      low == "content-length" | has_cl' = <+>
-      low == "transfer-encoding" | has_te' = <+>
-      low == "server" | has_server' = <+>
+      has_cl' = has_cl' || low == "content-length"
+      has_te' = has_te' || low == "transfer-encoding"
+      has_server' = has_server' || low == "server"
 
    !has_server' | out += "Server: Edvin/0.1.0\r\n"
 
@@ -45,11 +45,12 @@ serialize_into = res, head_opt, out =>
       out += hdr.value
       out += "\r\n"
 
-   // 3. Body framing
-   is_no_body = res.status == 204 || res.status == 304 || (res.status !< 100 && res.status < 200)
-
-   is_no_body
-      |
+   // 3. Body framing: 1xx, 204, and 304 must never have a body
+   res.status
+      [204, 304]
+         out += "\r\n"
+         --|
+      [< 200]
          out += "\r\n"
          --|
 

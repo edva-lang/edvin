@@ -1,0 +1,235 @@
+// src/config.dva - Configuration model, edvin.ccl parsing, and validation.
+
+#use libc
+#use str
+#use ccl
+#use "http"
+#use "router"
+#use "handler"
+
+#public
+
+#type ServerLimits: (
+   max_req_line: Int,
+   max_headers_size: Int,
+   max_headers_count: Int,
+   max_body_size: Int,
+   keep_alive_idle_timeout: Int,
+   time_to_complete_headers: Int,
+   body_no_progress_timeout: Int,
+   blocking_handler_deadline: Int,
+   requests_per_connection: Int
+)
+
+#type ListenConfig: (
+   address: String,
+   port: Int
+)
+
+#type SiteConfig: (
+   host: String,
+   root: String,
+   router: router::Router
+)
+
+#type Sites (SiteConfig){}
+
+#type Config: (
+   listen: ListenConfig,
+   limits: ServerLimits,
+   sites: Sites
+)
+
+default_limits: () => ServerLimits
+default_limits = !=> (
+   8192,
+   32768,
+   100,
+   16777216,
+   30,
+   10,
+   30,
+   30,
+   1000
+)
+
+default_config: () => Config
+default_config = !=> (
+   ("127.0.0.1", 8080),
+   default_limits!,
+   Sites()
+)
+
+parse_pos_int: String => < Int | >
+parse_pos_int = s =>
+   slen = ?s
+   slen == 0 | --| <-->
+   val' = 0
+   slen @ i =>
+      c = s(i)
+      !str::is_digit(c) | --| <-->
+      val' = val' * 10 + (c - '0')
+   <+ val' +>
+
+parse_method: String => < http::Method | >
+parse_method = s =>
+   s
+      ["GET"] <+ http::Method(Get) +>
+      ["HEAD"] <+ http::Method(Head) +>
+      ["POST"] <+ http::Method(Post) +>
+      ["PUT"] <+ http::Method(Put) +>
+      ["DELETE"] <+ http::Method(Delete) +>
+      ["OPTIONS"] <+ http::Method(Options) +>
+      ["PATCH"] <+ http::Method(Patch) +>
+      | <-->
+
+parse_handler_mode: String => < router::HandlerMode | >
+parse_handler_mode = s =>
+   s
+      ["fast"] <+ router::HandlerMode(Fast) +>
+      ["blocking"] <+ router::HandlerMode(Blocking) +>
+      | <-->
+
+// Parses edvin.ccl source text and returns validated Config or error message.
+parse_config: String, String => < Config | String >
+parse_config = src, filename =>
+   ccl_res = ccl::parse(src, filename)
+   ccl_res
+      | doc =>
+         cfg' = default_config!
+
+         // 1. Listen section
+         listen_sec = ccl::get_section(doc, "listen")
+         listen_sec
+            | ldoc =>
+               addr = ccl::get(ldoc, "address") | a => a | "127.0.0.1"
+               port_str = ccl::get(ldoc, "port") | p => p | "8080"
+               port_opt = parse_pos_int(port_str)
+               port_opt
+                  | port_val =>
+                     (port_val < 1 || port_val > 65535)
+                        | --| <- "Invalid listen port in config: " + port_str +>
+                     cfg'.listen = (addr, port_val)
+                  | --| <- "Invalid non-integer port in config: " + port_str +>
+
+         // 2. Limits section
+         limits_sec = ccl::get_section(doc, "limits")
+         limits_sec
+            | lim_doc =>
+               cfg'.limits.max_req_line = get_limit(lim_doc, "max_req_line",
+                  cfg'.limits.max_req_line)
+               cfg'.limits.max_headers_size = get_limit(lim_doc, "max_headers_size",
+                  cfg'.limits.max_headers_size)
+               cfg'.limits.max_headers_count = get_limit(lim_doc, "max_headers_count",
+                  cfg'.limits.max_headers_count)
+               cfg'.limits.max_body_size = get_limit(lim_doc, "max_body_size",
+                  cfg'.limits.max_body_size)
+               cfg'.limits.keep_alive_idle_timeout = get_limit(lim_doc,
+                  "keep_alive_idle_timeout", cfg'.limits.keep_alive_idle_timeout)
+               cfg'.limits.time_to_complete_headers = get_limit(lim_doc,
+                  "time_to_complete_headers", cfg'.limits.time_to_complete_headers)
+               cfg'.limits.body_no_progress_timeout = get_limit(lim_doc,
+                  "body_no_progress_timeout", cfg'.limits.body_no_progress_timeout)
+               cfg'.limits.blocking_handler_deadline = get_limit(lim_doc,
+                  "blocking_handler_deadline", cfg'.limits.blocking_handler_deadline)
+               cfg'.limits.requests_per_connection = get_limit(lim_doc,
+                  "requests_per_connection", cfg'.limits.requests_per_connection)
+
+         // 3. Sites section
+         sites_sec = ccl::get_section(doc, "sites")
+         sites_sec
+            | sdoc =>
+               err' = ++""
+               ?sdoc.entries @ i =>
+                  se = sdoc.entries(i)!!
+                  site_host = se.key
+                  se.val
+                     [Block site_doc]
+                        root = ccl::get(site_doc, "root") | r => r | ""
+                        site_router = router::router_new!
+
+                        routes_sec = ccl::get_section(site_doc, "routes")
+                        routes_sec
+                           | rsec =>
+                              ?rsec.entries @ j =>
+                                 re = rsec.entries(j)!!
+                                 rname = re.key
+                                 re.val
+                                    [Block rdoc]
+                                       m_str = ccl::get(rdoc, "method") | s => s | ""
+                                       m_opt = parse_method(m_str)
+                                       m_opt
+                                          | meth =>
+                                             p_str = ccl::get(rdoc, "path") | s => s | ""
+                                             h_str = ccl::get(rdoc, "handler") | s => s | ""
+                                             ?h_str == 0
+                                                |
+                                                   err' = "Route '" + rname +
+                                                      "' is missing 'handler'"
+                                                   -->
+                                             mod_str = ccl::get(rdoc, "mode") | s => s | "fast"
+                                             mod_opt = parse_handler_mode(mod_str)
+                                             mod_opt
+                                                | mode =>
+                                                   add_res = router::add_route(site_router,
+                                                      rname, meth, p_str, h_str, mode)
+                                                   add_res !| add_err =>
+                                                      err' = "Site '" + site_host + "': " +
+                                                         add_err
+                                                      -->
+                                                |
+                                                   err' = "Route '" + rname +
+                                                      "' has invalid mode: " + mod_str
+                                                   -->
+                                          |
+                                             err' = "Route '" + rname +
+                                                "' has invalid method: " + m_str
+                                             -->
+                                    |
+                                       err' = "Route '" + rname + "' must be a block"
+                                       -->
+
+                        ?err' == 0 | cfg'.sites += (site_host, root, site_router)
+                     |
+                        err' = "Site '" + site_host + "' must be a block"
+                        -->
+
+               ?err' > 0 | --| <- err' +>
+            | --| <- "Missing 'sites' section in configuration" +>
+
+         ?cfg'.sites == 0 | --| <- "Configuration must define at least one site" +>
+         <+ cfg' ->
+      | err => <- err.msg +>
+
+get_limit: ccl::CclDoc, String, Int => Int
+get_limit = doc, key, default_val =>
+   val_opt = ccl::get(doc, key)
+   val_opt
+      | v_str =>
+         n_opt = parse_pos_int(v_str)
+         n_opt | n => n | default_val
+      | default_val
+
+// Validates that every route in the configuration references a handler that is
+// compiled and registered in the handler registry with matching execution mode.
+validate_with_registry: Config, handler::Registry => < | String >
+validate_with_registry = cfg, reg =>
+   err' = ++""
+   ?cfg.sites @ i =>
+      site = cfg.sites(i)!!
+      ?site.router.routes @ j =>
+         r = site.router.routes(j)!!
+         r.mode
+            [Fast]
+               !handler::has_fast(reg, r.handler_name)
+                  |
+                     err' = "Site '" + site.host + "' route '" + r.name +
+                        "': fast handler '" + r.handler_name + "' is not registered"
+                     -->
+            [Blocking]
+               !handler::has_blocking(reg, r.handler_name)
+                  |
+                     err' = "Site '" + site.host + "' route '" + r.name +
+                        "': blocking handler '" + r.handler_name + "' is not registered"
+                     -->
+   ?err' > 0 | <- err' -> | <++>

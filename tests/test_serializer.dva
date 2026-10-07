@@ -41,15 +41,15 @@ main = !=>
 
    // 2. HEAD request: includes Content-Length, omits body
    head_req = (
-      http::Method(Head),
-      "/test",
-      "/test",
-      "",
-      http::Version(Http11),
-      http::HeaderSpans(),
-      0,
-      <->,
-      <+>
+      method = http::Method(Head),
+      raw_target = "/test",
+      path = "/test",
+      query = "",
+      version = http::Version(Http11),
+      headers = http::HeaderSpans(),
+      content_length = 0,
+      is_chunked = <->,
+      is_keep_alive = <+>
    )
    s_head = serializer::serialize_response(res1, <+ head_req +>)
    assert(contains_str(s_head, "HTTP/1.1 200 OK\r\n"), "HEAD status line")

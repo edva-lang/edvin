@@ -1,0 +1,79 @@
+// tests/test_router.dva - Unit tests for router, pattern parsing, matching, and ambiguity checks.
+
+#use libc
+#use io
+#use str
+#use "src/ring_buf"
+#use "src/http"
+#use "src/router"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+main: () => Int
+main = !=>
+   r = router::router_new!
+
+   m_get = http::Method(Get)
+   h_fast = router::HandlerMode(Fast)
+   h_block = router::HandlerMode(Blocking)
+
+   // 1. Register literal and param routes
+   res1 = router::add_route(r, "greeting", m_get, "/hello/:name", "app::greeting", h_fast)
+   assert(<>(res1), "add_route /hello/:name succeeded")
+
+   res2 = router::add_route(r, "greeting_special", m_get, "/hello/special", "app::special", h_fast)
+   assert(<>(res2), "add_route /hello/special succeeded")
+
+   // 2. Reject ambiguous route (same shape with another param name)
+   res_ambig = router::add_route(r, "greeting_alt", m_get, "/hello/:user", "app::alt", h_fast)
+   assert(!<>(res_ambig), "ambiguous route /hello/:user rejected")
+
+   // 3. Match param route and decode percent-escapes
+   m1 = router::match_route(r, http::Method(Get), "/hello/Alice%20Smith")
+   m1
+      | match1 =>
+         assert(match1.route.name == "greeting", "matched greeting route")
+         param_opt = router::get_param(match1.params, "name")
+         param_val = param_opt | s => s | ""
+         assert(param_val == "Alice Smith", "percent decoded parameter Alice Smith")
+      | assert(<->, "expected match for /hello/Alice%20Smith")
+
+   // 4. Literal precedence: /hello/special matches greeting_special, not greeting
+   m2 = router::match_route(r, http::Method(Get), "/hello/special")
+   m2
+      | match2 =>
+         assert(match2.route.name == "greeting_special", "literal route took precedence")
+      | assert(<->, "expected match for /hello/special")
+
+   // 5. Method mismatch
+   m3 = router::match_route(r, http::Method(Post), "/hello/world")
+   assert(!<>(m3), "method mismatch returns no match")
+
+   // 6. Path mismatch
+   m4 = router::match_route(r, http::Method(Get), "/nonexistent")
+   assert(!<>(m4), "unregistered path returns no match")
+
+   // 7. Multi-segment param route
+   res5 = router::add_route(
+      r, "post_comments", m_get, "/users/:user_id/posts/:post_id", "app::post_comments", h_block)
+   assert(<>(res5), "add_route /users/:user_id/posts/:post_id succeeded")
+
+   m5 = router::match_route(r, http::Method(Get), "/users/42/posts/101")
+   m5
+      | match5 =>
+         assert(match5.route.name == "post_comments", "matched post_comments")
+         u_opt = router::get_param(match5.params, "user_id")
+         p_opt = router::get_param(match5.params, "post_id")
+         assert((u_opt | s => s | "") == "42", "user_id == 42")
+         assert((p_opt | s => s | "") == "101", "post_id == 101")
+         assert(match5.route.mode [Blocking], "mode is Blocking")
+      | assert(<->, "expected match for multi-segment route")
+
+   0
+
+main!

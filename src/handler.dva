@@ -1,0 +1,95 @@
+// src/handler.dva - Fast and blocking handler signatures, request contexts, and registry.
+
+#use "http"
+#use "router"
+
+#public
+
+#type RequestContext: (
+   head: http::RequestHead,
+   params: router::RouteParams
+)
+
+#type BodyConsumer: (
+   on_chunk: (String => < | http::Response >),
+   on_end: (() => http::Response)
+)
+
+#type FastOutcome <
+   Respond(http::Response),
+   Stream(BodyConsumer)
+>
+
+#type OwnedRequest: (
+   head: http::RequestHead,
+   params: router::RouteParams,
+   body: String
+)
+
+#type FastEntry: (
+   name: String,
+   handler: (RequestContext => FastOutcome)
+)
+
+#type FastEntries (FastEntry){}
+
+#type BlockingEntry: (
+   name: String,
+   handler: (OwnedRequest => http::Response)
+)
+
+#type BlockingEntries (BlockingEntry){}
+
+#type Registry: (
+   fast: FastEntries,
+   blocking: BlockingEntries
+)
+
+registry_new: () => Registry
+registry_new = !=> (FastEntries(), BlockingEntries())
+
+register_fast: Registry, String, (RequestContext => FastOutcome) => ()
+register_fast = reg, name, h =>
+   reg.fast += (name, h)
+   --|
+
+register_blocking: Registry, String, (OwnedRequest => http::Response) => ()
+register_blocking = reg, name, h =>
+   reg.blocking += (name, h)
+   --|
+
+get_fast: Registry, String => < (RequestContext => FastOutcome) | >
+get_fast = reg, name =>
+   hit' = <-->
+   ?reg.fast @ i =>
+      e = reg.fast(i)!!
+      e.name == name
+         |
+            hit' = <+ e.handler +>
+            -->
+   hit'
+
+get_blocking: Registry, String => < (OwnedRequest => http::Response) | >
+get_blocking = reg, name =>
+   hit' = <-->
+   ?reg.blocking @ i =>
+      e = reg.blocking(i)!!
+      e.name == name
+         |
+            hit' = <+ e.handler +>
+            -->
+   hit'
+
+has_fast: Registry, String => <>
+has_fast = reg, name =>
+   opt = get_fast(reg, name)
+   opt | _ => <+> | <->
+
+has_blocking: Registry, String => <>
+has_blocking = reg, name =>
+   opt = get_blocking(reg, name)
+   opt | _ => <+> | <->
+
+has_handler: Registry, String => <>
+has_handler = reg, name =>
+   has_fast(reg, name) || has_blocking(reg, name)
