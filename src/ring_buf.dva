@@ -3,6 +3,9 @@
 #use libc
 #use str
 
+#foreign "c"
+   memchr : (Addr, Int, Int) => Addr
+
 #public
 
 #type RingBuf: (
@@ -42,6 +45,28 @@ write_byte = rb, byte_val =>
    rb.w_head = (rb.w_head + 1) % rb.cap
    rb.count = rb.count + 1
    <+>
+
+write_bytes: RingBuf, Addr, Int => Int
+write_bytes = rb, src_addr, n =>
+   n !> 0 | --| 0
+   space = rb.cap - rb.count
+   to_write = n < space | n | space
+   to_write !> 0 | --| 0
+   raw = &rb.buf
+   first_chunk = rb.cap - rb.w_head
+   to_write !> first_chunk
+      |
+         libc::memcpy(raw + rb.w_head, src_addr, to_write)
+         rb.w_head = (rb.w_head + to_write) % rb.cap
+         rb.count = rb.count + to_write
+         to_write
+      |
+         libc::memcpy(raw + rb.w_head, src_addr, first_chunk)
+         rem = to_write - first_chunk
+         libc::memcpy(raw, src_addr + first_chunk, rem)
+         rb.w_head = rem
+         rb.count = rb.count + to_write
+         to_write
 
 write_str: RingBuf, String => Int
 write_str = rb, s =>
@@ -83,8 +108,34 @@ advance = rb, n =>
    rb.r_head = (rb.r_head + to_adv) % rb.cap
    rb.count = rb.count - to_adv
 
+// Finds index of next byte matching target_byte in rb starting at logical offset `from`.
+// Returns <+ pos +> or <-->.
+find_byte: RingBuf, Int, Int => < Int | >
+find_byte = rb, from, target_byte =>
+   from < 0 || from !< rb.count | --| <-->
+   start = (rb.r_head + from) % rb.cap
+   raw = &rb.buf
+   rem = rb.count - from
+   first_chunk = rb.cap - start
+   rem !> first_chunk
+      |
+         p = memchr(raw + start, target_byte, rem)
+         p != Addr(0)
+            | <+ from + Int(p - (raw + start)) +>
+            | <-->
+      |
+         p1 = memchr(raw + start, target_byte, first_chunk)
+         p1 != Addr(0)
+            | <+ from + Int(p1 - (raw + start)) +>
+            |
+               second_chunk = rem - first_chunk
+               p2 = memchr(raw, target_byte, second_chunk)
+               p2 != Addr(0)
+                  | <+ from + first_chunk + Int(p2 - raw) +>
+                  | <-->
+
 // Extract string of length len starting at logical offset relative to r_head.
-// Handles wrapping around ring buffer capacity transparently.
+// Handles wrapping around ring buffer capacity transparently via bulk memcpy.
 extract_string: RingBuf, Int, Int => String
 extract_string = rb, logical_offset, len =>
    len !> 0 | --| ""
@@ -92,10 +143,15 @@ extract_string = rb, logical_offset, len =>
    start = (rb.r_head + logical_offset) % rb.cap
    raw = &rb.buf
    out = {len}
-   len @ i =>
-      pos = (start + i) % rb.cap
-      b = Int(@[raw + pos u8])
-      out += b
+   raw_out = &out
+   first = rb.cap - start
+   len !> first
+      |
+         libc::memcpy(raw_out, raw + start, len)
+      |
+         libc::memcpy(raw_out, raw + start, first)
+         libc::memcpy(raw_out + first, raw, len - first)
+   ?out = len
    +out
 
 // ASCII case-insensitive comparison of ring buffer bytes at logical_offset
@@ -107,11 +163,20 @@ match_case_insensitive = rb, logical_offset, target =>
    start = (rb.r_head + logical_offset) % rb.cap
    raw = &rb.buf
    diff' = <->
-   tlen @ i =>
-      pos = (start + i) % rb.cap
-      b = Int(@[raw + pos u8])
-      tb = target(i)
-      c1 = b !< 'A' && b !> 'Z' | b + 32 | b
-      c2 = tb !< 'A' && tb !> 'Z' | tb + 32 | tb
-      c1 != c2 | (diff' = <+>; -->)
+   start + tlen !> rb.cap
+      |
+         tlen @ i =>
+            b = Int(@[raw + start + i u8])
+            tb = target(i)
+            c1 = b !< 'A' && b !> 'Z' | b + 32 | b
+            c2 = tb !< 'A' && tb !> 'Z' | tb + 32 | tb
+            c1 != c2 | (diff' = <+>; -->)
+      |
+         tlen @ i =>
+            pos = (start + i) % rb.cap
+            b = Int(@[raw + pos u8])
+            tb = target(i)
+            c1 = b !< 'A' && b !> 'Z' | b + 32 | b
+            c2 = tb !< 'A' && tb !> 'Z' | tb + 32 | tb
+            c1 != c2 | (diff' = <+>; -->)
    !diff'

@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""tests/test_transfer_integration.py - Integration tests for file transfers and fair scheduling.
+
+Tests:
+1. Exact static body transfers across buffer growth boundaries (0, 3800, 4000, 4096, 4097, 64KB, 1MB).
+2. Range requests (HEAD, bounded, suffix, open-ended, unsatisfiable).
+3. Slow reader fairness (unblocking event loop while handling slow streaming clients).
+"""
+
+import http.client
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+BINARY = ROOT_DIR / "edvin"
+
+
+def get_ephemeral_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_for_server(port, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                return True
+        except OSError:
+            time.sleep(0.02)
+    return False
+
+
+class TransferIntegrationServer:
+    def __init__(self, public_dir, workers=1, extra_limits=""):
+        self.public_dir = str(Path(public_dir).resolve())
+        self.workers = workers
+        self.extra_limits = extra_limits
+        self.port = get_ephemeral_port()
+        self.td = None
+        self.proc = None
+        self.log_file = None
+
+    def get_rss_kb(self):
+        if not self.proc:
+            return 0
+        try:
+            with open(f"/proc/{self.proc.pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1])
+        except (OSError, ValueError):
+            return 0
+        return 0
+
+    def get_open_fds(self):
+        if not self.proc:
+            return 0
+        try:
+            return len(os.listdir(f"/proc/{self.proc.pid}/fd"))
+        except OSError:
+            return 0
+
+    def start(self):
+        self.td = tempfile.TemporaryDirectory(prefix="edvin-test-")
+        conf_path = Path(self.td.name) / "edvin.ccl"
+        conf_content = f"""listen =
+  address = 127.0.0.1
+  port = {self.port}
+limits =
+  requests_per_connection = 100000
+{self.extra_limits}sites =
+  * =
+    root = {self.public_dir}
+    routes =
+      plaintext =
+        method = GET
+        path = /plaintext
+        handler = bench::plaintext
+        mode = fast
+"""
+        conf_path.write_text(conf_content)
+        self.log_file = open(Path(self.td.name) / "server.log", "w")
+        self.proc = subprocess.Popen(
+            [str(BINARY), "-c", str(conf_path), "-w", str(self.workers)],
+            stdout=self.log_file,
+            stderr=subprocess.STDOUT
+        )
+        if not wait_for_server(self.port):
+            self.stop()
+            raise RuntimeError("Edvin failed to start")
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+            self.proc = None
+        if self.log_file:
+            self.log_file.close()
+            self.log_file = None
+        if self.td:
+            self.td.cleanup()
+            self.td = None
+
+
+class TestTransferIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture_dir = tempfile.TemporaryDirectory(prefix="edvin-fixtures-")
+        cls.fixtures = {}
+        cls.test_sizes = [0, 3800, 4000, 4096, 4097, 65536, 1048576]
+        for sz in cls.test_sizes:
+            body = (bytes(range(256)) * ((sz + 255) // 256))[:sz]
+            cls.fixtures[sz] = body
+            (Path(cls.fixture_dir.name) / f"{sz}.bin").write_bytes(body)
+
+        cls.large_size = 16 * 1024 * 1024
+        (Path(cls.fixture_dir.name) / "large.bin").write_bytes(bytes(range(256)) * (cls.large_size // 256))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fixture_dir.cleanup()
+
+    def test_exact_body_transfers(self):
+        """Verify exact byte transfers across small/large buffer growth boundaries."""
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=1)
+        server.start()
+        try:
+            for size in self.test_sizes:
+                expected = self.fixtures[size]
+                client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+                try:
+                    client.request("GET", f"/{size}.bin")
+                    resp = client.getresponse()
+                    body = resp.read()
+                    self.assertEqual(resp.status, 200, f"Failed for size {size}: status {resp.status}")
+                    self.assertEqual(resp.getheader("Content-Length"), str(size))
+                    self.assertEqual(len(body), size, f"Mismatch in length for size {size}")
+                    self.assertEqual(body, expected, f"Mismatch in content for size {size}")
+                finally:
+                    client.close()
+                self.assertIsNone(server.proc.poll(), f"Server crashed on size {size}")
+        finally:
+            server.stop()
+
+    def test_range_requests(self):
+        """Verify byte-range requests and HEAD method on static files."""
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=1)
+        server.start()
+        try:
+            full_64k = self.fixtures[65536]
+
+            # 1. HEAD request
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+            client.request("HEAD", "/65536.bin")
+            resp = client.getresponse()
+            body = resp.read()
+            client.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader("Content-Length"), "65536")
+            self.assertEqual(body, b"")
+
+            # 2. Sub-range spanning 100-10100 (10001 bytes, above 4KB threshold)
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+            client.request("GET", "/65536.bin", headers={"Range": "bytes=100-10100"})
+            resp = client.getresponse()
+            body = resp.read()
+            client.close()
+            self.assertEqual(resp.status, 206)
+            self.assertEqual(resp.getheader("Content-Length"), "10001")
+            self.assertEqual(resp.getheader("Content-Range"), "bytes 100-10100/65536")
+            self.assertEqual(body, full_64k[100:10101])
+
+            # 3. Sub-range spanning 100-4099 (4000 bytes, below 4KB threshold)
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+            client.request("GET", "/65536.bin", headers={"Range": "bytes=100-4099"})
+            resp = client.getresponse()
+            body = resp.read()
+            client.close()
+            self.assertEqual(resp.status, 206)
+            self.assertEqual(resp.getheader("Content-Length"), "4000")
+            self.assertEqual(resp.getheader("Content-Range"), "bytes 100-4099/65536")
+            self.assertEqual(body, full_64k[100:4100])
+
+            # 4. Suffix range "-500"
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+            client.request("GET", "/65536.bin", headers={"Range": "bytes=-500"})
+            resp = client.getresponse()
+            body = resp.read()
+            client.close()
+            self.assertEqual(resp.status, 206)
+            self.assertEqual(resp.getheader("Content-Length"), "500")
+            self.assertEqual(resp.getheader("Content-Range"), "bytes 65036-65535/65536")
+            self.assertEqual(body, full_64k[65036:])
+
+            # 5. Open-ended range "65000-"
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+            client.request("GET", "/65536.bin", headers={"Range": "bytes=65000-"})
+            resp = client.getresponse()
+            body = resp.read()
+            client.close()
+            self.assertEqual(resp.status, 206)
+            self.assertEqual(resp.getheader("Content-Length"), "536")
+            self.assertEqual(resp.getheader("Content-Range"), "bytes 65000-65535/65536")
+            self.assertEqual(body, full_64k[65000:])
+
+            # 6. Unsatisfiable range
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+            client.request("GET", "/65536.bin", headers={"Range": "bytes=999999-"})
+            resp = client.getresponse()
+            body = resp.read()
+            client.close()
+            self.assertEqual(resp.status, 416)
+            self.assertEqual(resp.getheader("Content-Range"), "bytes */65536")
+            self.assertEqual(body, b"")
+
+        finally:
+            server.stop()
+
+    def test_slow_reader_fairness(self):
+        """Verify that a slow or paused client streaming a large file does not starve other requests."""
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=1)
+        server.start()
+        slow = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+        slow.settimeout(2.0)
+        try:
+            slow.connect(("127.0.0.1", server.port))
+            slow.sendall(b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+            # Give server a moment to begin sending headers
+            time.sleep(0.1)
+
+            # Concurrent client should succeed within 1.0 second on a 1-worker server
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=1.0)
+            start = time.monotonic()
+            client.request("GET", "/plaintext")
+            resp = client.getresponse()
+            body = resp.read()
+            elapsed = time.monotonic() - start
+            client.close()
+
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body, b"Hello, World!\n")
+            self.assertLess(elapsed, 1.0, f"Request took {elapsed:.2f}s, expected < 1.0s (starvation detected)")
+        finally:
+            slow.close()
+            server.stop()
+
+    def test_bounded_memory_soak(self):
+        """Verify that memory remains bounded under sustained keep-alive and connection churn."""
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=1)
+        server.start()
+        try:
+            initial_rss = server.get_rss_kb()
+            initial_fds = server.get_open_fds()
+
+            # 1. Sustained keep-alive requests on 64KB file
+            s = socket.create_connection(("127.0.0.1", server.port), timeout=5.0)
+            req = b"GET /65536.bin HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            expected_body = self.fixtures[65536]
+            expected_len = len(expected_body)
+
+            rss_samples = []
+            for i in range(1, 5001):
+                s.sendall(req)
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    chunk = s.recv(1024)
+                    if not chunk:
+                        self.fail(f"Connection dropped prematurely at request {i}")
+                    buf += chunk
+                hdr_end = buf.index(b"\r\n\r\n") + 4
+                body = buf[hdr_end:]
+                while len(body) < expected_len:
+                    chunk = s.recv(min(65536, expected_len - len(body)))
+                    if not chunk:
+                        self.fail(f"Truncated body at request {i}")
+                    body += chunk
+                if i % 1000 == 0:
+                    rss_samples.append(server.get_rss_kb())
+            s.close()
+
+            # Verify exact body matching on last request
+            self.assertEqual(body, expected_body)
+
+            # RSS slope check: growth between sample 1 (1000 reqs) and sample 5 (5000 reqs) must be strictly flat (< 1.5MB)
+            growth_1000_to_5000 = (rss_samples[-1] - rss_samples[0]) / 1024.0
+            self.assertLess(growth_1000_to_5000, 1.5,
+                            f"Unbounded RSS growth on keep-alive: {growth_1000_to_5000:.2f} MB")
+
+            # 2. Connection churn: 100 connect-request-disconnect cycles
+            for _ in range(100):
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3.0)
+                conn.request("GET", "/plaintext")
+                r = conn.getresponse()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.read(), b"Hello, World!\n")
+                conn.close()
+
+            # Descriptors should be back to baseline
+            time.sleep(0.1)
+            final_fds = server.get_open_fds()
+            self.assertLessEqual(final_fds, initial_fds + 5,
+                                 f"Leaked descriptors: initial={initial_fds}, final={final_fds}")
+
+            # Overall RSS ceiling check (< 35 MB)
+            final_rss = server.get_rss_kb()
+            self.assertLess(final_rss / 1024.0, 35.0,
+                            f"RSS exceeded ceiling: {final_rss / 1024.0:.1f} MB")
+        finally:
+            server.stop()
+
+    def test_idle_header_timeout_without_traffic(self):
+        """Verify that an incomplete request is closed after time_to_complete_headers without external traffic."""
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=1,
+                                           extra_limits="  time_to_complete_headers = 2\n")
+        server.start()
+        try:
+            s = socket.create_connection(("127.0.0.1", server.port), timeout=10.0)
+            s.sendall(b"GET / HTTP/1.1\r\n")
+            start = time.monotonic()
+            s.settimeout(6.0)
+            data = s.recv(1024)
+            elapsed = time.monotonic() - start
+            self.assertEqual(data, b"", "Expected EOF on connection close")
+            self.assertGreaterEqual(elapsed, 1.8, f"Timeout fired too early: {elapsed:.2f}s")
+            self.assertLess(elapsed, 4.5, f"Timeout took too long: {elapsed:.2f}s")
+            s.close()
+        finally:
+            server.stop()
+
+    def test_keep_alive_idle_timeout_without_traffic(self):
+        """Verify that an idle keep-alive connection is closed after keep_alive_idle_timeout without external traffic."""
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=1,
+                                           extra_limits="  keep_alive_idle_timeout = 2\n")
+        server.start()
+        try:
+            s = socket.create_connection(("127.0.0.1", server.port), timeout=10.0)
+            s.sendall(b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            resp = s.recv(1024)
+            self.assertIn(b"200 OK", resp)
+            self.assertIn(b"Hello, World!\n", resp)
+            start = time.monotonic()
+            s.settimeout(6.0)
+            data = s.recv(1024)
+            elapsed = time.monotonic() - start
+            self.assertEqual(data, b"", "Expected EOF on keep-alive idle timeout")
+            self.assertGreaterEqual(elapsed, 1.8, f"Timeout fired too early: {elapsed:.2f}s")
+            self.assertLess(elapsed, 4.5, f"Timeout took too long: {elapsed:.2f}s")
+            s.close()
+        finally:
+            server.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

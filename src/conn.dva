@@ -15,6 +15,22 @@
    Closed
 >
 
+#foreign "c"
+   calloc            : (num: Int, sz: Int) => Addr
+   dva_arena_init    : (arena: Addr, cap: Int) => ()
+   dva_arena_set_current : (arena: Addr) => Addr
+   dva_arena_restore : (arena: Addr, mark: Int) => ()
+   dva_arena_destroy : (arena: Addr) => ()
+
+#type OffBox (
+   val: Int
+)
+
+#type TimeSpec (
+   sec: Int,
+   nsec: Int
+)
+
 #type Connection: (
    fd: Int,
    conn_id: Int,
@@ -26,7 +42,15 @@
    is_keep_alive: <>,
    requests_served: Int,
    last_active_ts: Int,
-   recv_buf: Builder
+   recv_buf: Builder,
+   registered: <>,
+   pending_ops: Int,
+   free_next: Int,
+   file_fd: Int,
+   file_offset: Int,
+   file_remaining: Int,
+   off_box: OffBox,
+   req_arena: Addr
 )
 
 #type Connections (Connection){}
@@ -35,61 +59,114 @@
    conns: Connections,
    max_conns: Int,
    active_count: Int,
-   next_id: Int
+   pending_count: Int,
+   free_head: Int
 )
 
 table_new: Int => ConnTable
 table_new = max_c =>
+   nonnegative = max_c < 0 | 0 | max_c
+   capacity = nonnegative > 65535 | 65535 | nonnegative
    (
       conns = Connections(),
-      max_conns = max_c,
+      max_conns = capacity,
       active_count = 0,
-      next_id = 1
+      pending_count = 0,
+      free_head = -1
    )
+
+ts_buf': Addr
+ts_buf' = sys::addr_null
+
+#public
+monotonic_sec: () => Int
+monotonic_sec = !=>
+   ts_buf' == sys::addr_null
+      | ts_buf' = calloc(1, 16)
+   rc = libc::syscall(228, Addr(1), ts_buf', Addr(0), Addr(0), Addr(0), Addr(0))
+   rc == 0 | Int(@[ts_buf' Int]) | libc::time(sys::addr_null)
 
 conn_new: Int, Int, Int, parser::ParserLimits => Connection
 conn_new = fd, cid, in_cap, limits =>
+   arena_mem = calloc(1, 131104)
+   dva_arena_init(arena_mem, 65536)
    (
       fd = fd,
       conn_id = cid,
       state = ConnState(ReadingHead),
       in_buf = ring_buf::new(in_cap),
       parser = parser::new_parser(limits),
-      out_buf = {4096},
+      out_buf = {65536},
       out_pos = 0,
       is_keep_alive = <+>,
       requests_served = 0,
-      last_active_ts = libc::time(sys::addr_null),
-      recv_buf = {4096}
+      last_active_ts = monotonic_sec!,
+      recv_buf = {4096},
+      registered = <+>,
+      pending_ops = 0,
+      free_next = -1,
+      file_fd = -1,
+      file_offset = 0,
+      file_remaining = 0,
+      off_box = OffBox(0),
+      req_arena = arena_mem
    )
+
+// Reuse ordinary response storage only after send completion. Drop oversized
+// builders so subsequent small responses do not retain their large capacity.
+reset_output: Connection => ()
+reset_output = c =>
+   out = c.out_buf
+   ?out > 65536
+      |
+         prev = dva_arena_set_current(sys::addr_null)
+         c.out_buf = {65536}
+         dva_arena_set_current(prev)
+      | ?out = 0
 
 // Resets connection state to receive the next keep-alive request.
 conn_reset_for_next: Connection => ()
 conn_reset_for_next = c =>
    c.state = ConnState(ReadingHead)
-   c.out_buf = {4096}
+   dva_arena_restore(c.req_arena, 0)
+   prev = dva_arena_set_current(c.req_arena)
+   parser::reset_for_next(c.parser)
+   dva_arena_set_current(prev)
+   reset_output(c)
    c.out_pos = 0
    c.requests_served = c.requests_served + 1
-   c.last_active_ts = libc::time(sys::addr_null)
+   c.last_active_ts = monotonic_sec!
+   c.file_fd !< 0
+      |
+         libc::close(c.file_fd)
+         c.file_fd = -1
+   c.file_offset = 0
+   c.file_remaining = 0
+   c.off_box.val = 0
    --|
 
 // Closes socket and marks connection as Closed.
 conn_close: Connection => ()
 conn_close = c =>
-   c.state [Closed] --|
    c.state = ConnState(Closed)
    c.fd !< 0 | libc::close(c.fd)
    c.fd = -1
+   c.file_fd !< 0
+      |
+         libc::close(c.file_fd)
+         c.file_fd = -1
+   c.file_offset = 0
+   c.file_remaining = 0
+   c.off_box.val = 0
+   dva_arena_restore(c.req_arena, 0)
    --|
 
 // Feeds raw received bytes from recv_buf into the connection's circular ring buffer.
 conn_feed_recv_bytes: Connection, Int => ()
 conn_feed_recv_bytes = c, num_bytes =>
    raw = &c.recv_buf
-   num_bytes @ i =>
-      b = Int(@[raw + i u8])
-      ring_buf::write_byte(c.in_buf, b)
-   c.last_active_ts = libc::time(sys::addr_null)
+   ring_buf::write_bytes(c.in_buf, raw, num_bytes)
+   c.last_active_ts = monotonic_sec!
    --|
 
 // Adds a new connection to the table if under capacity.
@@ -97,47 +174,118 @@ table_add: ConnTable, Int, Int, parser::ParserLimits => < Connection | String >
 table_add = tbl, fd, in_cap, limits =>
    tbl.active_count !< tbl.max_conns
       | --| <- "Connection limit reached" +>
-   cid = tbl.next_id
-   tbl.next_id = tbl.next_id + 1
-   c = conn_new(fd, cid, in_cap, limits)
-   tbl.conns += c
-   tbl.active_count = tbl.active_count + 1
-   <+ c ->
+   tbl.free_head !< 0
+      |
+         c = tbl.conns(tbl.free_head)!!
+         tbl.free_head = c.free_next
+         // Low 16 bits: slot + 1. Next 32 bits: generation.
+         // Reuse buffers only after every old operation has completed.
+         c.conn_id = c.conn_id + 65536
+         c.fd = fd
+         c.state = ConnState(ReadingHead)
+         c.registered = <+>
+         c.free_next = -1
+         c.in_buf.r_head = 0
+         c.in_buf.w_head = 0
+         c.in_buf.count = 0
+         c.in_buf.cap != in_cap | c.in_buf = ring_buf::new(in_cap)
+         dva_arena_restore(c.req_arena, 0)
+         prev = dva_arena_set_current(c.req_arena)
+         parser::reset_for_next(c.parser)
+         dva_arena_set_current(prev)
+         c.parser.limits = limits
+         reset_output(c)
+         c.out_pos = 0
+         c.is_keep_alive = <+>
+         c.requests_served = 0
+         c.last_active_ts = monotonic_sec!
+         c.file_fd !< 0
+            |
+               libc::close(c.file_fd)
+               c.file_fd = -1
+         c.file_offset = 0
+         c.file_remaining = 0
+         c.off_box.val = 0
+         tbl.active_count = tbl.active_count + 1
+         <+ c ->
+      |
+         ?tbl.conns !< tbl.max_conns
+            | --| <- "Connection slots awaiting I/O completion" +>
+         cid = ?tbl.conns + 1
+         c = conn_new(fd, cid, in_cap, limits)
+         tbl.conns += c
+         tbl.active_count = tbl.active_count + 1
+         <+ c ->
 
 is_closed: Connection => <>
 is_closed = c => c.state [Closed]
 
-// Finds active connection in table by connection ID.
+// Includes closing slots so their final completions can retire their buffers.
+// IDs occupy 48 bits, leaving the high 16 bits for the operation tag.
+table_lookup: ConnTable, Int => < Connection | >
+table_lookup = tbl, cid =>
+   cid !> 0 || cid > 281474976710655 | --| <-->
+   slot = (cid .&. 65535) - 1
+   slot < 0 || slot !< ?tbl.conns | --| <-->
+   c = tbl.conns(slot)!!
+   c.conn_id != cid | --| <-->
+   <+ c +>
+
+// Finds an active connection in constant time, rejecting stale generations.
 table_find_by_id: ConnTable, Int => < Connection | >
 table_find_by_id = tbl, cid =>
-   hit' = <-->
-   ?tbl.conns @ i =>
-      c = tbl.conns(i)!!
-      c.conn_id == cid && !is_closed(c)
-         |
-            hit' = <+ c +>
-            -->
-   hit'
+   c_opt = table_lookup(tbl, cid)
+   c_opt
+      | c =>
+         c.registered && !is_closed(c) | <+ c +> | <-->
+      | <-->
+
+// Called exactly once per removed slot, after its last completion.
+table_release: ConnTable, Connection => ()
+table_release = tbl, c =>
+   conn_close(c)
+   // Never wrap a generation and accidentally validate an ancient CQE.
+   (c.conn_id .>. 16) == 4294967295 | --|
+   c.free_next = tbl.free_head
+   tbl.free_head = (c.conn_id .&. 65535) - 1
+
+// Count queued operations too: their SQEs already reference socket buffers.
+table_begin_io: ConnTable, Connection => ()
+table_begin_io = tbl, c =>
+   c.pending_ops = c.pending_ops + 1
+   tbl.pending_count = tbl.pending_count + 1
+
+// Account for a single outstanding operation before interpreting its result.
+// A closed slot is released only when the kernel no longer owns its buffers.
+table_complete: ConnTable, Int => < Connection | >
+table_complete = tbl, cid =>
+   cid !> 0 || cid > 281474976710655 | --| <-->
+   slot = (cid .&. 65535) - 1
+   slot < 0 || slot !< ?tbl.conns | --| <-->
+   c = tbl.conns(slot)!!
+   c.conn_id != cid | --| <-->
+   c.pending_ops !> 0 | --| <-->
+   c.pending_ops = c.pending_ops - 1
+   tbl.pending_count = tbl.pending_count - 1
+   !c.registered
+      |
+         c.pending_ops == 0 | table_release(tbl, c)
+         <-->
+      | <+ c +>
 
 // Closes connection by ID and decrements active count.
 table_remove: ConnTable, Int => ()
 table_remove = tbl, cid =>
-   ?tbl.conns @ i =>
-      c = tbl.conns(i)!!
-      c.conn_id == cid && !is_closed(c)
+   c_opt = table_lookup(tbl, cid)
+   c_opt | c =>
+      !c.registered | --|
+      c.registered = <->
+      c.state = ConnState(Closed)
+      tbl.active_count = tbl.active_count - 1
+      c.pending_ops > 0
          |
-            conn_close(c)
-            tbl.active_count = tbl.active_count - 1
-            -->
-   --|
-
-// Prunes closed connections from table to reclaim array memory.
-table_prune_closed: ConnTable => ()
-table_prune_closed = tbl =>
-   new_conns = Connections()
-   ?tbl.conns @ i =>
-      c = tbl.conns(i)!!
-      !is_closed(c) | new_conns += c
-   tbl.conns = new_conns
-   tbl.active_count = ?new_conns
+            // Wake pending socket I/O but retain the descriptor: queued SQEs
+            // must not target an unrelated socket that reuses its fd number.
+            c.fd !< 0 | libc::shutdown(c.fd, 2)
+         | table_release(tbl, c)
    --|

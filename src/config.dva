@@ -51,7 +51,7 @@ default_limits = !=> (
    10,
    30,
    30,
-   1000
+   100000
 )
 
 default_config: () => Config
@@ -238,4 +238,10 @@ validate_with_registry = cfg, reg =>
                      err' = "Site '" + site.host + "' route '" + r.name +
                         "': blocking handler '" + r.handler_name + "' is not registered"
                      -->
-   ?err' > 0 | <- err' -> | <++>
+   ?err' > 0
+      | <- err' ->
+      |
+         ?cfg.sites @ i =>
+            s = cfg.sites(i)!!
+            router::bind_handlers(s.router, reg)
+         <++>

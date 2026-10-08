@@ -19,7 +19,8 @@
    workers: Workers,
    is_running: <>,
    active_connections: Int,
-   requests_served: Int
+   requests_served: Int,
+   poll_buf: Addr
 )
 
 // Initializes a server with num_workers independent workers, each with its own
@@ -43,25 +44,37 @@ server_new = cfg, reg, num_workers =>
             worker::worker_close(w)
          <- "Failed to initialize server workers: " + err' +>
       |
+         pfd_mem = libc::malloc(n * 8)
+         %memset(pfd_mem, 0, n * 8)
+         n @ i =>
+            w = w_list(i)!!
+            off = i * 8
+            @[pfd_mem + off] = i32(w.ring.fd)
+            @[pfd_mem + off + 4] = i16(1)
+            @[pfd_mem + off + 6] = i16(0)
          <+ (
             config = cfg,
             registry = reg,
             workers = w_list,
             is_running = <+>,
             active_connections = 0,
-            requests_served = 0
+            requests_served = 0,
+            poll_buf = pfd_mem
          ) ->
+
+// Waits for completion activity across all worker rings up to timeout_ms.
+// Returns > 0 if events occurred, 0 on timeout, < 0 on signal/error.
+server_wait: Server, Int => ()
+server_wait = srv, timeout_ms =>
+   !srv.is_running | --|
+   n = ?srv.workers
+   n == 0 | --|
+   libc::poll(srv.poll_buf, n, timeout_ms)
+   --|
 
 // Non-blocking poll across all workers: submits pending SQEs and reaps ready completions.
 server_poll: Server => Int
-server_poll = srv =>
-   !srv.is_running | --| 0
-   total_cqes' = 0
-   ?srv.workers @ i =>
-      w = srv.workers(i)!!
-      cqes = worker::worker_step(w, 0)
-      total_cqes' = total_cqes' + cqes
-   total_cqes'
+server_poll = srv => server_step(srv, 0)
 
 // Steps all workers once: submits pending SQEs, reaps completions, and dispatches.
 server_step: Server, Int => Int
@@ -102,6 +115,8 @@ server_close = srv =>
       w = srv.workers(i)!!
       worker::worker_close(w)
 
+   srv.poll_buf != sys::addr_null | libc::free(srv.poll_buf)
+
    // Close opened site root directory descriptors
    ?srv.config.sites @ i =>
       s = srv.config.sites(i)!!
@@ -110,3 +125,4 @@ server_close = srv =>
             libc::close(s.root_fd)
             s.root_fd = -1
    --|
+

@@ -1,13 +1,12 @@
 // src/handler.dva - Fast and blocking handler signatures, request contexts, and registry.
 
 #use "http"
-#use "router"
 
 #public
 
 #type RequestContext: (
    head: http::RequestHead,
-   params: router::RouteParams
+   params: http::RouteParams
 )
 
 #type BodyConsumer: (
@@ -22,20 +21,23 @@
 
 #type OwnedRequest: (
    head: http::RequestHead,
-   params: router::RouteParams,
+   params: http::RouteParams,
    body: String
 )
 
+#type FastHandler (RequestContext => FastOutcome)
+#type BlockingHandler (OwnedRequest => http::Response)
+
 #type FastEntry: (
    name: String,
-   handler: (RequestContext => FastOutcome)
+   handler: FastHandler
 )
 
 #type FastEntries (FastEntry){}
 
 #type BlockingEntry: (
    name: String,
-   handler: (OwnedRequest => http::Response)
+   handler: BlockingHandler
 )
 
 #type BlockingEntries (BlockingEntry){}

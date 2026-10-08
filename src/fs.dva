@@ -136,12 +136,81 @@ read_file_range = fd, offset, length =>
                |
                   out_b = {length}
                   raw = &out_b
-                  n = libc::read(fd, raw, length)
-                  n < 0
+                  total' = 0
+                  err' = <->
+                  0.. @
+                     total' !< length | -->
+                     rem = length - total'
+                     n = libc::read(fd, raw + total', rem)
+                     n < 0
+                        |
+                           err_no = @[libc::__errno_location! i32]
+                           err_no == 4 | --^
+                           err' = <+>
+                           -->
+                        |
+                           n == 0 | -->
+                           total' = total' + n
+                  err'
                      | <- "read failed" +>
                      |
-                        ?out_b = n
+                        ?out_b = total'
                         <+ +out_b ->
+
+#type CacheEntry: (
+   path: String,
+   meta: FileMeta,
+   cached_at: Int
+)
+
+#type CacheEntries (CacheEntry){}
+
+#type MetaCache: (
+   entries: CacheEntries,
+   max_size: Int,
+   ttl_sec: Int
+)
+
+meta_cache_new: Int, Int => MetaCache
+meta_cache_new = max_sz, ttl => (CacheEntries(), max_sz, ttl)
+
+meta_cache_get: MetaCache, String, Int => < FileMeta | >
+meta_cache_get = cache, path, now =>
+   hit' = <-->
+   ?cache.entries @ i =>
+      e = cache.entries(i)!!
+      e.path == path
+         |
+            now - e.cached_at !> cache.ttl_sec
+               | hit' = <+ e.meta +>
+            -->
+   hit'
+
+meta_cache_put: MetaCache, String, FileMeta, Int => ()
+meta_cache_put = cache, path, meta, now =>
+   found' = <->
+   new_entries = CacheEntries()
+   ?cache.entries @ i =>
+      e = cache.entries(i)!!
+      e.path == path
+         |
+            found' = <+>
+            new_entries += (path, meta, now)
+         |
+            new_entries += e
+   found'
+      |
+         cache.entries = new_entries
+         --|
+      |
+         ?new_entries !< cache.max_size
+            |
+               trimmed = CacheEntries()
+               1..?new_entries @ j =>
+                  trimmed += new_entries(j)!!
+               new_entries = trimmed
+         new_entries += (path, meta, now)
+         cache.entries = new_entries
 
 mime_type: String => String
 mime_type = path =>
@@ -378,37 +447,87 @@ serve_opened_file = fd, file_path, meta, head, in_buf =>
          (status = 416, headers = hdrs416, body = http::ResponseBody(Empty))
       [Valid r]
          rlen = r.end - r.start + 1
-         read_res = read_file_range(fd, r.start, rlen)
-         libc::close(fd)
-         read_res
-            | body_chunk =>
+         is_head = head.method [Head]
+         is_head
+            |
+               libc::close(fd)
                hdrs206 = http::Headers()
                hdrs206 += http::new_header("Content-Type", content_type)
                cr_val = "bytes " + str::from_int(r.start) + "-" +
                   str::from_int(r.end) + "/" + str::from_int(meta.size)
                hdrs206 += http::new_header("Content-Range", cr_val)
+               hdrs206 += http::new_header("Content-Length", str::from_int(rlen))
                hdrs206 += http::new_header("Accept-Ranges", "bytes")
                hdrs206 += http::new_header("ETag", etag_val)
                hdrs206 += http::new_header("Last-Modified", mtime_str)
-               is_head = head.method [Head]
-               body = is_head | http::ResponseBody(Empty) | http::ResponseBody(Bytes, body_chunk)
-               (status = 206, headers = hdrs206, body = body)
-            | err => http::response_error(500, err)
+               (status = 206, headers = hdrs206, body = http::ResponseBody(Empty))
+            |
+               rlen > 4096
+                  |
+                     hdrs206 = http::Headers()
+                     hdrs206 += http::new_header("Content-Type", content_type)
+                     cr_val = "bytes " + str::from_int(r.start) + "-" +
+                        str::from_int(r.end) + "/" + str::from_int(meta.size)
+                     hdrs206 += http::new_header("Content-Range", cr_val)
+                     hdrs206 += http::new_header("Content-Length", str::from_int(rlen))
+                     hdrs206 += http::new_header("Accept-Ranges", "bytes")
+                     hdrs206 += http::new_header("ETag", etag_val)
+                     hdrs206 += http::new_header("Last-Modified", mtime_str)
+                     payload = (file_path, r.start, rlen, fd)
+                     (status = 206, headers = hdrs206, body = http::ResponseBody(File, payload))
+                  |
+                     read_res = read_file_range(fd, r.start, rlen)
+                     libc::close(fd)
+                     read_res
+                        | body_chunk =>
+                           hdrs206 = http::Headers()
+                           hdrs206 += http::new_header("Content-Type", content_type)
+                           cr_val = "bytes " + str::from_int(r.start) + "-" +
+                              str::from_int(r.end) + "/" + str::from_int(meta.size)
+                           hdrs206 += http::new_header("Content-Range", cr_val)
+                           hdrs206 += http::new_header("Content-Length", str::from_int(rlen))
+                           hdrs206 += http::new_header("Accept-Ranges", "bytes")
+                           hdrs206 += http::new_header("ETag", etag_val)
+                           hdrs206 += http::new_header("Last-Modified", mtime_str)
+                           (status = 206, headers = hdrs206, body = http::ResponseBody(Bytes, body_chunk))
+                        | err => http::response_error(500, err)
       |
          // Normal 200 OK
-         read_res = read_file_range(fd, 0, meta.size)
-         libc::close(fd)
-         read_res
-            | file_bytes =>
+         is_head = head.method [Head]
+         is_head
+            |
+               libc::close(fd)
                hdrs200 = http::Headers()
                hdrs200 += http::new_header("Content-Type", content_type)
+               hdrs200 += http::new_header("Content-Length", str::from_int(meta.size))
                hdrs200 += http::new_header("Accept-Ranges", "bytes")
                hdrs200 += http::new_header("ETag", etag_val)
                hdrs200 += http::new_header("Last-Modified", mtime_str)
-               is_head = head.method [Head]
-               body = is_head | http::ResponseBody(Empty) | http::ResponseBody(Bytes, file_bytes)
-               (status = 200, headers = hdrs200, body = body)
-            | err => http::response_error(500, err)
+               (status = 200, headers = hdrs200, body = http::ResponseBody(Empty))
+            |
+               meta.size > 4096
+                  |
+                     hdrs200 = http::Headers()
+                     hdrs200 += http::new_header("Content-Type", content_type)
+                     hdrs200 += http::new_header("Content-Length", str::from_int(meta.size))
+                     hdrs200 += http::new_header("Accept-Ranges", "bytes")
+                     hdrs200 += http::new_header("ETag", etag_val)
+                     hdrs200 += http::new_header("Last-Modified", mtime_str)
+                     payload = (file_path, 0, meta.size, fd)
+                     (status = 200, headers = hdrs200, body = http::ResponseBody(File, payload))
+                  |
+                     read_res = read_file_range(fd, 0, meta.size)
+                     libc::close(fd)
+                     read_res
+                        | file_bytes =>
+                           hdrs200 = http::Headers()
+                           hdrs200 += http::new_header("Content-Type", content_type)
+                           hdrs200 += http::new_header("Content-Length", str::from_int(meta.size))
+                           hdrs200 += http::new_header("Accept-Ranges", "bytes")
+                           hdrs200 += http::new_header("ETag", etag_val)
+                           hdrs200 += http::new_header("Last-Modified", mtime_str)
+                           (status = 200, headers = hdrs200, body = http::ResponseBody(Bytes, file_bytes))
+                        | err => http::response_error(500, err)
 
 str_contains: String, String => <>
 str_contains = s, sub =>

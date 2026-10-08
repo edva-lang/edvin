@@ -38,26 +38,30 @@ default_limits = !=> (8192, 32768, 100, 16777216)
    body_remaining: Int,
    body_consumed: Int,
    chunk_size: Int,
-   chunk_remaining: Int
+   chunk_remaining: Int,
+   scan_cursor: Int
+)
+
+empty_head: () => http::RequestHead
+empty_head = !=> (
+   http::Method(Get),
+   "",
+   "",
+   "",
+   http::Version(Http11),
+   http::HeaderSpans(),
+   -1,
+   <->,
+   <+>
 )
 
 new_parser: ParserLimits => Parser
 new_parser = lim =>
-   empty_head = (
-      http::Method(Get),
-      "",
-      "",
-      "",
-      http::Version(Http11),
-      http::HeaderSpans(),
-      -1,
-      <->,
-      <+>
-   )
    (
       ParserPhase(ReqLine),
       lim,
-      empty_head,
+      empty_head!,
+      0,
       0,
       0,
       0,
@@ -68,33 +72,20 @@ new_parser = lim =>
 
 reset_for_next: Parser => ()
 reset_for_next = p =>
-   empty_head = (
-      http::Method(Get),
-      "",
-      "",
-      "",
-      http::Version(Http11),
-      http::HeaderSpans(),
-      -1,
-      <->,
-      <+>
-   )
    p.phase = ParserPhase(ReqLine)
-   p.head = empty_head
+   p.head = empty_head!
    p.bytes_scanned = 0
    p.headers_start = 0
    p.body_remaining = 0
    p.body_consumed = 0
    p.chunk_size = 0
    p.chunk_remaining = 0
+   p.scan_cursor = 0
 
 // Finds index of next newline '\n' in rb starting at logical offset `from`.
-// Returns <+ pos +> or <-->.
+// Returns <+ pos +> or <--> using SIMD-accelerated find_byte.
 find_newline: ring_buf::RingBuf, Int => < Int | >
-find_newline = rb, from =>
-   from..ring_buf::count(rb) @ i =>
-      ring_buf::peek(rb, i)!! == '\n' | --| <+ i +>
-   <-->
+find_newline = rb, from => ring_buf::find_byte(rb, from, 10)
 
 // Incremental parsing step over ring buffer `rb`.
 step: Parser, ring_buf::RingBuf => http::ParseOutcome
@@ -112,7 +103,7 @@ step = p, rb =>
 
 step_req_line: Parser, ring_buf::RingBuf => http::ParseOutcome
 step_req_line = p, rb =>
-   nl_opt = find_newline(rb, p.bytes_scanned)
+   nl_opt = find_newline(rb, p.scan_cursor)
    nl_opt
       | nl_pos =>
          line_len = nl_pos
@@ -181,9 +172,11 @@ step_req_line = p, rb =>
          // Advance bytes_scanned past newline
          p.bytes_scanned = nl_pos + 1
          p.headers_start = p.bytes_scanned
+         p.scan_cursor = p.bytes_scanned
          p.phase = ParserPhase(Headers)
          step_headers(p, rb)
       |
+         p.scan_cursor = ring_buf::count(rb)
          ring_buf::count(rb) > p.limits.max_req_line
             |
                p.phase = ParserPhase(Failed)
@@ -194,7 +187,7 @@ step_headers: Parser, ring_buf::RingBuf => http::ParseOutcome
 step_headers = p, rb =>
    res' = http::ParseOutcome(NeedMore)
    0.. @
-      nl_opt = find_newline(rb, p.bytes_scanned)
+      nl_opt = find_newline(rb, p.scan_cursor)
       nl_opt
          | nl_pos =>
             line_start = p.bytes_scanned
@@ -214,6 +207,7 @@ step_headers = p, rb =>
                |
                   // Advance past newline
                   p.bytes_scanned = nl_pos + 1
+                  p.scan_cursor = p.bytes_scanned
                   res' = finish_headers(p, rb)
                   -->
                |
@@ -226,7 +220,9 @@ step_headers = p, rb =>
                         -->
                      |
                         p.bytes_scanned = nl_pos + 1
+                        p.scan_cursor = p.bytes_scanned
          |
+            p.scan_cursor = ring_buf::count(rb)
             // No newline yet
             (ring_buf::count(rb) - p.headers_start) > p.limits.max_headers_size
                |
@@ -251,23 +247,25 @@ parse_header_line = p, rb, start_pos, end_pos =>
             v == 13 | val_end' = val_end' - 1
 
    // Find colon ':'
-   colon' = -1
-   start_pos..val_end' @ i =>
-      b = ring_buf::peek(rb, i)
-      b | val =>
-         val == 58 | (colon' = i; -->)
+   colon_opt = ring_buf::find_byte(rb, start_pos, 58)
+   colon_pos = colon_opt | c => c | -1
+   colon_pos < 0 || colon_pos !< val_end' | --| <+ (400, "Header line missing colon") +>
 
-   colon' < 0 | --| <+ (400, "Header line missing colon") +>
-   name_len = colon' - start_pos
+   name_len = colon_pos - start_pos
    name_len == 0 | --| <+ (400, "Empty header name") +>
 
    // Reject space in header name per RFC 9112 §5.1
-   start_pos..colon' @ i =>
-      c = ring_buf::peek(rb, i)!!
-      c [32, 9] --| <+ (400, "Whitespace in header name") +>
+   sp_opt = ring_buf::find_byte(rb, start_pos, 32)
+   sp_opt
+      | sp =>
+         sp < colon_pos | --| <+ (400, "Whitespace in header name") +>
+   tb_opt = ring_buf::find_byte(rb, start_pos, 9)
+   tb_opt
+      | tb =>
+         tb < colon_pos | --| <+ (400, "Whitespace in header name") +>
 
    // Trim leading whitespace from value
-   val_start' = colon' + 1
+   val_start' = colon_pos + 1
    0.. @
       val_start' !< val_end' | -->
       c = ring_buf::peek(rb, val_start')!!
@@ -285,6 +283,18 @@ parse_header_line = p, rb, start_pos, end_pos =>
    span = (start_pos, name_len, val_start', val_len)
    p.head.headers += span
    <-->
+
+str_eq_ci: String, String => <>
+str_eq_ci = s, target =>
+   ?s != ?target | --| <->
+   diff' = <->
+   ?target @ i =>
+      c1 = s(i)
+      c2 = target(i)
+      b1 = c1 !< 'A' && c1 !> 'Z' | c1 + 32 | c1
+      b2 = c2 !< 'A' && c2 !> 'Z' | c2 + 32 | c2
+      b1 != b2 | (diff' = <+>; -->)
+   !diff'
 
 finish_headers: Parser, ring_buf::RingBuf => http::ParseOutcome
 finish_headers = p, rb =>
@@ -344,7 +354,12 @@ finish_headers = p, rb =>
    conn_opt = http::get_header(rb, p.head.headers, "connection")
    conn_val = conn_opt | cv => cv | ""
    ?conn_val > 0
-      | is_ka' = is_http11' | conn_val != "close" | conn_val == "keep-alive"
+      |
+         is_close = str_eq_ci(conn_val, "close")
+         is_keep = str_eq_ci(conn_val, "keep-alive")
+         is_http11'
+            | is_ka' = !is_close
+            | is_ka' = is_keep
    p.head.is_keep_alive = is_ka'
 
    http::ParseOutcome(HeadReady, p.head)
@@ -375,6 +390,7 @@ step_body_identity = p, rb =>
    p.body_remaining = p.body_remaining - take
    p.body_consumed = p.body_consumed + take
    p.bytes_scanned = p.bytes_scanned + take
+   p.scan_cursor = p.bytes_scanned
 
    p.body_remaining == 0 | p.phase = ParserPhase(Completed)
 
@@ -382,7 +398,7 @@ step_body_identity = p, rb =>
 
 step_chunk_header: Parser, ring_buf::RingBuf => http::ParseOutcome
 step_chunk_header = p, rb =>
-   nl_opt = find_newline(rb, p.bytes_scanned)
+   nl_opt = find_newline(rb, p.scan_cursor)
    nl_opt
       | nl_pos =>
          line_end' = nl_pos
@@ -409,6 +425,7 @@ step_chunk_header = p, rb =>
                      --| http::ParseOutcome(Error, (413, "Payload Too Large"))
 
                p.bytes_scanned = nl_pos + 1
+               p.scan_cursor = p.bytes_scanned
                csz == 0
                   |
                      // Last chunk
@@ -423,6 +440,7 @@ step_chunk_header = p, rb =>
                p.phase = ParserPhase(Failed)
                http::ParseOutcome(Error, (400, "Invalid Chunk Header"))
       |
+         p.scan_cursor = ring_buf::count(rb)
          (ring_buf::count(rb) - p.bytes_scanned) > 256
             |
                p.phase = ParserPhase(Failed)
@@ -455,6 +473,7 @@ step_chunk_data = p, rb =>
    p.chunk_remaining = p.chunk_remaining - take
    p.body_consumed = p.body_consumed + take
    p.bytes_scanned = p.bytes_scanned + take
+   p.scan_cursor = p.bytes_scanned
 
    p.chunk_remaining == 0 | p.phase = ParserPhase(BodyChunkCrLf)
 
@@ -462,13 +481,15 @@ step_chunk_data = p, rb =>
 
 step_chunk_crlf: Parser, ring_buf::RingBuf => http::ParseOutcome
 step_chunk_crlf = p, rb =>
-   nl_opt = find_newline(rb, p.bytes_scanned)
+   nl_opt = find_newline(rb, p.scan_cursor)
    nl_opt
       | nl_pos =>
          p.bytes_scanned = nl_pos + 1
+         p.scan_cursor = p.bytes_scanned
          p.phase = ParserPhase(BodyChunkHeader)
          step_chunk_header(p, rb)
       |
+         p.scan_cursor = ring_buf::count(rb)
          (ring_buf::count(rb) - p.bytes_scanned) > 4
             |
                p.phase = ParserPhase(Failed)
@@ -479,7 +500,7 @@ step_trailers: Parser, ring_buf::RingBuf => http::ParseOutcome
 step_trailers = p, rb =>
    res' = http::ParseOutcome(NeedMore)
    0.. @
-      nl_opt = find_newline(rb, p.bytes_scanned)
+      nl_opt = find_newline(rb, p.scan_cursor)
       nl_opt
          | nl_pos =>
             line_start = p.bytes_scanned
@@ -487,6 +508,7 @@ step_trailers = p, rb =>
             prev_cr = ring_buf::peek(rb, line_start) | v => v == 13 | <->
             is_empty = line_len == 0 || (line_len == 1 && prev_cr)
             p.bytes_scanned = nl_pos + 1
+            p.scan_cursor = p.bytes_scanned
             is_empty
                |
                   p.phase = ParserPhase(Completed)
@@ -496,12 +518,18 @@ step_trailers = p, rb =>
                   // Ignore trailer headers for v1
                   --^
          |
+            p.scan_cursor = ring_buf::count(rb)
             res' = http::ParseOutcome(NeedMore)
             -->
    res'
 
+// Advances ring buffer past the entire parsed request without resetting parser state.
+advance_consumed: Parser, ring_buf::RingBuf => ()
+advance_consumed = p, rb =>
+   ring_buf::advance(rb, p.bytes_scanned)
+
 // Advances ring buffer past the entire parsed request and resets parser state.
 consume_request: Parser, ring_buf::RingBuf => ()
 consume_request = p, rb =>
-   ring_buf::advance(rb, p.bytes_scanned)
+   advance_consumed(p, rb)
    reset_for_next(p)

@@ -4,3 +4,7 @@ build/
 *.o
 edvin
 .edva/
+__pycache__/
+PERFORMANCE_PLAN.md
+bench/
+

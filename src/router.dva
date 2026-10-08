@@ -1,16 +1,12 @@
-// src/router.dva - URL routing, segment matching, parameter capture, and ambiguity checks.
-
 #use str
 #use "http"
+#use "handler"
 
 #public
 
-#type Param: (
-   name: String,
-   value: String
-)
+#type Param: http::Param
 
-#type RouteParams (Param){}
+#type RouteParams: http::RouteParams
 
 #type Segment <
    Lit(String),
@@ -30,7 +26,9 @@
    pattern: String,
    segments: Segments,
    handler_name: String,
-   mode: HandlerMode
+   mode: HandlerMode,
+   fast_cb: < (handler::RequestContext => handler::FastOutcome) | >,
+   blocking_cb: < (handler::OwnedRequest => http::Response) | >
 )
 
 #type Routes (Route){}
@@ -171,10 +169,28 @@ add_route = router, name, method, pattern, handler_name, mode =>
          ?ambig_err' > 0
             | <- ambig_err' ->
             |
-               r = (name, method, pattern, segs, handler_name, mode)
+               r = (name, method, pattern, segs, handler_name, mode, <-->, <-->)
                router.routes += r
                <++>
       | err => <- err ->
+
+// Binds handler callbacks to routes from a handler registry at configuration/startup time.
+bind_handlers: Router, handler::Registry => ()
+bind_handlers = router, reg =>
+   new_routes = Routes()
+   ?router.routes @ i =>
+      r = router.routes(i)!!
+      fcb' = r.fast_cb
+      bcb' = r.blocking_cb
+      r.mode
+         [Fast]
+            h_opt = handler::get_fast(reg, r.handler_name)
+            h_opt | h => (fcb' = <+ h +>)
+         [Blocking]
+            b_opt = handler::get_blocking(reg, r.handler_name)
+            b_opt | b => (bcb' = <+ b +>)
+      new_routes += (r.name, r.method, r.pattern, r.segments, r.handler_name, r.mode, fcb', bcb')
+   router.routes = new_routes
 
 // Matches a method and path against registered routes.
 // Literal segments take precedence over parameters.

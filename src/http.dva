@@ -50,10 +50,18 @@
 
 #type Headers (Header){}
 
+#type Param: (
+   name: String,
+   value: String
+)
+
+#type RouteParams (Param){}
+
 #type FilePayload: (
    path: String,
    offset: Int,
-   len: Int
+   len: Int,
+   fd: Int
 )
 
 #type ResponseBody <

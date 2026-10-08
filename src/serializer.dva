@@ -11,6 +11,18 @@ serialize_response = res, head_opt =>
    serialize_into(res, head_opt, out)
    +out
 
+str_eq_ci: String, String => <>
+str_eq_ci = s, target =>
+   ?s != ?target | --| <->
+   diff' = <->
+   ?target @ i =>
+      c1 = s(i)
+      c2 = target(i)
+      b1 = c1 !< 'A' && c1 !> 'Z' | c1 + 32 | c1
+      b2 = c2 !< 'A' && c2 !> 'Z' | c2 + 32 | c2
+      b1 != b2 | (diff' = <+>; -->)
+   !diff'
+
 serialize_into: http::Response, < http::RequestHead | >, Builder => ()
 serialize_into = res, head_opt, out =>
    is_head' = <->
@@ -18,24 +30,41 @@ serialize_into = res, head_opt, out =>
       h.method [Head] is_head' = <+>
 
    // 1. Status line
-   out += "HTTP/1.1 "
-   out += str::from_int(res.status)
-   out += " "
-   out += http::status_reason(res.status)
-   out += "\r\n"
+   res.status
+      [200] out += "HTTP/1.1 200 OK\r\n"
+      [204] out += "HTTP/1.1 204 No Content\r\n"
+      [206] out += "HTTP/1.1 206 Partial Content\r\n"
+      [304] out += "HTTP/1.1 304 Not Modified\r\n"
+      [400] out += "HTTP/1.1 400 Bad Request\r\n"
+      [404] out += "HTTP/1.1 404 Not Found\r\n"
+      [416] out += "HTTP/1.1 416 Range Not Satisfiable\r\n"
+      [500] out += "HTTP/1.1 500 Internal Server Error\r\n"
+      |
+         out += "HTTP/1.1 "
+         out += str::from_int(res.status)
+         out += " "
+         out += http::status_reason(res.status)
+         out += "\r\n"
 
-   // 2. Check existing headers
+   // 2. Check existing headers without allocating lowercase strings
    has_cl' = <->
    has_te' = <->
    has_server' = <->
+   has_conn' = <->
    ?res.headers @ i =>
       h = res.headers(i)!!
-      low = to_lower(h.name)
-      has_cl' = has_cl' || low == "content-length"
-      has_te' = has_te' || low == "transfer-encoding"
-      has_server' = has_server' || low == "server"
+      has_cl' = has_cl' || str_eq_ci(h.name, "content-length")
+      has_te' = has_te' || str_eq_ci(h.name, "transfer-encoding")
+      has_server' = has_server' || str_eq_ci(h.name, "server")
+      has_conn' = has_conn' || str_eq_ci(h.name, "connection")
 
    !has_server' | out += "Server: Edvin/0.1.0\r\n"
+
+   !has_conn'
+      |
+         is_ka' = <+>
+         head_opt | h => is_ka' = h.is_keep_alive
+         is_ka' | out += "Connection: keep-alive\r\n" | out += "Connection: close\r\n"
 
    // Emit user headers
    ?res.headers @ i =>
@@ -61,9 +90,15 @@ serialize_into = res, head_opt, out =>
       [Bytes body_str]
          !has_cl' && !has_te'
             |
-               out += "Content-Length: "
-               out += str::from_int(?body_str)
-               out += "\r\n"
+               blen = ?body_str
+               blen
+                  [0] out += "Content-Length: 0\r\n"
+                  [14] out += "Content-Length: 14\r\n"
+                  [28] out += "Content-Length: 28\r\n"
+                  |
+                     out += "Content-Length: "
+                     out += str::from_int(blen)
+                     out += "\r\n"
          out += "\r\n"
          !is_head' | out += body_str
       [Stream]
@@ -88,16 +123,6 @@ serialize_chunk = chunk =>
 // Format end of chunked stream.
 serialize_last_chunk: () => String
 serialize_last_chunk = !=> "0\r\n\r\n"
-
-to_lower: String => String
-to_lower = s =>
-   slen = ?s
-   out = {slen}
-   slen @ i =>
-      c = s(i)
-      ch = c !< 'A' && c !> 'Z' | c + 32 | c
-      out += ch
-   +out
 
 hex_lower: Int => String
 hex_lower = n =>

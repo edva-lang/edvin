@@ -200,9 +200,65 @@ main = !=>
 
    libc::close(cfd)
 
+   // Retire the timed-out receive before its slot can be reused.
+   worker::worker_step(w, 1)
+   assert(w.conns.pending_count == 0, "timed-out receive retired")
+   assert(?w.conns.conns == 1, "closed slot retained for reuse")
+   w.conns.max_conns = 2
+
+   // Client EOF must decrement the count without needing timeout pruning.
+   32 @ _ =>
+      client = client_connect(test_port)
+      worker::worker_step(w, 1)
+      assert(w.conns.active_count == 1, "churn connection accepted")
+      libc::close(client)
+      worker::worker_step(w, 1)
+      assert(w.conns.active_count == 0, "EOF removes registration")
+      assert(w.conns.pending_count == 0, "EOF retires receive")
+      assert(?w.conns.conns == 1, "EOF reuses one slot")
+
+   // Timeout after dispatch, with a send queued but not submitted yet.
+   sender = client_connect(test_port)
+   worker::worker_step(w, 1)
+   client_send_str(sender, req1)
+   worker::worker_step(w, 1)
+   sending = w.conns.conns(0)!!
+   sending_id = sending.conn_id
+   assert(sending.pending_ops == 1, "send outstanding")
+   encoded = worker::make_user_data(3, sending_id)
+   assert(worker::get_conn_id(encoded) == sending_id,
+      "generation survives user_data encoding")
+   assert(worker::get_op_tag(worker::make_user_data(3, sending_id)) == 3,
+      "operation survives user_data encoding")
+   conn::table_remove(w.conns, sending_id)
+   assert(sending.fd !< 0, "queued send retains descriptor")
+   worker::worker_step(w, 1)
+   assert(sending.fd == -1, "send completion releases descriptor")
+   assert(w.conns.active_count == 0, "send failure counted once")
+   assert(w.conns.pending_count == 0, "send fully retired")
+   libc::close(sender)
+
+   // Server-initiated close after a complete response also returns its slot.
+   closing_client = client_connect(test_port)
+   worker::worker_step(w, 1)
+   close_req = "GET /hello/world HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+   client_send_str(closing_client, close_req)
+   worker::worker_step(w, 1)
+   worker::worker_step(w, 1)
+   close_response = client_read_str(closing_client)
+   assert(str_ends_with(close_response, "Hello, world!"), "closing response sent")
+   assert(w.conns.active_count == 0, "server close removes registration")
+   libc::close(closing_client)
+
    // 7. Clean worker shutdown
+   shutdown_client = client_connect(test_port)
+   worker::worker_step(w, 1)
+   assert(w.conns.pending_count == 1, "shutdown has a queued receive")
    worker::worker_close(w)
    assert(!w.is_running, "worker stopped after close")
+   assert(w.conns.active_count == 0, "shutdown removes registrations")
+   assert(w.conns.pending_count == 0, "shutdown drains pending I/O")
+   libc::close(shutdown_client)
 
    0
 

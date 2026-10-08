@@ -3,19 +3,21 @@
 Edvin is a high-performance, asynchronous HTTP/1.1 web server implemented natively
 in the [Dva](https://github.com/edva-lang/edva) systems programming language.
 
-It leverages Linux `io_uring` for asynchronous zero-copy network operations, `SO_REUSEPORT`
-for per-core kernel load distribution, and Linux `openat2` with `RESOLVE_BENEATH` for
+It uses Linux `io_uring` for asynchronous socket operations, `SO_REUSEPORT`
+for distributing connections across listeners, and Linux `openat2` with `RESOLVE_BENEATH` for
 provably sandboxed static file resolution.
 
 ## Architecture
 
-- **Throughput & Concurrency**: Multi-worker shared-nothing architecture. Each worker
-  runs an independent `io_uring` instance and a listening socket configured with
-  `SO_REUSEPORT`, bound to the same port. Connections are handled on their owning worker
-  with zero cross-worker locks.
+- **Worker State**: Each worker owns an independent `io_uring` instance, connection
+  table, and `SO_REUSEPORT` listener. The standalone loop currently steps these
+  workers sequentially on one thread. Actual parallel workers are planned.
+- **Connection Lifecycle**: Constant-time lookup through reusable slots and
+  generation-tagged completion IDs. Closing connections retain their descriptors
+  and buffers until queued and in-flight socket operations have completed.
 - **Bounded Buffer Engine**: Circular ring buffers with linear viewing windows decouple
   streaming network socket reads from protocol parsing and response writes.
-- **Bounded HTTP/1.1 Parser**: Non-allocating finite-state parser supporting pipelined requests,
+- **Bounded HTTP/1.1 Parser**: Incremental finite-state parser supporting pipelined requests,
   chunked transfer encoding, and configurable limits for request lines, headers, and bodies.
 - **URL Router & Handler Registry**: Deterministic segment router supporting static paths,
   `:name` route captures with automatic percent-decoding, and pre-registered fast and blocking
@@ -56,7 +58,7 @@ edva test
 # Start server with default config (edvin.ccl)
 ./edvin
 
-# Start with custom config and 4 worker threads
+# Start with custom config and 4 worker contexts (currently stepped sequentially)
 ./edvin -c edvin.ccl -w 4
 ```
 
@@ -68,14 +70,14 @@ Usage:
 
 Options:
   -c, --config <path>   Path to configuration file (default: edvin.ccl)
-  -w, --workers <count> Number of worker threads (default: 1)
+  -w, --workers <count> Number of worker contexts (default: 1)
   -v, --version         Display version and exit
   -h, --help            Display this help and exit
 ```
 
 ## Configuration (`edvin.ccl`)
 
-Edvin configurations are written in CCL (Compact Configuration Language):
+Edvin configurations are written in CCL (Categorical Configuration Language):
 
 ```ccl
 listen =
@@ -111,6 +113,8 @@ sites =
         handler = bench::json
         mode = fast
 ```
+
+For full details on all options, thresholds, timeouts, and route configuration, see the [Configuration Guide](CONFIGURATION.md).
 
 ## Deployment
 
@@ -165,15 +169,38 @@ Run the integrated Nushell benchmark driver:
 nu bench/bench.nu
 ```
 
-Or using Python directly:
+Run a validated request/churn check against an isolated server:
 
 ```bash
-./edvin -c edvin.ccl -w 4 &
-python3 bench/load_test.py 8080
+python3 bench/run.py -- --requests 20000 --per-connection 1
+python3 bench/run.py -- --warmup 3 --duration 30
 ```
 
-### Sample Results
+Use `wrk` for throughput measurements:
 
-- **Throughput**: ~38,000+ requests/sec (single host loopback, 4 workers)
-- **Latency**: p50: ~2.3 ms, p99: ~3.3 ms
-- **Concurrency**: Verified 10,000 concurrent idle/active connections held with 0 connection drops.
+```bash
+python3 bench/run.py --wrk --keep-alive-requests 100000 -- -t2 -c100 -d10s --latency
+```
+
+To run the automated side-by-side benchmark comparison against Nginx:
+
+```bash
+python3 bench/nginx_comparison.py --duration 10
+```
+
+### Benchmark Summary (vs. Nginx 1.30.5)
+
+Direct HTTP/1.1 loopback benchmarks conducted on Linux 6.18 (x86_64, Intel Core i5-5350U @ 1.80GHz, 2 cores / 4 threads) with matching configurations (access logging disabled, 100k keepalive limit, identical response payloads):
+
+| Workload | Concurrency | Workers | Edvin 0.1.0 | Nginx 1.30.5 | Delta |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Plaintext (latency)** | 1 | 1 | **30,946 req/s** (27 µs p50) | 28,382 req/s (31 µs p50) | **+9.0%** (lower latency) |
+| **Plaintext** | 100 | 1 | **106,752 req/s** (826 µs p50) | 75,934 req/s (1.25 ms p50) | **+40.6%** |
+| **Plaintext (peak)** | 100 | 2 | **146,966 req/s** (511 µs p50) | 116,936 req/s (745 µs p50) | **+25.7%** |
+| **JSON** | 100 | 2 | **145,922 req/s** (506 µs p50) | 116,358 req/s (801 µs p50) | **+25.4%** |
+| **Static index.html (225B)** | 100 | 4 | **89,741 req/s** (0.94 ms p50) | 72,308 req/s (1.24 ms p50) | **+24.1%** |
+| **Static small.txt (1KB)** | 100 | 4 | **84,367 req/s** (0.99 ms p50) | 65,673 req/s (1.30 ms p50) | **+28.5%** |
+| **Static medium.txt (64KB)** | 100 | 4 | **40,246 req/s** (1.67 ms p50, 6.7ms p99) | 40,259 req/s (1.82 ms p50, 34.5ms p99) | Parity (5.1x lower p99 latency via kernel `sendfile`) |
+| **Sustained Soak (30s)** | 100 | 4 | **141,378 req/s** (4.24M reqs, 0 err) | 127,397 req/s (3.82M reqs, 0 err) | **+11.0%** |
+
+See [PERFORMANCE_PLAN.md](PERFORMANCE_PLAN.md) for full implementation details and [bench/RESULTS.md](bench/RESULTS.md) for detailed latency percentiles, error rates, and analysis.

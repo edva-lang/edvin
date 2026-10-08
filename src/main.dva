@@ -165,16 +165,15 @@ main = !=>
                         (workers_opt' > 1 | "s" | "") + ")"
                      io::outs $ banner
 
-                     last_timeout_ts' = libc::time(Addr(0))
+                     last_timeout_ts' = libc::time(sys::addr_null)
 
                      // Main event loop
                      0.. @
                         shutdown_requested | -->
                         cqes = server::server_step(srv, 0)
-                        // When idle, sleep 1ms in poll to prevent busy-spinning
-                        cqes == 0 | libc::poll(Addr(0), 0, 1)
+                        cqes == 0 | server::server_wait(srv, 1000)
 
-                        now = libc::time(Addr(0))
+                        now = libc::time(sys::addr_null)
                         now - last_timeout_ts' !< 1
                            |
                               server::server_check_timeouts(srv, now)

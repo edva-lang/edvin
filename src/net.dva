@@ -13,6 +13,26 @@ SO_REUSEADDR = 2
 SO_REUSEPORT = 15
 IPPROTO_TCP = 6
 TCP_NODELAY = 1
+F_GETFL = 3
+F_SETFL = 4
+O_NONBLOCK = 2048
+
+set_nonblocking: Int, Int => Int
+set_nonblocking = fd, flag =>
+   flags = libc::fcntl(fd, F_GETFL, 0)
+   flags < 0 | --| -1
+   new_flags = flag == 0
+      | (flags .&. O_NONBLOCK != 0 | flags - O_NONBLOCK | flags)
+      | flags .|. O_NONBLOCK
+   libc::fcntl(fd, F_SETFL, new_flags)
+
+set_nodelay: Int, Int => Int
+set_nodelay = fd, flag =>
+   one = {4}
+   flag == 0
+      | @[&one] = 0i32
+      | @[&one] = 1i32
+   libc::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, 4)
 
 #type SockAddrIn (
    sin_family: i16,
