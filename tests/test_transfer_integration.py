@@ -8,6 +8,7 @@ Tests:
 """
 
 import http.client
+import email.utils
 import os
 from pathlib import Path
 import socket
@@ -160,6 +161,67 @@ class TestTransferIntegration(unittest.TestCase):
                 self.assertEqual(response.count(b"HTTP/1.1 200 OK"), 2)
                 self.assertEqual(response.count(b"Hello, World!\n"), 2)
         finally:
+            server.stop()
+
+    def test_conditional_requests_and_if_range(self):
+        fixture = Path(self.fixture_dir.name) / "validators.txt"
+        fixture.write_bytes(b"abcdef")
+        modified = 784111777
+        os.utime(fixture, (modified, modified))
+        date = email.utils.formatdate(modified, usegmt=True)
+        older = email.utils.formatdate(modified - 3600, usegmt=True)
+        newer = email.utils.formatdate(modified + 3600, usegmt=True)
+        server = TransferIntegrationServer(self.fixture_dir.name)
+        server.start()
+        client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+        try:
+            client.request("GET", "/validators.txt")
+            response = client.getresponse()
+            etag = response.getheader("ETag")
+            self.assertEqual(response.read(), b"abcdef")
+            cases = [
+                ({"If-None-Match": '"different"', "If-Modified-Since": date}, 200, b"abcdef"),
+                ({"If-None-Match": etag, "If-Modified-Since": older}, 304, b""),
+                ({"If-None-Match": "W/" + etag}, 304, b""),
+                ({"If-None-Match": '*'}, 304, b""),
+                ({"If-None-Match": '"has,comma", W/' + etag}, 304, b""),
+                ({"If-Modified-Since": date}, 304, b""),
+                ({"If-Modified-Since": newer}, 304, b""),
+                ({"If-Modified-Since": older}, 200, b"abcdef"),
+                ({"If-Modified-Since": "invalid"}, 200, b"abcdef"),
+                ({"If-Modified-Since": "Sun, 31 Feb 2094 08:49:37 GMT"}, 200, b"abcdef"),
+                ({"If-Modified-Since": "Sunday, 06-Nov-94 08:49:37 GMT"}, 304, b""),
+                ({"If-Modified-Since": "Sun Nov  6 08:49:37 1994"}, 304, b""),
+                ({"Range": "bytes=0-1", "If-Range": etag}, 206, b"ab"),
+                ({"Range": "bytes=0-1", "If-Range": "W/" + etag}, 200, b"abcdef"),
+                ({"Range": "bytes=0-1", "If-Range": '"different"'}, 200, b"abcdef"),
+                ({"Range": "bytes=99-", "If-Range": '"different"'}, 200, b"abcdef"),
+                ({"Range": "bytes=0-1", "If-Range": date}, 206, b"ab"),
+                ({"Range": "bytes=0-1", "If-Range": newer}, 200, b"abcdef"),
+                ({"Range": "bytes=0-1", "If-Range": older}, 200, b"abcdef"),
+                ({"Range": "bytes=0-1", "If-Range": "invalid"}, 200, b"abcdef"),
+            ]
+            for headers, status, body in cases:
+                with self.subTest(headers=headers):
+                    client.request("GET", "/validators.txt", headers=headers)
+                    response = client.getresponse()
+                    received = response.read()
+                    self.assertEqual(response.status, status)
+                    self.assertEqual(received, body)
+                    self.assertEqual(response.getheader("ETag"), etag)
+            client.request("HEAD", "/validators.txt", headers={"If-None-Match": '"different"', "If-Modified-Since": date})
+            response = client.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.read(), b"")
+            fixture.write_bytes(b"UVWXYZ")
+            os.utime(fixture, (modified, modified))
+            client.request("GET", "/validators.txt", headers={"Range": "bytes=0-1", "If-Range": etag})
+            response = client.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertNotEqual(response.getheader("ETag"), etag)
+            self.assertEqual(response.read(), b"UVWXYZ")
+        finally:
+            client.close()
             server.stop()
 
     def test_bad_framing_and_bounded_trailers(self):

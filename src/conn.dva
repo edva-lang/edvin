@@ -17,6 +17,7 @@
 >
 
 #foreign "c"
+   clock_gettime     : (clock_id: Int, value: Addr) => Int
    kill              : (pid: Int, sig: Int) => Int
    calloc            : (num: Int, sz: Int) => Addr
    dva_arena_init    : (arena: Addr, cap: Int) => ()
@@ -91,8 +92,10 @@ monotonic_sec: () => Int
 monotonic_sec = !=>
    ts_buf' == sys::addr_null
       | ts_buf' ::= calloc(1, 16)
-   rc = libc::syscall(228, Addr(1), ts_buf', Addr(0), Addr(0), Addr(0), Addr(0))
-   rc == 0 | Int(@[ts_buf' Int]) | libc::time(sys::addr_null)
+   ts_buf' == sys::addr_null | libc::exit(1)
+   // libc can use the vDSO; never mix wall-clock timestamps into deadlines.
+   clock_gettime(1, ts_buf') != 0 | libc::exit(1)
+   Int(@[ts_buf' Int])
 
 conn_new: Int, Int, Int, parser::ParserLimits => Connection
 conn_new = fd, cid, in_cap, limits =>

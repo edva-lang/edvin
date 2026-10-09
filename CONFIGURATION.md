@@ -142,13 +142,14 @@ When a request does not match an explicit dynamic route in `routes`, Edvin resol
    - If the resolved path is a directory, Edvin automatically searches for and serves `index.html` within that directory.
 
 3. **HTTP Caching**:
-   - Computes strong ETags derived from file inode modification timestamps and file sizes (`"mtime-size"`).
+   - Computes ETags from device/inode identity, size, and nanosecond modification/change timestamps. Treat the returned value as opaque.
    - Generates RFC-compliant `Last-Modified` timestamps.
-   - Evaluates `If-None-Match` and `If-Modified-Since` request headers, returning `304 Not Modified` with zero body transfer on cache hits.
+   - Evaluates `If-None-Match` (including weak tags, lists, and `*`) before `If-Modified-Since`. When an ETag condition is present, the date condition is ignored. Date conditions accept the standard and legacy HTTP date formats. Matches return `304 Not Modified` with no body.
 
 4. **Range Requests**:
    - Supports `Range: bytes=start-end`, open-ended (`start-`), and suffix (`-N`) ranges with `206 Partial Content` and `Content-Range` headers.
    - Rejects out-of-bounds ranges with `416 Range Not Satisfiable`.
+   - Applies `Range` only when `If-Range` is absent or matches the current strong ETag or exact modification date. A weak, invalid, or nonmatching `If-Range` returns the full `200` response.
 
 5. **Kernel Zero-Copy Acceleration**:
    - Small static files (`<= 4 KiB`) are served directly from buffered storage.

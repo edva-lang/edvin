@@ -15,6 +15,12 @@ assert = condition, message =>
 
 main: () => Int
 main = !=>
+   clock_buf = {16}
+   rc = libc::syscall(228, Addr(1), &clock_buf, Addr(0), Addr(0), Addr(0), Addr(0))
+   assert(rc == 0, "reference monotonic clock read succeeds")
+   before = @[&clock_buf Int]
+   now = conn::monotonic_sec!
+   assert(now !< before && now - before < 2, "deadlines use monotonic time, not wall time")
    limits = parser::default_limits!
    tbl = conn::table_new(2)
    first = conn::table_add(tbl, -1, 128, limits)!!

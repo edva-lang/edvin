@@ -7,6 +7,10 @@
 #use "router"
 #use "ring_buf"
 
+#foreign "c"
+   strptime : (value: String, format: String, tm: Addr) => Addr
+   timegm : (tm: Addr) => Int
+
 #public
 
 RESOLVE_NO_MAGICLINKS = 2
@@ -19,7 +23,12 @@ SYS_OPENAT2 = 437
 #type FileMeta: (
    size: Int,
    mtime: Int,
-   is_dir: <>
+   is_dir: <>,
+   mtime_nsec: Int,
+   ctime: Int,
+   ctime_nsec: Int,
+   inode: Int,
+   device: Int
 )
 
 #type ByteRange: (
@@ -124,7 +133,10 @@ fstat_file = fd =>
                kind != 32768 && kind != 16384
                   | --| <- "Not a regular file or directory" +>
                is_dir = kind == 16384
-               <+ (size = size, mtime = mtime, is_dir = is_dir) ->
+               <+ (size = size, mtime = mtime, is_dir = is_dir,
+                  mtime_nsec = @[raw + 96 Int], ctime = @[raw + 104 Int],
+                  ctime_nsec = @[raw + 112 Int], inode = @[raw + 8 Int],
+                  device = @[raw Int]) ->
 
 read_file_range: Int, Int, Int => < String | String >
 read_file_range = fd, offset, length =>
@@ -370,6 +382,84 @@ format_http_date = ts =>
    wday_str + ", " + pad2(day_of_month) + " " + month_str + " " +
       str::from_int(y') + " " + pad2(hour) + ":" + pad2(min) + ":" + pad2(sec) + " GMT"
 
+// Parse HTTP dates in the preferred form and the two legacy wire formats.
+// Invalid dates are ignored, never normalized into a different calendar date.
+parse_http_date: String => < Int | >
+parse_http_date = value =>
+   has_nul' = <->
+   ?value @ i =>
+      value(i) == 0 | (has_nul' = <+>; -->)
+   has_nul' | --| <-->
+   formats: (String){}
+   formats += "%a, %d %b %Y %H:%M:%S GMT"
+   formats += "%A, %d-%b-%y %H:%M:%S GMT"
+   formats += "%a %b %e %H:%M:%S %Y"
+   result' = -1
+   ?formats @ i =>
+      tm = {56}
+      raw = &tm
+      libc::memset(raw, 0, 56)
+      end = strptime(value, formats(i)!!, raw)
+      end == sys::addr_null | --^
+      // FFI creates a NUL-terminated copy, so inspect its returned cursor.
+      @[end u8] != 0 | --^
+      year' = Int(@[raw + 20 i32]) + 1900
+      i == 1
+         |
+            today = format_http_date(libc::time(sys::addr_null))
+            current_year = str::to_int(today(12..16))!!.0
+            year' = (current_year / 100) * 100 + year' % 100
+            year' > current_year + 50 | year' = year' - 100
+            @[raw + 20] = i32(year' - 1900)
+      month = Int(@[raw + 16 i32])
+      day = Int(@[raw + 12 i32])
+      year' < 1970 || month < 0 || month > 11 | --^
+      leap = (year' % 4 == 0 && year' % 100 != 0) || year' % 400 == 0
+      day < 1 || day > get_month_days(month, leap) | --^
+      Int(@[raw i32]) > 59 | --^
+      result' = timegm(raw)
+      -->
+   result' < 0 | <--> | <+ result' +>
+
+trim_ows: String => String
+trim_ows = value =>
+   start' = 0
+   end' = ?value
+   0.. @
+      start' !< end' | -->
+      c = value(start')
+      c [32, 9] start' = start' + 1 | -->
+   0.. @
+      end' !> start' | -->
+      c = value(end' - 1)
+      c [32, 9] end' = end' - 1 | -->
+   value(start'..end')
+
+// Weak comparison for If-None-Match; commas inside opaque tags are not separators.
+etag_list_matches: String, String => <>
+etag_list_matches = value, etag =>
+   trim_ows(value) == "*" | --| <+>
+   start' = 0
+   quoted' = <->
+   matched' = <->
+   (?value + 1) @ i =>
+      i < ?value && value(i) == '"' | quoted' = !quoted'
+      at_end = i == ?value
+      separator = !at_end && value(i) == ',' && !quoted'
+      at_end || separator
+         |
+            candidate = trim_ows(value(start'..i))
+            candidate == etag || candidate == "W/" + etag | matched' = <+>
+            start' = i + 1
+   matched'
+
+// If-Range uses strong ETag comparison or exact date equality, not IMS's <=.
+if_range_matches: String, String, Int => <>
+if_range_matches = value, etag, mtime =>
+   value == etag | --| <+>
+   parsed = parse_http_date(value)
+   parsed | date => date == mtime | <->
+
 // Resolves and serves a static file for an HTTP request under site's document root.
 serve_static_file: Int, String, http::RequestHead, ring_buf::RingBuf => http::Response
 serve_static_file = root_fd, req_path, head, in_buf =>
@@ -412,7 +502,12 @@ serve_opened_file = fd, file_path, meta, head, in_buf =>
       |
          libc::close(fd)
          --| http::response_error(404, "Not a regular file")
-   etag_val = "\"" + str::from_int(meta.mtime) + "-" + str::from_int(meta.size) + "\""
+   // Include identity and subsecond change times so same-size rewrites or
+   // atomic replacements within one second invalidate the validator.
+   etag_val = "\"" + str::from_int(meta.device) + "-" + str::from_int(meta.inode) + "-" +
+      str::from_int(meta.mtime) + "-" + str::from_int(meta.mtime_nsec) + "-" +
+      str::from_int(meta.ctime) + "-" + str::from_int(meta.ctime_nsec) + "-" +
+      str::from_int(meta.size) + "\""
    mtime_str = format_http_date(meta.mtime)
    content_type = mime_type(file_path)
 
@@ -420,7 +515,7 @@ serve_opened_file = fd, file_path, meta, head, in_buf =>
    inm_opt = http::get_header(in_buf, head.headers, "if-none-match")
    matched_etag' = <->
    inm_opt | client_etag =>
-      matched_etag' = normalize_etag(client_etag) == normalize_etag(etag_val)
+      matched_etag' = etag_list_matches(client_etag, etag_val)
    matched_etag'
       |
          libc::close(fd)
@@ -432,9 +527,12 @@ serve_opened_file = fd, file_path, meta, head, in_buf =>
    // 2. Check If-Modified-Since
    ims_opt = http::get_header(in_buf, head.headers, "if-modified-since")
    matched_ims' = <->
-   ims_opt | client_date =>
-      matched_ims' = client_date == mtime_str
-   matched_ims' && !matched_etag'
+   !<>(inm_opt)
+      |
+         ims_opt | client_date =>
+            parsed = parse_http_date(client_date)
+            parsed | date => matched_ims' = meta.mtime !> date
+   matched_ims'
       |
          libc::close(fd)
          hdrs = http::Headers()
@@ -444,7 +542,11 @@ serve_opened_file = fd, file_path, meta, head, in_buf =>
 
    // 3. Check Range request
    range_opt = http::get_header(in_buf, head.headers, "range")
-   range_res = range_opt | r => parse_byte_range(r, meta.size) | RangeOutcome(None)
+   if_range = http::get_header(in_buf, head.headers, "if-range")
+   allow_range = if_range | v => if_range_matches(v, etag_val, meta.mtime) | <+>
+   range_res = allow_range
+      | range_opt | r => parse_byte_range(r, meta.size) | RangeOutcome(None)
+      | RangeOutcome(None)
 
    range_res
       [Unsatisfiable]

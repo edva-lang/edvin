@@ -18,6 +18,17 @@ assert = cond, msg =>
 
 main: () => Int
 main = !=>
+   assert(fs::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT")!! == 784111777, "standard HTTP date")
+   assert(fs::parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT")!! == 784111777, "legacy RFC850 date")
+   assert(fs::parse_http_date("Sun Nov  6 08:49:37 1994")!! == 784111777, "legacy asctime date")
+   assert(!<>(fs::parse_http_date("Sun, 31 Feb 2094 08:49:37 GMT")), "impossible calendar date ignored")
+   assert(!<>(fs::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT junk")), "date suffix rejected")
+   nul_date = {64}
+   nul_date += "Sun, 06 Nov 1994 08:49:37 GMT"
+   nul_date += 0
+   nul_date += "junk"
+   nul_string = +nul_date
+   assert(!<>(fs::parse_http_date(nul_string)), "embedded NUL cannot hide date suffix")
    // 1. Path validation & traversal rejection
    p1 = fs::validate_path("/index.html")
    p1 | s => assert(s == "index.html", "valid index.html") | assert(<->, "p1 failed")
