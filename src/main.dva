@@ -9,15 +9,7 @@
 #use "router"
 #use "handler"
 #use "config"
-#use "server"
-#use "conn"
-
-shutdown_requested: <>
-shutdown_requested = <->
-
-sig_handler: Int => ()
-sig_handler = sig =>
-   shutdown_requested ::= <+>
+#use "process_workers"
 
 greeting_handler: handler::RequestContext => handler::FastOutcome
 greeting_handler = ctx =>
@@ -45,7 +37,7 @@ Usage:
 
 Options:
   -c, --config <path>   Path to configuration file (default: edvin.ccl)
-  -w, --workers <count> Number of worker threads (default: 1)
+  -w, --workers <count> Number of worker processes (1–256; default: 1)
   -v, --version         Display version and exit
   -h, --help            Display this help and exit
 """
@@ -111,9 +103,13 @@ main = !=>
                |
                   next_opt = sys::argv(i' + 1)
                   w_str = next_opt | n => n | "1"
-                  w_res = str::to_int(w_str)
-                  w_val = w_res | p => p.0 | 1
-                  workers_opt' = w_val > 0 | w_val | 1
+                  w_res = config::parse_pos_int(w_str)
+                  w_val = w_res | n => n | 0
+                  w_val < 1 || w_val > 256
+                     |
+                        io::errs $ "edvin: workers must be an integer from 1 to 256"
+                        --| 1
+                  workers_opt' = w_val
                   i' = i' + 2
                |
                   io::errs $ "edvin: option requires argument: " + arg
@@ -148,45 +144,7 @@ main = !=>
                handler::register_fast(reg, "bench::plaintext", plaintext_handler)
                handler::register_fast(reg, "bench::json", json_handler)
 
-               // Initialize server
-               srv_res = server::server_new(cfg, reg, workers_opt')
-               srv_res
-                  | srv =>
-                     // Install signal handlers
-                     // SIGPIPE (13) -> SIG_IGN (1)
-                     libc::signal(13, Addr(1))
-                     // SIGINT (2), SIGTERM (15) -> sig_handler
-                     sig_fn_ptr = @[Addr(sig_handler) Addr]
-                     libc::signal(2, sig_fn_ptr)
-                     libc::signal(15, sig_fn_ptr)
-
-                     banner = "edvin " + edvin::version! + " listening on http://" +
-                        cfg.listen.address + ":" + str::from_int(cfg.listen.port) +
-                        " (" + str::from_int(workers_opt') + " worker" +
-                        (workers_opt' > 1 | "s" | "") + ")"
-                     io::outs $ banner
-
-                     last_timeout_ts' = conn::monotonic_sec!
-
-                     // Main event loop
-                     0.. @
-                        shutdown_requested | -->
-                        cqes = server::server_step(srv, 0)
-                        cqes == 0 | server::server_wait(srv, 1000)
-
-                        now = conn::monotonic_sec!
-                        now - last_timeout_ts' !< 1
-                           |
-                              server::server_check_timeouts(srv, now)
-                              last_timeout_ts' = now
-
-                     io::outs $ "Shutting down edvin gracefully..."
-                     server::server_close(srv)
-                     io::outs $ "edvin stopped."
-                     0
-                  | e =>
-                     io::errs $ "edvin: server initialization failed: " + e
-                     1
+               process_workers::run(cfg, reg, workers_opt')
             | e =>
                io::errs $ "edvin: configuration error in " + cfg_path' + ":"
                io::errs $ "  " + e
@@ -195,4 +153,4 @@ main = !=>
          io::errs $ "edvin: " + e
          1
 
-main!
+libc::exit(main!)

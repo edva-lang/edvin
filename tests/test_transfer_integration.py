@@ -9,9 +9,11 @@ Tests:
 
 import http.client
 import email.utils
+import ctypes
 import os
 from pathlib import Path
 import socket
+import signal
 import subprocess
 import sys
 import tempfile
@@ -132,6 +134,152 @@ class TestTransferIntegration(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.fixture_dir.cleanup()
+
+    @staticmethod
+    def worker_pids(parent):
+        try:
+            return [int(pid) for pid in Path(f"/proc/{parent}/task/{parent}/children").read_text().split()]
+        except FileNotFoundError:
+            return []
+
+    def test_parallel_worker_distribution_and_progress(self):
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=4)
+        clients = []
+        stopped = None
+        server.start()
+        parent = server.proc
+        try:
+            deadline = time.monotonic() + 3
+            children = []
+            while time.monotonic() < deadline:
+                children = self.worker_pids(parent.pid)
+                if len(children) == 4:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(len(children), 4)
+            for _ in range(96):
+                client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
+                clients.append(client)
+                client.request("GET", "/plaintext")
+                response = client.getresponse()
+                self.assertEqual((response.status, response.read()), (200, b"Hello, World!\n"))
+            # Map server-side established sockets to their owning worker process.
+            inode_owner = {}
+            for pid in children:
+                for fd in Path(f"/proc/{pid}/fd").iterdir():
+                    try:
+                        target = os.readlink(fd)
+                    except FileNotFoundError:
+                        continue
+                    if target.startswith("socket:["):
+                        inode_owner[target[8:-1]] = pid
+            peer_owner = {}
+            for line in Path(f"/proc/{parent.pid}/net/tcp").read_text().splitlines()[1:]:
+                fields = line.split()
+                if int(fields[1].split(":")[1], 16) == server.port and fields[3] == "01":
+                    peer = int(fields[2].split(":")[1], 16)
+                    if fields[9] in inode_owner:
+                        peer_owner[peer] = inode_owner[fields[9]]
+            self.assertEqual(set(peer_owner.values()), set(children), "every worker must serve connections")
+            stopped = children[0]
+            os.kill(stopped, signal.SIGSTOP)
+            progressed = set()
+            for client in clients:
+                owner = peer_owner[client.sock.getsockname()[1]]
+                if owner == stopped or owner in progressed:
+                    continue
+                client.request("GET", "/plaintext")
+                response = client.getresponse()
+                self.assertEqual(response.read(), b"Hello, World!\n")
+                progressed.add(owner)
+            self.assertEqual(len(progressed), 3, "other workers progress while one is stopped")
+            os.kill(stopped, signal.SIGCONT)
+            stopped = None
+            parent.terminate()
+            self.assertEqual(parent.wait(timeout=3), 0)
+            self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in children))
+        finally:
+            if stopped is not None:
+                os.kill(stopped, signal.SIGCONT)
+            for client in clients:
+                client.close()
+            server.stop()
+
+    def test_worker_crash_stops_and_reaps_pool(self):
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=4)
+        server.start()
+        parent = server.proc
+        try:
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
+            client.request("GET", "/plaintext")
+            client.getresponse().read()
+            children = self.worker_pids(parent.pid)
+            self.assertEqual(len(children), 4)
+            os.kill(children[0], signal.SIGKILL)
+            self.assertNotEqual(parent.wait(timeout=3), 0)
+            self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in children))
+            client.close()
+        finally:
+            server.stop()
+
+    def test_supervisor_death_stops_workers(self):
+        # Adopt orphaned workers so this test can reap them without relying on init.
+        libc = ctypes.CDLL(None, use_errno=True)
+        previous = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=3)
+        pending = set()
+        try:
+            server.start()
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
+            client.request("GET", "/plaintext")
+            client.getresponse().read()
+            pending = set(self.worker_pids(server.proc.pid))
+            self.assertEqual(len(pending), 3)
+            os.kill(min(pending), signal.SIGSTOP)
+            server.proc.kill()
+            server.proc.wait(timeout=2)
+            deadline = time.monotonic() + 3
+            while pending and time.monotonic() < deadline:
+                for pid in list(pending):
+                    reaped, _ = os.waitpid(pid, os.WNOHANG)
+                    if reaped:
+                        pending.remove(pid)
+                time.sleep(0.02)
+            client.close()
+            self.assertFalse(pending, "workers survived supervisor death")
+        finally:
+            server.stop()
+            for pid in pending:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                except (ProcessLookupError, ChildProcessError):
+                    pass
+            libc.prctl(36, previous.value, 0, 0, 0)
+
+    def test_parallel_startup_failure(self):
+        with socket.socket() as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen(8)
+            server = TransferIntegrationServer(self.fixture_dir.name, workers=4)
+            server.port = occupied.getsockname()[1]
+            server.start()
+            try:
+                self.assertNotEqual(server.proc.wait(timeout=3), 0)
+                log = Path(server.td.name, "server.log").read_text()
+                self.assertIn("initialization failed", log)
+                self.assertNotIn("listening on", log)
+            finally:
+                server.stop()
+
+    def test_invalid_worker_counts(self):
+        for count in ["0", "-1", "257", "4x", "abc"]:
+            with self.subTest(count=count):
+                result = subprocess.run([str(BINARY), "-w", count], capture_output=True, timeout=3)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"workers must be", result.stderr)
 
     def test_large_request_headers_bodies_and_pipeline(self):
         server = TransferIntegrationServer(self.fixture_dir.name)

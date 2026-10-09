@@ -10,8 +10,8 @@ provably sandboxed static file resolution.
 ## Architecture
 
 - **Worker State**: Each worker owns an independent `io_uring` instance, connection
-  table, and `SO_REUSEPORT` listener. The standalone loop currently steps these
-  workers sequentially on one thread. Actual parallel workers are planned.
+  table, and `SO_REUSEPORT` listener. The standalone server runs one worker per process, supervised by a parent
+  process when `-w` exceeds one. Workers execute in parallel on available cores.
 - **Connection Lifecycle**: Constant-time lookup through reusable slots and
   generation-tagged completion IDs. Closing connections retain their descriptors
   and buffers until queued and in-flight socket operations have completed.
@@ -58,7 +58,7 @@ edva test
 # Start server with default config (edvin.ccl)
 ./edvin
 
-# Start with custom config and 4 worker contexts (currently stepped sequentially)
+# Start with custom config and 4 parallel worker processes
 ./edvin -c edvin.ccl -w 4
 ```
 
@@ -70,7 +70,7 @@ Usage:
 
 Options:
   -c, --config <path>   Path to configuration file (default: edvin.ccl)
-  -w, --workers <count> Number of worker contexts (default: 1)
+  -w, --workers <count> Number of worker processes (1–256; default: 1)
   -v, --version         Display version and exit
   -h, --help            Display this help and exit
 ```

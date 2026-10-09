@@ -18,6 +18,9 @@
 #public
 
 #foreign "c"
+   getpid               : () => Int
+   getppid              : () => Int
+   prctl                : (option: Int, arg2: Int, arg3: Int, arg4: Int, arg5: Int) => Int
    fork                 : () => Int
    socketpair           : (domain: Int, kind: Int, protocol: Int, fds: Addr) => Int
    dup2                 : (old_fd: Int, new_fd: Int) => Int
@@ -679,6 +682,7 @@ start_blocking = w, c, callback, req =>
          --|
    parent_fd = Int(@[&fds i32])
    child_fd = Int(@[&fds + 4 i32])
+   owner = getpid!
    pid = fork!
    pid < 0
       |
@@ -688,6 +692,8 @@ start_blocking = w, c, callback, req =>
          --|
    pid == 0
       |
+         // A worker crash must not orphan its blocking callbacks.
+         prctl(1, 9, 0, 0, 0) != 0 || getppid! != owner | _exit(1)
          // Keep stdio and IPC only; don't retain any listener/client/ring fd.
          dup2(child_fd, 3) < 0 | _exit(1)
          rc = libc::syscall(436, Addr(4), Addr(4294967295), Addr(0), Addr(0), Addr(0), Addr(0))

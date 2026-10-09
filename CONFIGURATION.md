@@ -223,3 +223,25 @@ sites =
         handler = bench::plaintext
         mode = fast
 ```
+
+
+## Parallel Workers
+
+`edvin -w N` runs N independent worker processes (1–256). For N greater than
+one, a supervisor starts every worker and waits for all listeners/rings to be
+ready before releasing the startup barrier. Each worker owns its connection
+state and `io_uring`; `SO_REUSEPORT` distributes new connections. Existing
+keep-alive connections stay with their assigned worker.
+
+SIGINT/SIGTERM sent to the supervisor stops and reaps the entire pool. Startup
+failure or an unexpected worker exit stops the pool and returns a nonzero exit
+status; workers are not silently respawned. The supervisor allows five seconds
+for shutdown before killing an unresponsive worker. Workers stop if the
+supervisor dies, and blocking callbacks are killed if their worker dies.
+
+A single worker runs in the original process. The embedded `server_new` /
+`server_step` API remains a manually driven, sequential set of worker contexts;
+the standalone supervisor is implemented separately in `process_workers.dva`.
+Application memory and handler state are private to each process. Cross-worker
+state must use an external service or explicit IPC. Process-tree RSS includes
+shared pages in each process; use PSS when measuring physical memory usage.
