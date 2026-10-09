@@ -13,6 +13,9 @@
 #use "src/conn"
 #use "src/worker"
 
+#foreign "c"
+   sleep : (seconds: Int) => Int
+
 assert: <>, String => ()
 assert = cond, msg =>
    !cond
@@ -55,7 +58,9 @@ hello_fast_handler = ctx =>
 
 submit_blocking_handler: handler::OwnedRequest => http::Response
 submit_blocking_handler = req =>
-   http::response_bytes(200, "text/plain", "Submitted successfully")
+   req.head.query == "slow" | sleep(5)
+   body = ?req.body > 0 | req.body | "Submitted successfully"
+   http::response_bytes(200, "text/plain", body)
 
 client_connect: Int => Int
 client_connect = port =>
@@ -180,12 +185,40 @@ main = !=>
    req4 = "POST /submit HTTP/1.1\r\nHost: example.test\r\n\r\n"
    client_send_str(cfd, req4)
 
-   worker::worker_step(w, 1)
-   worker::worker_step(w, 1)
+   0.. @
+      w.conns.conns(0)!!.requests_served == 4 | -->
+      worker::worker_step(w, 1)
 
    res4 = client_read_str(cfd)
    assert(str_starts_with(res4, "HTTP/1.1 200 OK\r\n"), "blocking handler 200 OK")
    assert(str_ends_with(res4, "\r\n\r\nSubmitted successfully"), "blocking body")
+
+   // Chunk framing must never reach the blocking handler, including trailers.
+   client_send_str(cfd, "POST /submit HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: yes\r\n\r\n")
+   0.. @
+      w.conns.conns(0)!!.requests_served == 5 | -->
+      worker::worker_step(w, 1)
+   echoed = client_read_str(cfd)
+   assert(str_ends_with(echoed, "\r\n\r\nWikipedia"), "chunked body decoded exactly")
+
+   // Large decoded bodies and IPC responses cross both ring and builder limits.
+   large_builder = {200000}
+   200000 @ _ => large_builder += 'a'
+   large = +large_builder
+   client_send_str(cfd, "POST /submit HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n" + large)
+   reply = {201024}
+   received' = 0
+   started_large = conn::monotonic_sec!
+   0.. @
+      assert(conn::monotonic_sec! - started_large < 5, "large body echo stalled")
+      worker::worker_step(w, 0)
+      n = libc::recv(cfd, &reply + received', 201024 - received', 64)
+      n > 0
+         | received' = received' + n
+         | w.conns.conns(0)!!.requests_served == 6 | -->
+   ?reply = received'
+   reply_str = +reply
+   assert(str_ends_with(reply_str, large), "large body echoed exactly")
 
    // 6. Test deadline / timeout enforcement
    // Advance simulated time past keep_alive_idle_timeout (5s)
@@ -250,10 +283,38 @@ main = !=>
    assert(w.conns.active_count == 0, "server close removes registration")
    libc::close(closing_client)
 
+   // A blocking callback cannot hold up unrelated clients and is cancellable.
+   slow_client = client_connect(test_port)
+   worker::worker_step(w, 1)
+   client_send_str(slow_client, "POST /submit?slow HTTP/1.1\r\nHost: x\r\n\r\n")
+   worker::worker_step(w, 1)
+   slow = w.conns.conns(0)!!
+   assert(slow.state [WaitingHandler], "blocking callback offloaded")
+   quick_client = client_connect(test_port)
+   worker::worker_step(w, 1)
+   client_send_str(quick_client, req1)
+   started = conn::monotonic_sec!
+   0.. @
+      w.conns.conns(1)!!.requests_served > 0 | -->
+      assert(conn::monotonic_sec! - started < 2, "fast request starved by blocking callback")
+      worker::worker_step(w, 0)
+   quick = client_read_str(quick_client)
+   assert(str_ends_with(quick, "Hello, world!"), "fast request finishes during blocking callback")
+   libc::close(quick_client)
+   w.config.limits.blocking_handler_deadline = 1
+   worker::worker_check_timeouts(w, slow.job_started_ts + 2)
+   assert(conn::is_closed(slow), "blocking deadline closes connection")
+   0.. @
+      w.conns.pending_count == 0 | -->
+      worker::worker_step(w, 1)
+   libc::close(slow_client)
+
    // 7. Clean worker shutdown
    shutdown_client = client_connect(test_port)
    worker::worker_step(w, 1)
    assert(w.conns.pending_count == 1, "shutdown has a queued receive")
+   client_send_str(shutdown_client, "POST /submit?slow HTTP/1.1\r\nHost: x\r\n\r\n")
+   worker::worker_step(w, 1)
    worker::worker_close(w)
    assert(!w.is_running, "worker stopped after close")
    assert(w.conns.active_count == 0, "shutdown removes registrations")

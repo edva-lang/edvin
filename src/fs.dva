@@ -94,7 +94,7 @@ open_beneath = dir_fd, rel_path =>
 
          how = {24}
          hraw = &how
-         flags = O_RDONLY .|. O_CLOEXEC
+         flags = O_RDONLY .|. O_CLOEXEC .|. 2048
          resolve = RESOLVE_BENEATH .|. RESOLVE_NO_MAGICLINKS
          @[hraw + 0] = flags
          @[hraw + 8] = 0
@@ -120,7 +120,10 @@ fstat_file = fd =>
                mode = Int(@[raw + 24 u32])
                size = @[raw + 48 Int]
                mtime = @[raw + 88 Int]
-               is_dir = (mode .&. 61440) == 16384
+               kind = mode .&. 61440
+               kind != 32768 && kind != 16384
+                  | --| <- "Not a regular file or directory" +>
+               is_dir = kind == 16384
                <+ (size = size, mtime = mtime, is_dir = is_dir) ->
 
 read_file_range: Int, Int, Int => < String | String >
@@ -405,6 +408,10 @@ serve_static_file = root_fd, req_path, head, in_buf =>
 
 serve_opened_file: Int, String, FileMeta, http::RequestHead, ring_buf::RingBuf => http::Response
 serve_opened_file = fd, file_path, meta, head, in_buf =>
+   meta.is_dir
+      |
+         libc::close(fd)
+         --| http::response_error(404, "Not a regular file")
    etag_val = "\"" + str::from_int(meta.mtime) + "-" + str::from_int(meta.size) + "\""
    mtime_str = format_http_date(meta.mtime)
    content_type = mime_type(file_path)

@@ -115,6 +115,19 @@ Each route block has a unique identifier key (e.g. `greeting`, `plaintext`) and 
 | `handler` | String | Registered handler name | Identifier corresponding to a handler registered in the application handler registry (e.g. `app::greeting`, `bench::plaintext`). Missing or unregistered handlers cause server startup failure. |
 | `mode` | String | `fast`, `blocking` | Execution model for this route (default: `fast`):<br>• `fast`: Nonblocking, zero-copy handler executed synchronously on the worker's `io_uring` event loop.<br>• `blocking`: Offloaded execution for handlers that perform synchronous I/O or heavy computation. |
 
+Blocking callbacks run in isolated subprocesses, with at most 32 outstanding
+jobs per worker context. Saturation returns `503`; a failed callback or a response
+larger than 16 MiB returns `500`. The configured `blocking_handler_deadline`
+terminates overdue jobs and closes their client connections. Shutdown cancels
+and reaps outstanding jobs.
+
+Callbacks receive a snapshot of request and captured state. Changes to captured
+memory do not propagate back to the server. Only standard input/output/error
+are inherited; callbacks must open their own external resources. Blocking
+callbacks currently return byte or empty responses; file/stream responses return
+`501`. Fast callbacks still run directly on the event loop.
+
+
 ---
 
 ## Static File Serving Behavior

@@ -180,3 +180,30 @@ match_case_insensitive = rb, logical_offset, target =>
             c2 = tb !< 'A' && tb !> 'Z' | tb + 32 | tb
             c1 != c2 | (diff' = <+>; -->)
    !diff'
+
+// Remove a consumed middle span while preserving header offsets and pipeline bytes.
+drop_middle: RingBuf, Int, Int => ()
+drop_middle = rb, start, end =>
+   end !> start | --|
+   raw = &rb.buf
+   tail = rb.count - end
+   tail @ i =>
+      src = (rb.r_head + end + i) % rb.cap
+      dst = (rb.r_head + start + i) % rb.cap
+      @[raw + dst] = @[raw + src u8]
+   rb.count = rb.count - (end - start)
+   rb.w_head = (rb.r_head + rb.count) % rb.cap
+
+// Called only while no receive owns the connection buffer.
+grow: RingBuf, Int => ()
+grow = rb, capacity =>
+   capacity !> rb.cap | --|
+   b = {capacity}
+   raw = &b
+   old = &rb.buf
+   rb.count @ i =>
+      @[raw + i] = @[old + (rb.r_head + i) % rb.cap u8]
+   rb.buf = b
+   rb.cap = capacity
+   rb.r_head = 0
+   rb.w_head = rb.count

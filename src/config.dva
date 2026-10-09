@@ -69,7 +69,9 @@ parse_pos_int = s =>
    slen @ i =>
       c = s(i)
       !str::is_digit(c) | --| <-->
-      val' = val' * 10 + (c - '0')
+      digit = c - '0'
+      val' > (9223372036854775807 - digit) / 10 | --| <-->
+      val' = val' * 10 + digit
    <+ val' +>
 
 parse_method: String => < http::Method | >
@@ -203,6 +205,8 @@ parse_config = src, filename =>
                ?err' > 0 | --| <- err' +>
             | --| <- "Missing 'sites' section in configuration" +>
 
+         cfg'.limits.max_body_size > 2305843009213677567 || cfg'.limits.max_req_line > 1152921504606846976 || cfg'.limits.max_headers_size > 1152921504606846976
+            | --| <- "Configured request limits exceed supported size" +>
          ?cfg'.sites == 0 | --| <- "Configuration must define at least one site" +>
          <+ cfg' ->
       | err => <- err.msg +>

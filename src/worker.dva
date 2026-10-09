@@ -18,6 +18,11 @@
 #public
 
 #foreign "c"
+   fork                 : () => Int
+   socketpair           : (domain: Int, kind: Int, protocol: Int, fds: Addr) => Int
+   dup2                 : (old_fd: Int, new_fd: Int) => Int
+   kill                 : (pid: Int, sig: Int) => Int
+   _exit                : (status: Int) => ()
    dva_arena_current     : () => Addr
    dva_arena_set_current : (arena: Addr) => Addr
    dva_arena_save        : (arena: Addr) => Int
@@ -28,6 +33,11 @@ OP_ACCEPT_TAG = 1
 OP_RECV_TAG = 2
 OP_SEND_TAG = 3
 OP_POLL_TAG = 4
+OP_JOB_TAG = 5
+MAX_BLOCKING_RESPONSE = 16777216
+
+#type Job (pid: Int)
+#type Jobs (Job){}
 
 POLLOUT = 4
 POLLERR = 8
@@ -59,6 +69,8 @@ get_conn_id = ud => ud .&. 281474976710655
    conns: conn::ConnTable,
    config: config::Config,
    registry: handler::Registry,
+   jobs: Jobs,
+   job_count: Int,
    accept_pending: <>,
    is_running: <>
 )
@@ -75,6 +87,8 @@ worker_new = wid, cpuid, cfg, reg =>
                   s = cfg.sites(i)!!
                   router::bind_handlers(s.router, reg)
                tbl = conn::table_new(10000)
+               jobs = Jobs()
+               32 @ _ => jobs += Job(0)
                w = (
                   worker_id = wid,
                   cpu_id = cpuid,
@@ -83,6 +97,8 @@ worker_new = wid, cpuid, cfg, reg =>
                   conns = tbl,
                   config = cfg,
                   registry = reg,
+                  jobs = jobs,
+                  job_count = 0,
                   accept_pending = <->,
                   is_running = <+>
                )
@@ -115,6 +131,16 @@ submit_recv: Worker, conn::Connection => ()
 submit_recv = w, c =>
    !w.is_running || conn::is_closed(c) | --|
    c.pending_ops > 0 | --|
+   ring_buf::available(c.in_buf) == 0
+      |
+         // The request head stays addressable until dispatch. Body bytes are
+         // compacted as consumed, so capacity never follows body size.
+         max_cap = c.parser.limits.max_req_line + c.parser.limits.max_headers_size + 4096
+         next_cap = c.in_buf.cap * 2
+         next_cap > max_cap | next_cap = max_cap
+         prev = dva_arena_set_current(sys::addr_null)
+         ring_buf::grow(c.in_buf, next_cap)
+         dva_arena_set_current(prev)
    avail = ring_buf::available(c.in_buf)
    avail !> 0
       |
@@ -213,14 +239,9 @@ dispatch_request = w, c, head =>
                b_opt = r.blocking_cb | b => <+ b +> | handler::get_blocking(w.registry, r.handler_name)
                b_opt
                   | b_fn =>
-                     body_str = c.parser.body_consumed > 0
-                        | ring_buf::extract_string(c.in_buf, c.parser.bytes_scanned - c.parser.body_consumed, c.parser.body_consumed)
-                        | ""
+                     body_str = +c.request_body
                      req = (head = head, params = params, body = body_str)
-                     res = b_fn(req)
-                     serializer::serialize_into(res, <+ head +>, c.out_buf)
-                     c.state = conn::ConnState(WritingResponse)
-                     submit_send(w, c)
+                     start_blocking(w, c, b_fn, req)
                   |
                      res_missing = http::response_error(500, "Handler missing: " + r.handler_name)
                      serializer::serialize_into(res_missing, <+ head +>, c.out_buf)
@@ -249,31 +270,54 @@ dispatch_request = w, c, head =>
                c.state = conn::ConnState(WritingResponse)
                submit_send(w, c)
 
+// Retain the head for header-span consumers; discard parsed body framing/data.
+compact_body: conn::Connection => ()
+compact_body = c =>
+   p = c.parser
+   p.head_end == 0 | --|
+   consumed = p.bytes_scanned - p.head_end
+   consumed !> 0 | --|
+   ring_buf::drop_middle(c.in_buf, p.head_end, p.bytes_scanned)
+   p.bytes_scanned = p.head_end
+   p.scan_cursor = p.scan_cursor - consumed
+
 // Advances parser state for a connection, handling pipelined requests or waiting for more bytes.
 step_connection: Worker, conn::Connection => ()
 step_connection = w, c =>
-   outcome = parser::step(c.parser, c.in_buf)
-   outcome
-      [NeedMore]
-         submit_recv(w, c)
-      [HeadReady head]
-         has_body = head.content_length > 0 || head.is_chunked
-         has_body
-            |
-               c.state = conn::ConnState(ReadingBody)
-               step_connection(w, c)
-            |
-               dispatch_request(w, c, head)
-      [BodyChunk _]
-         step_connection(w, c)
-      [EndOfBody]
-         dispatch_request(w, c, c.parser.head)
-      [Error ep]
-         res_err = http::response_error(ep.status, ep.msg)
-         serializer::serialize_into(res_err, <-->, c.out_buf)
-         c.is_keep_alive = <->
-         c.state = conn::ConnState(WritingResponse)
-         submit_send(w, c)
+   0.. @
+      outcome = parser::step(c.parser, c.in_buf)
+      outcome
+         [NeedMore]
+            compact_body(c)
+            submit_recv(w, c)
+            -->
+         [HeadReady head]
+            c.request_body = {0}
+            has_body = head.content_length > 0 || head.is_chunked
+            has_body
+               |
+                  c.state = conn::ConnState(ReadingBody)
+                  --^
+               |
+                  dispatch_request(w, c, head)
+                  -->
+         [BodyChunk chunk]
+            body = c.request_body
+            bytes = ring_buf::extract_string(c.in_buf, chunk.offset, chunk.len)
+            body += bytes
+            compact_body(c)
+            --^
+         [EndOfBody]
+            compact_body(c)
+            dispatch_request(w, c, c.parser.head)
+            -->
+         [Error ep]
+            res_err = http::response_error(ep.status, ep.msg)
+            serializer::serialize_into(res_err, <-->, c.out_buf)
+            c.is_keep_alive = <->
+            c.state = conn::ConnState(WritingResponse)
+            submit_send(w, c)
+            -->
 
 handle_accept: Worker, Int => ()
 handle_accept = w, client_fd =>
@@ -472,6 +516,7 @@ handle_cqe = w, ud, res =>
       [2] handle_recv(w, cid, res)
       [3] handle_send(w, cid, res)
       [4] handle_poll(w, cid, res)
+      [5] handle_job(w, cid, res)
       | --|
 
 // Checks connection deadlines (keep-alive idle timeout, header timeout, body timeout)
@@ -491,9 +536,12 @@ worker_check_timeouts = w, now =>
                    lim_idle = w.config.limits.keep_alive_idle_timeout
                    lim_head = w.config.limits.time_to_complete_headers
                    limit = is_idle | lim_idle | lim_head
-                   timed_out' = elapsed !< limit
+                   age = is_idle | elapsed | now - c.header_started_ts
+                   timed_out' = age !< limit
                 [ReadingBody]
                    timed_out' = elapsed !< w.config.limits.body_no_progress_timeout
+                [WaitingHandler]
+                   timed_out' = now - c.job_started_ts !< w.config.limits.blocking_handler_deadline
                 [WritingResponse]
                    timed_out' = elapsed !< w.config.limits.time_to_complete_headers
             timed_out'
@@ -528,6 +576,7 @@ worker_drain = w =>
 // 3. If wait_nr > 0 and fewer than wait_nr completions were drained, waits for remainder.
 worker_step: Worker, Int => Int
 worker_step = w, wait_nr =>
+   reap_jobs(w)
    cqes' = worker_drain(w)
    submit_accept(w)
    head = Int(@[w.ring.sq_ptr + w.ring.sq_head_off u32])
@@ -554,6 +603,161 @@ worker_close = w =>
    0.. @
       w.conns.pending_count == 0 && !w.accept_pending | -->
       worker_step(w, 1)
+   // Children never own the parent's descriptors or arenas. Reap all killed
+   // jobs on teardown; ordinary event-loop reaping is strictly nonblocking.
+   ?w.jobs @ i =>
+      job = w.jobs(i)!!
+      job.pid > 0
+         |
+            kill(job.pid, 9)
+            libc::waitpid(job.pid, sys::addr_null, 0)
+            job.pid = 0
+   w.job_count = 0
    net::close_socket(w.listen_fd)
    uring::close(w.ring)
    --|
+
+// Blocking callbacks run in bounded, cancellable subprocesses. Their request
+// and closure state are fork snapshots; only a serialized response crosses IPC.
+reap_jobs: Worker => ()
+reap_jobs = w =>
+   w.job_count == 0 | --|
+   ?w.jobs @ i =>
+      job = w.jobs(i)!!
+      job.pid > 0
+         |
+            rc = libc::waitpid(job.pid, sys::addr_null, 1)
+            rc == job.pid
+               |
+                  ?w.conns.conns @ j =>
+                     c = w.conns.conns(j)!!
+                     c.job_pid == job.pid | c.job_pid = 0
+                  job.pid = 0
+                  w.job_count = w.job_count - 1
+
+job_error: Worker, conn::Connection, Int => ()
+job_error = w, c, status =>
+   c.job_pid > 0 | kill(c.job_pid, 9)
+   c.job_pid = 0
+   c.job_fd !< 0 | libc::close(c.job_fd)
+   c.job_fd = -1
+   out = c.out_buf
+   ?out = 0
+   c.is_keep_alive = <->
+   c.parser.head.is_keep_alive = <->
+   res = http::response_error(status, "Blocking handler failed or unavailable")
+   serializer::serialize_into(res, <+ c.parser.head +>, out)
+   c.state = conn::ConnState(WritingResponse)
+   submit_send(w, c)
+
+submit_job_recv: Worker, conn::Connection => ()
+submit_job_recv = w, c =>
+   !reserve_sqe(w)
+      |
+         job_error(w, c, 503)
+         --|
+   ud = make_user_data(OP_JOB_TAG, c.conn_id)
+   queued = uring::prep_recv(w.ring, c.job_fd, &c.recv_buf, 4096, 0, ud)
+   queued
+      | conn::table_begin_io(w.conns, c)
+      | job_error(w, c, 503)
+
+start_blocking: Worker, conn::Connection, handler::BlockingHandler, handler::OwnedRequest => ()
+start_blocking = w, c, callback, req =>
+   reap_jobs(w)
+   slot' = -1
+   ?w.jobs @ i =>
+      w.jobs(i)!!.pid == 0 | (slot' = i; -->)
+   slot' < 0
+      |
+         job_error(w, c, 503)
+         --|
+   fds = {8}
+   socketpair(1, 1 .|. 524288, 0, &fds) != 0
+      |
+         job_error(w, c, 503)
+         --|
+   parent_fd = Int(@[&fds i32])
+   child_fd = Int(@[&fds + 4 i32])
+   pid = fork!
+   pid < 0
+      |
+         libc::close(parent_fd)
+         libc::close(child_fd)
+         job_error(w, c, 503)
+         --|
+   pid == 0
+      |
+         // Keep stdio and IPC only; don't retain any listener/client/ring fd.
+         dup2(child_fd, 3) < 0 | _exit(1)
+         rc = libc::syscall(436, Addr(4), Addr(4294967295), Addr(0), Addr(0), Addr(0), Addr(0))
+         rc < 0 | _exit(1)
+         libc::signal(2, Addr(0))
+         libc::signal(15, Addr(0))
+         res = callback(req)
+         unsupported' = <->
+         res.body [Stream] unsupported' = <+>
+         res.body [File fp] unsupported' = <+>
+         unsupported'
+            | res = http::response_error(501, "Blocking handlers must return bytes or an empty body")
+         payload = serializer::serialize_response(res, <+ req.head +>)
+         ?payload > MAX_BLOCKING_RESPONSE | _exit(1)
+         frame = {?payload + 8}
+         raw = &frame
+         @[raw] = ?payload
+         libc::memcpy(raw + 8, &payload, ?payload)
+         ?frame = ?payload + 8
+         frame_str = +frame
+         pos' = 0
+         0.. @
+            pos' !< ?frame_str | -->
+            part = frame_str(pos'..)
+            n = libc::send(3, part, ?part, 16384)
+            n !> 0 | _exit(1)
+            pos' = pos' + n
+         _exit(0)
+         --|
+   libc::close(child_fd)
+   net::set_nonblocking(parent_fd, 1)
+   job = w.jobs(slot')!!
+   job.pid = pid
+   w.job_count = w.job_count + 1
+   c.job_pid = pid
+   c.job_fd = parent_fd
+   c.job_expected = -1
+   c.job_started_ts = conn::monotonic_sec!
+   c.state = conn::ConnState(WaitingHandler)
+   submit_job_recv(w, c)
+
+handle_job: Worker, Int, Int => ()
+handle_job = w, cid, n =>
+   found = conn::table_complete(w.conns, cid)
+   found | c =>
+      prev = dva_arena_set_current(c.req_arena)
+      n !> 0
+         | job_error(w, c, 500)
+         |
+            chunk = {n}
+            libc::memcpy(&chunk, &c.recv_buf, n)
+            ?chunk = n
+            bytes = +chunk
+            out = c.out_buf
+            out += bytes
+            c.job_expected < 0 && ?out !< 8
+               | c.job_expected = @[&out Int]
+            c.job_expected < -1 || c.job_expected > MAX_BLOCKING_RESPONSE || ?out > MAX_BLOCKING_RESPONSE + 8
+               | job_error(w, c, 500)
+               |
+                  c.job_expected !< 0 && ?out !< c.job_expected + 8
+                     |
+                        // Drop the IPC length prefix before sending to the client.
+                        libc::memmove(&out, &out + 8, ?out - 8)
+                        ?out = ?out - 8
+                        libc::close(c.job_fd)
+                        c.job_fd = -1
+                        c.job_pid = 0
+                        c.state = conn::ConnState(WritingResponse)
+                        c.last_active_ts = conn::monotonic_sec!
+                        submit_send(w, c)
+                     | submit_job_recv(w, c)
+      dva_arena_set_current(prev)

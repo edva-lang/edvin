@@ -10,6 +10,7 @@
 #use "handler"
 #use "config"
 #use "server"
+#use "conn"
 
 shutdown_requested: <>
 shutdown_requested = <->
@@ -165,7 +166,7 @@ main = !=>
                         (workers_opt' > 1 | "s" | "") + ")"
                      io::outs $ banner
 
-                     last_timeout_ts' = libc::time(sys::addr_null)
+                     last_timeout_ts' = conn::monotonic_sec!
 
                      // Main event loop
                      0.. @
@@ -173,7 +174,7 @@ main = !=>
                         cqes = server::server_step(srv, 0)
                         cqes == 0 | server::server_wait(srv, 1000)
 
-                        now = libc::time(sys::addr_null)
+                        now = conn::monotonic_sec!
                         now - last_timeout_ts' !< 1
                            |
                               server::server_check_timeouts(srv, now)

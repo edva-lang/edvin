@@ -129,6 +129,35 @@ main = !=>
          assert(ep.status == 400, "conflicting framing rejected with 400")
       | assert(<->, "expected Error for conflicting framing")
 
+   // Framing must not wrap numeric lengths or select one duplicate field.
+   assert(!<>(parser::parse_positive_int("18446744073709551616")), "decimal overflow rejected")
+   assert(!<>(parser::parse_positive_int("9223372036854775808")), "signed overflow rejected")
+   assert(!<>(parser::parse_hex_chunk_size("10000000000000000")), "hex overflow rejected")
+   assert(!<>(parser::parse_hex_chunk_size("8000000000000000")), "signed hex overflow rejected")
+   assert(parser::parse_positive_int("9223372036854775807")!! == 9223372036854775807, "largest signed length")
+   bad_headers: (String){}
+   bad_headers += "Content-Length: 0\r\nContent-Length: 5\r\n"
+   bad_headers += "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n"
+   bad_headers += "Content-Length@: 0\r\n"
+   ?bad_headers @ i =>
+      p = parser::new_parser(parser::default_limits!)
+      rb = ring_buf::new(4096)
+      feed_str(rb, "POST / HTTP/1.1\r\n" + bad_headers(i)!! + "\r\n")
+      result = parser::step(p, rb)
+      result
+         [Error e]
+            assert(e.status == 400, "invalid framing rejected")
+         | assert(<->, "expected framing error")
+
+   // A chunk terminator must be CRLF even if junk and newline arrive together.
+   pc = parser::new_parser(parser::default_limits!)
+   rc = ring_buf::new(4096)
+   feed_str(rc, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naJUNK\r\n0\r\n\r\n")
+   parser::step(pc, rc)
+   parser::step(pc, rc)
+   malformed = parser::step(pc, rc)
+   assert(malformed [Error _], "junk chunk delimiter rejected")
+
    // 6. Request line limit rejection (414)
    lim6 = (20, 1024, 10, 1024)
    p6 = parser::new_parser(lim6)

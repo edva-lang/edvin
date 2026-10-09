@@ -132,6 +132,104 @@ class TestTransferIntegration(unittest.TestCase):
     def tearDownClass(cls):
         cls.fixture_dir.cleanup()
 
+    def test_large_request_headers_bodies_and_pipeline(self):
+        server = TransferIntegrationServer(self.fixture_dir.name)
+        server.start()
+        try:
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            client.request("GET", "/plaintext", headers={"X-Large": "a" * 9000})
+            response = client.getresponse()
+            self.assertEqual((response.status, response.read()), (200, b"Hello, World!\n"))
+            client.request("GET", "/plaintext", body=b"a" * 1048576)
+            response = client.getresponse()
+            self.assertEqual((response.status, response.read()), (200, b"Hello, World!\n"))
+            client.request("GET", "/plaintext", body=iter([b"a" * 9000] * 32), encode_chunked=True)
+            response = client.getresponse()
+            self.assertEqual((response.status, response.read()), (200, b"Hello, World!\n"))
+            client.close()
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+                first = b"GET /plaintext HTTP/1.1\r\nHost: x\r\nContent-Length: 9000\r\n\r\n" + b"a" * 9000
+                second = b"GET /plaintext HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+                sock.sendall(first + second)
+                response = b""
+                while True:
+                    part = sock.recv(65536)
+                    if not part:
+                        break
+                    response += part
+                self.assertEqual(response.count(b"HTTP/1.1 200 OK"), 2)
+                self.assertEqual(response.count(b"Hello, World!\n"), 2)
+        finally:
+            server.stop()
+
+    def test_bad_framing_and_bounded_trailers(self):
+        server = TransferIntegrationServer(self.fixture_dir.name)
+        server.start()
+        try:
+            cases = [
+                (b"Content-Length: 0\r\nContent-Length: 5\r\n", b"hello", 400),
+                (b"Content-Length: 18446744073709551616\r\n", b"", 400),
+                (b"Transfer-Encoding: chunked\r\n", b"10000000000000000\r\n\r\n", 400),
+                (b"Transfer-Encoding: chunked\r\n", b"1\r\naJUNK\r\n0\r\n\r\n", 400),
+                (b"Content-Length@: 0\r\n", b"", 400),
+                (b"Transfer-Encoding: chunked\r\n", b"0\r\n" + b"X: a\r\n" * 101 + b"\r\n", 431),
+                (b"Content-Length: 16777217\r\n", b"", 413),
+            ]
+            for headers, body, expected in cases:
+                with self.subTest(headers=headers, status=expected):
+                    with socket.create_connection(("127.0.0.1", server.port), timeout=2) as sock:
+                        sock.sendall(b"GET /plaintext HTTP/1.1\r\nHost: x\r\n" + headers + b"\r\n" + body)
+                        response = http.client.HTTPResponse(sock)
+                        response.begin()
+                        self.assertEqual(response.status, expected)
+                        response.read()
+        finally:
+            server.stop()
+
+    def test_fifo_does_not_block_other_workers(self):
+        fifo = Path(self.fixture_dir.name) / "blocked.fifo"
+        os.mkfifo(fifo)
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=4)
+        server.start()
+        try:
+            client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=2)
+            client.request("GET", "/blocked.fifo")
+            response = client.getresponse()
+            self.assertGreaterEqual(response.status, 400)
+            response.read()
+            client.request("GET", "/plaintext")
+            response = client.getresponse()
+            self.assertEqual((response.status, response.read()), (200, b"Hello, World!\n"))
+            client.close()
+        finally:
+            server.stop()
+            fifo.unlink()
+
+    def test_header_drips_do_not_extend_deadline(self):
+        server = TransferIntegrationServer(self.fixture_dir.name,
+            extra_limits="  time_to_complete_headers = 2\n")
+        server.start()
+        try:
+            with socket.create_connection(("127.0.0.1", server.port), timeout=0.05) as sock:
+                start = time.monotonic()
+                sock.sendall(b"GET /plaintext HTTP/1.1\r\nHost: x\r\nX: ")
+                closed = False
+                while time.monotonic() - start < 4:
+                    try:
+                        sock.sendall(b"a")
+                        if sock.recv(1) == b"":
+                            closed = True
+                            break
+                    except socket.timeout:
+                        pass
+                    except (BrokenPipeError, ConnectionResetError):
+                        closed = True
+                        break
+                    time.sleep(0.2)
+                self.assertTrue(closed, "header progress extended absolute deadline")
+        finally:
+            server.stop()
+
     def test_exact_body_transfers(self):
         """Verify exact byte transfers across small/large buffer growth boundaries."""
         server = TransferIntegrationServer(self.fixture_dir.name, workers=1)

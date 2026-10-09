@@ -12,10 +12,12 @@
    ReadingHead,
    ReadingBody,
    WritingResponse,
+   WaitingHandler,
    Closed
 >
 
 #foreign "c"
+   kill              : (pid: Int, sig: Int) => Int
    calloc            : (num: Int, sz: Int) => Addr
    dva_arena_init    : (arena: Addr, cap: Int) => ()
    dva_arena_set_current : (arena: Addr) => Addr
@@ -42,6 +44,8 @@
    is_keep_alive: <>,
    requests_served: Int,
    last_active_ts: Int,
+   header_started_ts: Int,
+   request_body: Builder,
    recv_buf: Builder,
    registered: <>,
    pending_ops: Int,
@@ -50,6 +54,10 @@
    file_offset: Int,
    file_remaining: Int,
    off_box: OffBox,
+   job_pid: Int,
+   job_fd: Int,
+   job_started_ts: Int,
+   job_expected: Int,
    req_arena: Addr
 )
 
@@ -82,14 +90,18 @@ ts_buf' = sys::addr_null
 monotonic_sec: () => Int
 monotonic_sec = !=>
    ts_buf' == sys::addr_null
-      | ts_buf' = calloc(1, 16)
+      | ts_buf' ::= calloc(1, 16)
    rc = libc::syscall(228, Addr(1), ts_buf', Addr(0), Addr(0), Addr(0), Addr(0))
    rc == 0 | Int(@[ts_buf' Int]) | libc::time(sys::addr_null)
 
 conn_new: Int, Int, Int, parser::ParserLimits => Connection
 conn_new = fd, cid, in_cap, limits =>
    arena_mem = calloc(1, 131104)
-   dva_arena_init(arena_mem, 65536)
+   // The runtime rejects individual allocations larger than a chunk. Reserve
+   // a lazy virtual chunk large enough for bounded body/response builders.
+   arena_cap = limits.max_body_size * 4 + 65536
+   arena_cap < 67108864 | arena_cap = 67108864
+   dva_arena_init(arena_mem, arena_cap)
    (
       fd = fd,
       conn_id = cid,
@@ -101,6 +113,8 @@ conn_new = fd, cid, in_cap, limits =>
       is_keep_alive = <+>,
       requests_served = 0,
       last_active_ts = monotonic_sec!,
+      header_started_ts = monotonic_sec!,
+      request_body = {0},
       recv_buf = {4096},
       registered = <+>,
       pending_ops = 0,
@@ -109,6 +123,10 @@ conn_new = fd, cid, in_cap, limits =>
       file_offset = 0,
       file_remaining = 0,
       off_box = OffBox(0),
+      job_pid = 0,
+      job_fd = -1,
+      job_started_ts = 0,
+      job_expected = -1,
       req_arena = arena_mem
    )
 
@@ -128,6 +146,9 @@ reset_output = c =>
 conn_reset_for_next: Connection => ()
 conn_reset_for_next = c =>
    c.state = ConnState(ReadingHead)
+   // Do not retain the physical pages of a large upload/response on keep-alive.
+   c.parser.body_consumed > 65536 || ?c.out_buf > 65536
+      | dva_arena_destroy(c.req_arena)
    dva_arena_restore(c.req_arena, 0)
    prev = dva_arena_set_current(c.req_arena)
    parser::reset_for_next(c.parser)
@@ -136,6 +157,7 @@ conn_reset_for_next = c =>
    c.out_pos = 0
    c.requests_served = c.requests_served + 1
    c.last_active_ts = monotonic_sec!
+   c.header_started_ts = (ring_buf::count(c.in_buf) > 0 | c.last_active_ts | 0)
    c.file_fd !< 0
       |
          libc::close(c.file_fd)
@@ -149,6 +171,9 @@ conn_reset_for_next = c =>
 conn_close: Connection => ()
 conn_close = c =>
    c.state = ConnState(Closed)
+   c.job_fd !< 0 | libc::close(c.job_fd)
+   c.job_fd = -1
+   c.job_pid = 0
    c.fd !< 0 | libc::close(c.fd)
    c.fd = -1
    c.file_fd !< 0
@@ -164,6 +189,7 @@ conn_close = c =>
 // Feeds raw received bytes from recv_buf into the connection's circular ring buffer.
 conn_feed_recv_bytes: Connection, Int => ()
 conn_feed_recv_bytes = c, num_bytes =>
+   c.header_started_ts == 0 | c.header_started_ts = monotonic_sec!
    raw = &c.recv_buf
    ring_buf::write_bytes(c.in_buf, raw, num_bytes)
    c.last_active_ts = monotonic_sec!
@@ -188,7 +214,7 @@ table_add = tbl, fd, in_cap, limits =>
          c.in_buf.r_head = 0
          c.in_buf.w_head = 0
          c.in_buf.count = 0
-         c.in_buf.cap != in_cap | c.in_buf = ring_buf::new(in_cap)
+         c.in_buf.cap < in_cap | c.in_buf = ring_buf::new(in_cap)
          dva_arena_restore(c.req_arena, 0)
          prev = dva_arena_set_current(c.req_arena)
          parser::reset_for_next(c.parser)
@@ -199,6 +225,7 @@ table_add = tbl, fd, in_cap, limits =>
          c.is_keep_alive = <+>
          c.requests_served = 0
          c.last_active_ts = monotonic_sec!
+         c.header_started_ts = c.last_active_ts
          c.file_fd !< 0
             |
                libc::close(c.file_fd)
@@ -280,6 +307,8 @@ table_remove = tbl, cid =>
    c_opt | c =>
       !c.registered | --|
       c.registered = <->
+      c.job_pid > 0 | kill(c.job_pid, 9)
+      c.job_fd !< 0 | libc::shutdown(c.job_fd, 2)
       c.state = ConnState(Closed)
       tbl.active_count = tbl.active_count - 1
       c.pending_ops > 0
