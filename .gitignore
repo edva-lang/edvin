@@ -6,5 +6,6 @@ edvin
 .edva/
 __pycache__/
 PERFORMANCE_PLAN.md
-bench/
+bench/uwebsockets_server
+bench/*.o
 
