@@ -74,6 +74,7 @@ get_conn_id = ud => ud .&. 281474976710655
    registry: handler::Registry,
    jobs: Jobs,
    job_count: Int,
+   metadata_cache: fs::MetaCache,
    accept_pending: <>,
    is_running: <>
 )
@@ -102,6 +103,7 @@ worker_new = wid, cpuid, cfg, reg =>
                   registry = reg,
                   jobs = jobs,
                   job_count = 0,
+                  metadata_cache = fs::meta_cache_new(256),
                   accept_pending = <->,
                   is_running = <+>
                )
@@ -255,7 +257,7 @@ dispatch_request = w, c, head =>
          can_serve_static = site.root_fd !< 0 && is_get_head
          can_serve_static
             |
-               res_static = fs::serve_static_file(site.root_fd, head.path, head, c.in_buf)
+               res_static = fs::serve_static_file_cached(w.metadata_cache, site.root_fd, head.path, head, c.in_buf)
                res_static.body
                   [File fp]
                      c.file_fd = fp.fd
@@ -616,6 +618,7 @@ worker_close = w =>
             libc::waitpid(job.pid, sys::addr_null, 0)
             job.pid = 0
    w.job_count = 0
+   fs::meta_cache_close(w.metadata_cache)
    net::close_socket(w.listen_fd)
    uring::close(w.ring)
    --|

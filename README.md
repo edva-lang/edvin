@@ -29,6 +29,10 @@ provably sandboxed static file resolution.
 - **HTTP Caching & Ranges**: Supports `ETag` and `Last-Modified` validators, `304 Not Modified`
   conditional responses (`If-None-Match`, `If-Modified-Since`), single byte ranges (`206 Partial Content`,
   `416 Range Not Satisfiable`), and `HEAD` requests.
+- **Static Metadata Cache**: Each worker uses 256 fixed slots (1.13 MiB) to reuse
+  ETag, Last-Modified, and MIME formatting. Every request still uses `openat2` and
+  `fstat`; identity, size, and nanosecond modification/change times validate each hit.
+  Entries own their storage independently of request arenas and retain no file descriptors.
 - **Graceful Lifecycle**: Intercepts `SIGINT` and `SIGTERM` to close listeners, drain and
   close active connections, and release ring and directory descriptor resources.
 

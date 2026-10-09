@@ -8,6 +8,7 @@
 #use "ring_buf"
 
 #foreign "c"
+   calloc : (count: Int, size: Int) => Addr
    strptime : (value: String, format: String, tm: Addr) => Addr
    timegm : (tm: Addr) => Int
 
@@ -172,60 +173,85 @@ read_file_range = fd, offset, length =>
                         ?out_b = total'
                         <+ +out_b ->
 
-#type CacheEntry: (
-   path: String,
-   meta: FileMeta,
-   cached_at: Int
-)
+// Fixed native slots own their bytes independently of request arenas. Every
+// lookup uses freshly obtained fstat metadata; no stale size or descriptor is reused.
+// Layout: key length, root fd, seven stat fields (72 bytes), path (4096),
+// then length-prefixed ETag (256), HTTP date (64), and MIME (128).
+CACHE_SLOT_SIZE = 4640
+#type MetaCache: (slots: Addr, capacity: Int, hits: Int, misses: Int)
+#type ResponseMeta: (etag: String, modified: String, content_type: String)
 
-#type CacheEntries (CacheEntry){}
+meta_cache_new: Int => MetaCache
+meta_cache_new = capacity =>
+   count = capacity < 0 | 0 | (capacity > 4096 | 4096 | capacity)
+   slots = count == 0 | sys::addr_null | calloc(count, CACHE_SLOT_SIZE)
+   (slots = slots, capacity = count, hits = 0, misses = 0)
 
-#type MetaCache: (
-   entries: CacheEntries,
-   max_size: Int,
-   ttl_sec: Int
-)
+meta_cache_close: MetaCache => ()
+meta_cache_close = cache =>
+   libc::free(cache.slots)
+   cache.slots = sys::addr_null
+   cache.capacity = 0
 
-meta_cache_new: Int, Int => MetaCache
-meta_cache_new = max_sz, ttl => (CacheEntries(), max_sz, ttl)
+cache_string_read: Addr => String
+cache_string_read = raw =>
+   length = @[raw Int]
+   out = {length}
+   libc::memcpy(&out, raw + 8, length)
+   ?out = length
+   +out
 
-meta_cache_get: MetaCache, String, Int => < FileMeta | >
-meta_cache_get = cache, path, now =>
-   hit' = <-->
-   ?cache.entries @ i =>
-      e = cache.entries(i)!!
-      e.path == path
-         |
-            now - e.cached_at !> cache.ttl_sec
-               | hit' = <+ e.meta +>
-            -->
-   hit'
+cache_string_write: Addr, String => ()
+cache_string_write = raw, value =>
+   @[raw] = ?value
+   libc::memcpy(raw + 8, &value, ?value)
 
-meta_cache_put: MetaCache, String, FileMeta, Int => ()
-meta_cache_put = cache, path, meta, now =>
-   found' = <->
-   new_entries = CacheEntries()
-   ?cache.entries @ i =>
-      e = cache.entries(i)!!
-      e.path == path
-         |
-            found' = <+>
-            new_entries += (path, meta, now)
-         |
-            new_entries += e
-   found'
+response_meta_new: String, FileMeta => ResponseMeta
+response_meta_new = path, meta =>
+   etag = "\"" + str::from_int(meta.device) + "-" + str::from_int(meta.inode) + "-" +
+      str::from_int(meta.mtime) + "-" + str::from_int(meta.mtime_nsec) + "-" +
+      str::from_int(meta.ctime) + "-" + str::from_int(meta.ctime_nsec) + "-" +
+      str::from_int(meta.size) + "\""
+   (etag = etag, modified = format_http_date(meta.mtime), content_type = mime_type(path))
+
+response_meta_cached: MetaCache, Int, String, FileMeta => ResponseMeta
+response_meta_cached = cache, root_fd, path, meta =>
+   cache.capacity == 0 || cache.slots == sys::addr_null || ?path > 4096
+      | --| response_meta_new(path, meta)
+   hash' = root_fd .&. 2147483647
+   ?path @ i => hash' = (hash' * 31 + Int(path(i))) .&. 2147483647
+   slot = cache.slots + (hash' % cache.capacity) * CACHE_SLOT_SIZE
+   same' = @[slot Int] == ?path + 1 && @[slot + 8 Int] == root_fd &&
+      @[slot + 16 Int] == meta.size && @[slot + 24 Int] == meta.mtime &&
+      @[slot + 32 Int] == meta.mtime_nsec && @[slot + 40 Int] == meta.ctime &&
+      @[slot + 48 Int] == meta.ctime_nsec && @[slot + 56 Int] == meta.inode &&
+      @[slot + 64 Int] == meta.device
+   same'
       |
-         cache.entries = new_entries
-         --|
+         ?path @ i =>
+            @[slot + 72 + i u8] != path(i) | (same' = <->; -->)
+   same'
       |
-         ?new_entries !< cache.max_size
-            |
-               trimmed = CacheEntries()
-               1..?new_entries @ j =>
-                  trimmed += new_entries(j)!!
-               new_entries = trimmed
-         new_entries += (path, meta, now)
-         cache.entries = new_entries
+         cache.hits = cache.hits + 1
+         --| (etag = cache_string_read(slot + 4168),
+            modified = cache_string_read(slot + 4432),
+            content_type = cache_string_read(slot + 4504))
+   cache.misses = cache.misses + 1
+   result = response_meta_new(path, meta)
+   @[slot] = ?path + 1
+   @[slot + 8] = root_fd
+   @[slot + 16] = meta.size
+   @[slot + 24] = meta.mtime
+   @[slot + 32] = meta.mtime_nsec
+   @[slot + 40] = meta.ctime
+   @[slot + 48] = meta.ctime_nsec
+   @[slot + 56] = meta.inode
+   @[slot + 64] = meta.device
+   libc::memcpy(slot + 72, &path, ?path)
+   cache_string_write(slot + 4168, result.etag)
+   cache_string_write(slot + 4432, result.modified)
+   cache_string_write(slot + 4504, result.content_type)
+   result
 
 mime_type: String => String
 mime_type = path =>
@@ -463,6 +489,10 @@ if_range_matches = value, etag, mtime =>
 // Resolves and serves a static file for an HTTP request under site's document root.
 serve_static_file: Int, String, http::RequestHead, ring_buf::RingBuf => http::Response
 serve_static_file = root_fd, req_path, head, in_buf =>
+   serve_static_file_cached(meta_cache_new(0), root_fd, req_path, head, in_buf)
+
+serve_static_file_cached: MetaCache, Int, String, http::RequestHead, ring_buf::RingBuf => http::Response
+serve_static_file_cached = cache, root_fd, req_path, head, in_buf =>
    val_res = validate_path(req_path)
    val_res
       | rel_path =>
@@ -482,14 +512,14 @@ serve_static_file = root_fd, req_path, head, in_buf =>
                                  sub_stat = fstat_file(sub_fd)
                                  sub_stat
                                     | sub_meta =>
-                                       serve_opened_file(sub_fd, target_path' + "/index.html",
+                                       serve_opened_file_cached(cache, root_fd, sub_fd, target_path' + "/index.html",
                                           sub_meta, head, in_buf)
                                     | err =>
                                        libc::close(sub_fd)
                                        http::response_error(500, err)
                               | _ => http::response_error(404, "Not Found")
                         |
-                           serve_opened_file(fd, target_path', meta, head, in_buf)
+                           serve_opened_file_cached(cache, root_fd, fd, target_path', meta, head, in_buf)
                   | err =>
                      libc::close(fd)
                      http::response_error(500, err)
@@ -498,18 +528,18 @@ serve_static_file = root_fd, req_path, head, in_buf =>
 
 serve_opened_file: Int, String, FileMeta, http::RequestHead, ring_buf::RingBuf => http::Response
 serve_opened_file = fd, file_path, meta, head, in_buf =>
+   serve_opened_file_cached(meta_cache_new(0), -1, fd, file_path, meta, head, in_buf)
+
+serve_opened_file_cached: MetaCache, Int, Int, String, FileMeta, http::RequestHead, ring_buf::RingBuf => http::Response
+serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
    meta.is_dir
       |
          libc::close(fd)
          --| http::response_error(404, "Not a regular file")
-   // Include identity and subsecond change times so same-size rewrites or
-   // atomic replacements within one second invalidate the validator.
-   etag_val = "\"" + str::from_int(meta.device) + "-" + str::from_int(meta.inode) + "-" +
-      str::from_int(meta.mtime) + "-" + str::from_int(meta.mtime_nsec) + "-" +
-      str::from_int(meta.ctime) + "-" + str::from_int(meta.ctime_nsec) + "-" +
-      str::from_int(meta.size) + "\""
-   mtime_str = format_http_date(meta.mtime)
-   content_type = mime_type(file_path)
+   derived = response_meta_cached(cache, root_fd, file_path, meta)
+   etag_val = derived.etag
+   mtime_str = derived.modified
+   content_type = derived.content_type
 
    // 1. Check If-None-Match
    inm_opt = http::get_header(in_buf, head.headers, "if-none-match")

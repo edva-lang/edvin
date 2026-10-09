@@ -9,6 +9,12 @@
 #use "src/ring_buf"
 #use "src/fs"
 
+#foreign "c"
+   calloc : (count: Int, size: Int) => Addr
+   dva_arena_init : (arena: Addr, capacity: Int) => ()
+   dva_arena_set_current : (arena: Addr) => Addr
+   dva_arena_destroy : (arena: Addr) => ()
+
 assert: <>, String => ()
 assert = cond, msg =>
    !cond
@@ -29,6 +35,38 @@ main = !=>
    nul_date += "junk"
    nul_string = +nul_date
    assert(!<>(fs::parse_http_date(nul_string)), "embedded NUL cannot hide date suffix")
+   // Single-slot cache forces eviction and proves response strings own their bytes.
+   cache = fs::meta_cache_new(1)
+   meta = (size = 12, mtime = 784111777, is_dir = <->, mtime_nsec = 1,
+      ctime = 784111777, ctime_nsec = 1, inode = 123, device = 1)
+   first = fs::response_meta_cached(cache, 10, "hello.txt", meta)
+   second = fs::response_meta_cached(cache, 10, "hello.txt", meta)
+   assert(cache.hits == 1 && cache.misses == 1, "unchanged metadata hits cache")
+   assert(first.etag == second.etag && first.modified == second.modified, "cached headers match")
+   meta.ctime_nsec = 2
+   changed = fs::response_meta_cached(cache, 10, "hello.txt", meta)
+   assert(changed.etag != first.etag, "same-size change invalidates cached validator")
+   other = fs::response_meta_cached(cache, 10, "page.html", meta)
+   assert(other.content_type == "text/html; charset=utf-8", "colliding path has own MIME")
+   assert(first.content_type == "text/plain; charset=utf-8", "eviction preserves prior response")
+   fs::response_meta_cached(cache, 11, "page.html", meta)
+   assert(cache.misses == 4, "document roots have separate keys")
+   scratch = calloc(1, 131104)
+   dva_arena_init(scratch, 65536)
+   previous = dva_arena_set_current(scratch)
+   path_builder = {32}
+   path_builder += "temporary.txt"
+   temporary_path = +path_builder
+   fs::response_meta_cached(cache, 10, temporary_path, meta)
+   dva_arena_set_current(previous)
+   dva_arena_destroy(scratch)
+   libc::free(scratch)
+   retained = fs::response_meta_cached(cache, 10, "temporary.txt", meta)
+   assert(cache.hits == 2 && retained.etag == changed.etag, "cache survives request arena destruction")
+   fs::meta_cache_close(cache)
+   fs::meta_cache_close(cache)
+   uncached = fs::response_meta_cached(cache, 11, "page.html", meta)
+   assert(uncached.etag == changed.etag, "closed cache safely bypassed")
    // 1. Path validation & traversal rejection
    p1 = fs::validate_path("/index.html")
    p1 | s => assert(s == "index.html", "valid index.html") | assert(<->, "p1 failed")
@@ -142,7 +180,8 @@ main = !=>
       is_keep_alive = <+>
    )
 
-   res200 = fs::serve_static_file(dir_fd, "/hello.txt", head_get, in_rb)
+   live_cache = fs::meta_cache_new(256)
+   res200 = fs::serve_static_file_cached(live_cache, dir_fd, "/hello.txt", head_get, in_rb)
    assert(res200.status == 200, "200 OK for hello.txt")
    res200.body
       [Bytes b] assert(str_starts_with(b, "Hello World"), "body matches")
@@ -160,7 +199,7 @@ main = !=>
       is_chunked = <->,
       is_keep_alive = <+>
    )
-   res_root = fs::serve_static_file(dir_fd, "/", head_root, in_rb)
+   res_root = fs::serve_static_file_cached(live_cache, dir_fd, "/", head_root, in_rb)
    assert(res_root.status == 200, "200 OK for root index.html")
    res_root.body
       [Bytes b] assert(str_starts_with(b, "<h1>Home</h1>"), "index.html served")
@@ -178,7 +217,7 @@ main = !=>
       is_chunked = <->,
       is_keep_alive = <+>
    )
-   res_head = fs::serve_static_file(dir_fd, "/hello.txt", head_head, in_rb)
+   res_head = fs::serve_static_file_cached(live_cache, dir_fd, "/hello.txt", head_head, in_rb)
    assert(res_head.status == 200, "200 OK for HEAD")
    res_head.body [Empty] assert(<+>, "HEAD body is Empty") | assert(<->, "HEAD body empty")
 
@@ -199,12 +238,17 @@ main = !=>
       is_chunked = <->,
       is_keep_alive = <+>
    )
-   res_range = fs::serve_static_file(dir_fd, "/hello.txt", head_range, in_rb_range)
+   res_range = fs::serve_static_file_cached(live_cache, dir_fd, "/hello.txt", head_range, in_rb_range)
    assert(res_range.status == 206, "206 Partial Content")
    res_range.body
       [Bytes b] assert(b == "Hello", "Range bytes 0-4 is Hello")
       | assert(<->, "range body should be Bytes")
 
+   assert(live_cache.hits > 0, "HEAD and range reuse validated metadata")
+   libc::system("rm " + test_dir + "/hello.txt")
+   missing = fs::serve_static_file_cached(live_cache, dir_fd, "/hello.txt", head_get, in_rb)
+   assert(missing.status == 404, "cached entry cannot serve deleted file")
+   fs::meta_cache_close(live_cache)
    libc::close(dir_fd)
    libc::system("rm -rf " + test_dir)
    0
