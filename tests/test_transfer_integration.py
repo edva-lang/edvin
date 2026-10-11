@@ -5,14 +5,17 @@ Tests:
 1. Exact static body transfers across buffer growth boundaries (0, 3800, 4000, 4096, 4097, 64KB, 1MB).
 2. Range requests (HEAD, bounded, suffix, open-ended, unsatisfiable).
 3. Slow reader fairness (unblocking event loop while handling slow streaming clients).
+4. Quiet-server header/body/keepalive deadlines, progress refresh, and competing deadlines.
 """
 
 import http.client
+from contextlib import ExitStack
 import email.utils
 import ctypes
 import os
 from pathlib import Path
 import socket
+import selectors
 import signal
 import subprocess
 import sys
@@ -697,6 +700,132 @@ class TestTransferIntegration(unittest.TestCase):
                             f"RSS exceeded ceiling: {final_rss / 1024.0:.1f} MB")
         finally:
             server.stop()
+
+    def observe_quiet_deadlines(self, connections):
+        """Only observe EOF: no sends, new connections, or health checks while waiting.
+
+        Each entry is (name, socket, last_progress, timeout_seconds). The server
+        stores whole monotonic seconds and scans at most once per second, so
+        allow one second of quantization plus scheduling tolerance on each side.
+        Sockets remain open in the caller until *all* deadlines are observed.
+        """
+        observed = {}
+        with selectors.DefaultSelector() as pending:
+            for name, sock, started, limit in connections:
+                pending.register(sock, selectors.EVENT_READ, (name, started, limit))
+            while pending.get_map():
+                next_bound = min(key.data[1] + key.data[2] + 1.5
+                                 for key in pending.get_map().values())
+                remaining = next_bound - time.monotonic()
+                self.assertGreater(remaining, 0, "A quiet connection exceeded its deadline")
+                events = pending.select(remaining)
+                self.assertTrue(events, "No timeout EOF without external traffic: " +
+                                ", ".join(key.data[0] for key in pending.get_map().values()))
+                for key, _ in events:
+                    name, started, limit = key.data
+                    elapsed = time.monotonic() - started
+                    self.assertEqual(key.fileobj.recv(1), b"",
+                                     f"{name}: incomplete request must not be dispatched")
+                    self.assertGreaterEqual(elapsed, limit - 1.25,
+                                            f"{name}: closed too early after {elapsed:.2f}s")
+                    self.assertLess(elapsed, limit + 1.5,
+                                    f"{name}: closed too late after {elapsed:.2f}s")
+                    observed[name] = started + elapsed
+                    pending.unregister(key.fileobj)
+        return observed
+
+    def test_stalled_body_timeout_without_traffic(self):
+        """Every incomplete body framing state must expire on an otherwise quiet server."""
+        cases = {
+            "fixed-empty": b"Content-Length: 8\r\n\r\n",
+            "fixed-partial": b"Content-Length: 8\r\n\r\nabc",
+            "chunk-size": b"Transfer-Encoding: chunked\r\n\r\n",
+            "chunk-data": b"Transfer-Encoding: chunked\r\n\r\n8\r\nabc",
+            "chunk-terminator": b"Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r",
+            "chunk-trailers": b"Transfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: unfinished",
+        }
+        for workers in (1, 2):
+            with self.subTest(workers=workers), ExitStack() as cleanup:
+                server = TransferIntegrationServer(
+                    self.fixture_dir.name, workers=workers,
+                    extra_limits="  body_no_progress_timeout = 3\n"
+                                 "  time_to_complete_headers = 15\n")
+                cleanup.callback(server.stop)
+                server.start()
+                connections = []
+                for name, framing in cases.items():
+                    sock = cleanup.enter_context(socket.create_connection(
+                        ("127.0.0.1", server.port), timeout=5))
+                    started = time.monotonic()
+                    sock.sendall(b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\n" + framing)
+                    connections.append((name, sock, started, 3))
+                self.observe_quiet_deadlines(connections)
+                self.assertIsNone(server.proc.poll(), "Timeouts must not terminate the server")
+
+    def test_body_progress_refreshes_idle_deadline(self):
+        """A partial body receive refreshes the no-progress deadline, then quiet expiry works."""
+        for workers in (1, 2):
+            with self.subTest(workers=workers), ExitStack() as cleanup:
+                server = TransferIntegrationServer(
+                    self.fixture_dir.name, workers=workers,
+                    extra_limits="  body_no_progress_timeout = 3\n"
+                                 "  time_to_complete_headers = 15\n")
+                cleanup.callback(server.stop)
+                server.start()
+                sockets = []
+                for framing in (b"Content-Length: 8\r\n\r\na",
+                                b"Transfer-Encoding: chunked\r\n\r\n8\r\na"):
+                    sock = cleanup.enter_context(socket.create_connection(
+                        ("127.0.0.1", server.port), timeout=5))
+                    sock.sendall(b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\n" + framing)
+                    sockets.append(sock)
+                with selectors.DefaultSelector() as waiting:
+                    for sock in sockets:
+                        waiting.register(sock, selectors.EVENT_READ)
+                    self.assertFalse(waiting.select(1.5),
+                                     "Incomplete bodies must stay open without a response")
+                connections = []
+                for name, sock in zip(("fixed-progress", "chunk-progress"), sockets):
+                    progressed = time.monotonic()
+                    sock.sendall(b"b")
+                    connections.append((name, sock, progressed, 3))
+                self.observe_quiet_deadlines(connections)
+                self.assertIsNone(server.proc.poll())
+
+    def test_competing_deadlines_without_traffic(self):
+        """A later short deadline expires first without closing longer-lived peers."""
+        for workers in (1, 2):
+            with self.subTest(workers=workers), ExitStack() as cleanup:
+                server = TransferIntegrationServer(
+                    self.fixture_dir.name, workers=workers,
+                    extra_limits="  time_to_complete_headers = 2\n"
+                                 "  body_no_progress_timeout = 4\n"
+                                 "  keep_alive_idle_timeout = 6\n")
+                cleanup.callback(server.stop)
+                server.start()
+                # Establish the longest deadline first, then add shorter ones.
+                idle = cleanup.enter_context(socket.create_connection(
+                    ("127.0.0.1", server.port), timeout=5))
+                idle.sendall(b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                with http.client.HTTPResponse(idle) as response:
+                    response.begin()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b"Hello, World!\n")
+                connections = [("keepalive", idle, time.monotonic(), 6)]
+                for name, request, limit in (
+                    ("body", b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\n"
+                             b"Content-Length: 8\r\n\r\nabc", 4),
+                    ("header", b"GET /plaintext HTTP/1.1\r\nHost: local", 2),
+                ):
+                    sock = cleanup.enter_context(socket.create_connection(
+                        ("127.0.0.1", server.port), timeout=5))
+                    started = time.monotonic()
+                    sock.sendall(request)
+                    connections.append((name, sock, started, limit))
+                observed = self.observe_quiet_deadlines(connections)
+                self.assertLess(observed["header"], observed["body"])
+                self.assertLess(observed["body"], observed["keepalive"])
+                self.assertIsNone(server.proc.poll())
 
     def test_idle_header_timeout_without_traffic(self):
         """Verify that an incomplete request is closed after time_to_complete_headers without external traffic."""

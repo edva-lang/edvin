@@ -9,14 +9,18 @@ not on GitHub issue status.
 
 - Independent supervised worker processes with per-worker io_uring and SO_REUSEPORT.
 - Generation-tagged connection slots and retirement of pending operations before reuse.
-- Deadline-aware server waiting; idle header and keepalive timeout integration coverage.
+- Deadline-aware server waiting; quiet header, stalled fixed/chunked body, body
+  progress refresh, and competing header/body/keepalive deadline coverage. New
+  body/deadline cases run with one worker and two supervised workers.
 - Request arena reset and explicit final arena destruction; short memory/churn coverage.
 - Sandboxed openat2 resolution, validated metadata cache, HEAD without body reads,
   bounded sendfile transfers, range/date/conditional correctness tests.
 - Blocking callbacks isolated in bounded child processes.
 - Forced asynchronous static-file open/stat/read implementation reverted after a
   local warm-file throughput regression. No async static-I/O completion claim remains.
-- Last server validation: 11 Dva suites and 18 transfer integration tests passed.
+- Latest validation: rebuilt server and all 21 transfer integration tests passed.
+  The last Dva suite run passed all 11 suites; this coverage change modifies no
+  server code.
 
 ## Remaining work, in order
 
@@ -37,9 +41,11 @@ not on GitHub issue status.
    Measure at least 100,000 plaintext and 20,000 static requests in equal batches,
    plus connection churn, tracking live arena bytes when available and RSS slope.
    Reusable slots retaining memory are distinct from unbounded per-request growth.
-5. **Broaden quiet-server deadline coverage.** Header and keepalive idle cases
-   pass; add isolated stalled-body and multiple competing deadline cases. No
-   unrelated request should be needed to wake timeout enforcement.
+5. **Quiet-server deadline coverage completed.** Fixed-length and chunked bodies
+   expire without unrelated traffic, including stalls in chunk framing/trailers.
+   Partial body progress refreshes the timeout. Competing header, body, and
+   keepalive deadlines expire in order without closing longer-lived peers early.
+   Both standalone and supervised worker modes are covered.
 
 Acceptance for performance changes: exact-response integration tests pass;
 no socket/HTTP errors; stable memory; interleaved before/after measurements show
