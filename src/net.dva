@@ -26,13 +26,18 @@ set_nonblocking = fd, flag =>
       | flags .|. O_NONBLOCK
    libc::fcntl(fd, F_SETFL, new_flags)
 
+// Runs once per accepted socket, so the option value lives in malloc storage
+// that is freed immediately; a Builder here would grow the worker arena.
 set_nodelay: Int, Int => Int
 set_nodelay = fd, flag =>
-   one = {4}
+   opt = libc::malloc(4)
+   opt == sys::addr_null | --| -1
    flag == 0
-      | @[&one] = 0i32
-      | @[&one] = 1i32
-   libc::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, 4)
+      | @[opt] = 0i32
+      | @[opt] = 1i32
+   rc = libc::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, opt, 4)
+   libc::free(opt)
+   rc
 
 #type SockAddrIn (
    sin_family: i16,
