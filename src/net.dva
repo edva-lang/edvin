@@ -3,6 +3,7 @@
 #use libc
 #use str
 #use sys
+#use "cabi"
 
 #public
 
@@ -19,12 +20,12 @@ O_NONBLOCK = 2048
 
 set_nonblocking: Int, Int => Int
 set_nonblocking = fd, flag =>
-   flags = libc::fcntl(fd, F_GETFL, 0)
+   flags = cabi::c_int(libc::fcntl(fd, F_GETFL, 0))
    flags < 0 | --| -1
    new_flags = flag == 0
       | (flags .&. O_NONBLOCK != 0 | flags - O_NONBLOCK | flags)
       | flags .|. O_NONBLOCK
-   libc::fcntl(fd, F_SETFL, new_flags)
+   cabi::c_int(libc::fcntl(fd, F_SETFL, new_flags))
 
 // Runs once per accepted socket, so the option value lives in malloc storage
 // that is freed immediately; a Builder here would grow the worker arena.
@@ -35,7 +36,7 @@ set_nodelay = fd, flag =>
    flag == 0
       | @[opt] = 0i32
       | @[opt] = 1i32
-   rc = libc::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, opt, 4)
+   rc = cabi::c_int(libc::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, opt, 4))
    libc::free(opt)
    rc
 
@@ -93,7 +94,7 @@ create_listener = ip_str, port, backlog =>
    ip_opt = parse_ipv4(ip_str)
    ip_opt
       | ip_addr =>
-         sock = libc::socket(AF_INET, SOCK_STREAM, 0)
+         sock = cabi::c_int(libc::socket(AF_INET, SOCK_STREAM, 0))
          sock < 0 | --| <- "Failed to create socket" +>
 
          one = {4}
@@ -109,13 +110,13 @@ create_listener = ip_str, port, backlog =>
             sin_zero = 0
          ))
 
-         bind_res = libc::bind(sock, Addr(addr), 16)
+         bind_res = cabi::c_int(libc::bind(sock, Addr(addr), 16))
          bind_res < 0
             |
                libc::close(sock)
                --| <- "Failed to bind to " + ip_str + ":" + str::from_int(port) +>
 
-         listen_res = libc::listen(sock, backlog)
+         listen_res = cabi::c_int(libc::listen(sock, backlog))
          listen_res < 0
             |
                libc::close(sock)

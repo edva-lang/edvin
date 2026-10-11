@@ -1,6 +1,7 @@
 // src/main.dva - Standalone CLI executable for Edvin HTTP/1.1 web server.
 
 #use libc
+#use "cabi"
 #use io
 #use str
 #use sys
@@ -58,7 +59,7 @@ raise_nofile_limit = !=>
 
 read_file_all: String => < String | String >
 read_file_all = path =>
-   fd = libc::open(path, 0)
+   fd = cabi::c_int(libc::open(path, 0))
    fd < 0 | --| <- "Cannot open file: " + path +>
    r = io::reader(fd)
    // Read up to 16 MiB config file

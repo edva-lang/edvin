@@ -1,6 +1,7 @@
 // src/config.dva - Configuration model, edvin.ccl parsing, and validation.
 
 #use libc
+#use "cabi"
 #use str
 #use ccl
 #use "http"
@@ -195,7 +196,7 @@ parse_config = src, filename =>
                         rfd' = -1
                         root != ""
                            |
-                              opened = libc::open(root, 65536 .|. 524288)
+                              opened = cabi::c_int(libc::open(root, 65536 .|. 524288))
                               opened !< 0 | rfd' = opened
                         ?err' == 0 | cfg'.sites += (site_host, root, site_router, rfd')
                      |

@@ -1,6 +1,7 @@
 // src/fs.dva - Static file resolution via openat2, MIME mapping, range & conditional responses.
 
 #use libc
+#use "cabi"
 #use str
 #use sys
 #use "http"
@@ -123,7 +124,7 @@ fstat_file = fd =>
       | <- "Invalid descriptor" +>
       |
          stat_buf = {144}
-         rc = libc::fstat(fd, &stat_buf)
+         rc = cabi::c_int(libc::fstat(fd, &stat_buf))
          rc < 0
             | <- "fstat failed" +>
             |

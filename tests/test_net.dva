@@ -5,6 +5,7 @@
 #use str
 #use sys
 #use "src/net"
+#use "src/cabi"
 
 assert: <>, String => ()
 assert = cond, msg =>
@@ -22,6 +23,10 @@ main = !=>
    ip0_opt = net::parse_ipv4("0.0.0.0")
    assert(<>(ip0_opt), "valid 0.0.0.0 parsed")
    assert((ip0_opt | n => n | -1) == 0, "0.0.0.0 is integer 0")
+
+   // libc int results must keep their sign (see src/cabi.dva).
+   assert(cabi::c_int(libc::close(-1)) == -1, "c_int preserves a libc -1 return")
+   assert(cabi::c_int(0) == 0, "c_int preserves zero")
 
    assert(!<>(net::parse_ipv4("256.0.0.1")), "octet > 255 rejected")
    assert(!<>(net::parse_ipv4("1.2.3")), "too few octets rejected")

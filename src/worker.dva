@@ -1,6 +1,7 @@
 // src/worker.dva - Per-core io_uring event loop, connection dispatch, and request lifecycle.
 
 #use libc
+#use "cabi"
 #use str
 #use sys
 #use uring
@@ -31,6 +32,7 @@
    dva_arena_save        : (arena: Addr) => Int
    dva_arena_restore     : (arena: Addr, mark: Int) => ()
    sendfile              : (out_fd: Int, in_fd: Int, offset_ptr: Addr, count: Int) => Int
+   nanosleep             : (req: Addr, rem: Addr) => Int
 
 OP_ACCEPT_TAG = 1
 OP_RECV_TAG = 2
@@ -49,6 +51,7 @@ POLLNVAL = 32
 
 EINTR = 4
 EAGAIN = 11
+EBUSY = 16
 EPIPE = 32
 ECONNRESET = 104
 ENOTCONN = 107
@@ -78,11 +81,17 @@ get_conn_id = ud => ud .&. 281474976710655
    accept_pending: <>,
    accept_retry_at: Int,
    is_running: <>,
-   parser_limits: parser::ParserLimits
+   parser_limits: parser::ParserLimits,
+   // Completions copied out of the ring during a transient submission failure.
+   cqe_buf: Addr,
+   cqe_head: Int,
+   cqe_tail: Int
 )
 
 worker_new: Int, Int, config::Config, handler::Registry => < Worker | String >
 worker_new = wid, cpuid, cfg, reg =>
+   cqe_mem = libc::malloc(cqe_capacity! * 16)
+   cqe_mem == sys::addr_null | --| <- "Failed to allocate completion buffer" +>
    ring_res = uring::new(1024)
    ring_res
       | ring =>
@@ -115,30 +124,115 @@ worker_new = wid, cpuid, cfg, reg =>
                      cfg.limits.max_headers_size,
                      cfg.limits.max_headers_count,
                      cfg.limits.max_body_size
-                  )
+                  ),
+                  cqe_buf = cqe_mem,
+                  cqe_head = 0,
+                  cqe_tail = 0
                )
                submit_accept(w)
                <+ w ->
             | err =>
                uring::close(ring)
+               libc::free(cqe_mem)
                <- "Failed to create listener: " + err +>
-      | err => <- "Failed to create io_uring: " + err +>
+      | err =>
+         libc::free(cqe_mem)
+         <- "Failed to create io_uring: " + err +>
 
-// Submission failure leaves SQEs owning live buffers. On a persistent kernel
-// error, terminate the worker so kernel process teardown retires those operations;
-// attempting an ordinary drain could wait forever or free in-flight storage.
+// Submission failure leaves SQEs owning live buffers. EAGAIN (out of kernel
+// resources) and EBUSY (completion overflow not yet flushed) are transient per
+// io_uring_enter(2): flush overflow, pause briefly, and retry a bounded number of
+// times. Any other persistent error terminates the worker so kernel process
+// teardown retires those operations; an ordinary drain could wait forever or
+// free in-flight storage.
+SYS_IO_URING_ENTER = 426
+IORING_ENTER_GETEVENTS = 1
+
+// Completion buffer capacity. The connection limit of 10000 bounds in-flight
+// operations to roughly twice that, so this leaves ample room for kernel overflow.
+cqe_capacity: () => Int
+cqe_capacity = !=> 65536
+
+// Copies ready completions out of the CQ ring into the worker's buffer and
+// advances the ring head, without dispatching anything. Dispatch can submit again,
+// so it must not run inside the submit path. Stops early if the buffer is full;
+// the retry budget then bounds the wait.
+buffer_ready_completions: Worker => ()
+buffer_ready_completions = w =>
+   ring = w.ring
+   0.. @
+      head = Int(@[ring.cq_ptr + ring.cq_head_off u32])
+      tail = Int(@[ring.cq_ptr + ring.cq_tail_off u32])
+      head == tail | -->
+      w.cqe_tail - w.cqe_head !< cqe_capacity! | -->
+      mask = Int(@[ring.cq_ptr + ring.cq_mask_off u32])
+      idx = head .&. mask
+      cqe_ptr = ring.cq_ptr + ring.cq_cqes_off + idx * 16
+      slot = w.cqe_buf + (w.cqe_tail % cqe_capacity!) * 16
+      @[slot + 0] = @[cqe_ptr + 0 Int]
+      @[slot + 8] = Int(@[cqe_ptr + 8 i32])
+      @[ring.cq_ptr + ring.cq_head_off] = u32(head + 1)
+      w.cqe_tail = w.cqe_tail + 1
+   --|
+
+// Moves completions that the kernel parked in overflow back into the CQ ring.
+// Deliberately does not reap: reaping dispatches handlers that may submit again.
+flush_completion_overflow: Worker => ()
+flush_completion_overflow = w =>
+   libc::syscall(SYS_IO_URING_ENTER, Addr(w.ring.fd), Addr(0), Addr(0),
+      Addr(IORING_ENTER_GETEVENTS), sys::addr_null, sys::addr_null)
+   --|
+
+// Sleeps about one millisecond. Uses malloc storage: this runs only under pressure,
+// and a worker-arena allocation here would never be reclaimed.
+pause_briefly: () => ()
+pause_briefly = !=>
+   ts = libc::malloc(16)
+   ts == sys::addr_null | --|
+   @[ts] = 0
+   @[ts + 8] = 1000000
+   nanosleep(ts, sys::addr_null)
+   libc::free(ts)
+   --|
+
+// Bounded EAGAIN/EBUSY retries (about 2 s with the 1 ms pause).
+submit_budget: () => Int
+submit_budget = !=> 2000
+
+// Submits, retrying EINTR and EAGAIN/EBUSY up to `budget` times in total.
+// Returns the submission result, or a negative value when the failure is fatal.
 submit_checked: Worker, Int => Int
 submit_checked = w, wait_nr =>
-   result' = 0
-   0.. @
-      result' = uring::submit_and_wait(w.ring, wait_nr)
-      result' !< 0 | -->
-      err = @[libc::__errno_location! i32]
-      err == EINTR | --^
-      message = "edvin: io_uring submission failed; stopping worker\n"
-      libc::write(2, message, ?message)
-      libc::exit(1)
-   result'
+   result = submit_retry(w, wait_nr, submit_budget!)
+   result < 0
+      |
+         message = "edvin: io_uring submission failed; stopping worker\n"
+         libc::write(2, message, ?message)
+         libc::exit(1)
+   result
+
+submit_retry: Worker, Int, Int => Int
+submit_retry = w, wait_nr, budget =>
+   result = uring::submit_and_wait(w.ring, wait_nr)
+   err = @[libc::__errno_location! i32]
+   result !< 0 | result | submit_after_error(w, wait_nr, budget, err)
+
+submit_after_error: Worker, Int, Int, Int => Int
+submit_after_error = w, wait_nr, budget, err =>
+   // EINTR shares the budget, so recursion depth is bounded like the other retries.
+   err == EINTR && budget > 0 | submit_retry(w, wait_nr, budget - 1) | transient_retry(w, wait_nr, budget, err)
+
+transient_retry: Worker, Int, Int, Int => Int
+transient_retry = w, wait_nr, budget, err =>
+   retryable = (err == EAGAIN || err == EBUSY) && budget > 0
+   retryable | retry_after_pressure(w, wait_nr, budget) | -1
+
+retry_after_pressure: Worker, Int, Int => Int
+retry_after_pressure = w, wait_nr, budget =>
+   buffer_ready_completions(w)
+   flush_completion_overflow(w)
+   pause_briefly!
+   submit_retry(w, wait_nr, budget - 1)
 
 // The std wrapper does not check capacity before overwriting an SQE.
 reserve_sqe: Worker => <>
@@ -366,10 +460,12 @@ handle_accept = w, client_fd =>
          --|
    client_fd !< 0
       |
+         // A failed setup concerns only this client, not accept capacity: close it
+         // without backing off. worker_step re-submits accept on every iteration, so
+         // returning early here does not stop accepting.
          net::set_nonblocking(client_fd, 1) < 0 || net::set_nodelay(client_fd, 1) < 0
             |
                libc::close(client_fd)
-               w.accept_retry_at = conn::monotonic_sec! + 1
                --|
          w.accept_retry_at = 0
          c_res = conn::table_add(w.conns, client_fd, 8192, w.parser_limits)
@@ -619,7 +715,11 @@ worker_drain: Worker => Int
 worker_drain = w =>
    ring = w.ring
    reaped' = 0
+   // Each pass dispatches every buffered completion (copied out of the ring, so older
+   // than anything still in it) before reading one more ring entry. Handlers may
+   // buffer more during a pass; the next pass dispatches those before newer entries.
    0.. @
+      reaped' = reaped' + dispatch_buffered(w)
       head = Int(@[ring.cq_ptr + ring.cq_head_off u32])
       tail = Int(@[ring.cq_ptr + ring.cq_tail_off u32])
       head == tail | -->
@@ -631,7 +731,21 @@ worker_drain = w =>
       @[ring.cq_ptr + ring.cq_head_off] = u32(head + 1)
       handle_cqe(w, ud, res)
       reaped' = reaped' + 1
-   reaped'
+   reaped' + dispatch_buffered(w)
+
+// Dispatches buffered completions in order until none remain. Returns the count.
+dispatch_buffered: Worker => Int
+dispatch_buffered = w =>
+   dispatched' = 0
+   0.. @
+      w.cqe_head == w.cqe_tail | -->
+      slot = w.cqe_buf + (w.cqe_head % cqe_capacity!) * 16
+      buffered_ud = @[slot + 0 Int]
+      buffered_res = @[slot + 8 Int]
+      w.cqe_head = w.cqe_head + 1
+      handle_cqe(w, buffered_ud, buffered_res)
+      dispatched' = dispatched' + 1
+   dispatched'
 
 // Performs one event loop step for this worker:
 // 1. Drains and processes ready completions
@@ -682,6 +796,7 @@ worker_close = w =>
    net::close_socket(w.listen_fd)
    w.listen_fd = -1
    uring::close(w.ring)
+   libc::free(w.cqe_buf)
    --|
 
 // Blocking callbacks run in bounded, cancellable subprocesses. Their request
@@ -693,8 +808,8 @@ reap_jobs = w =>
       job = w.jobs(i)!!
       job.pid > 0
          |
-            rc = libc::waitpid(job.pid, sys::addr_null, 1)
-            rc == job.pid
+            rc = cabi::c_int(libc::waitpid(job.pid, sys::addr_null, 1))
+            rc == job.pid || rc < 0 && @[libc::__errno_location! i32] != EINTR
                |
                   ?w.conns.conns @ j =>
                      c = w.conns.conns(j)!!
@@ -747,7 +862,7 @@ start_blocking = w, c, callback, req =>
    parent_fd = Int(@[&fds i32])
    child_fd = Int(@[&fds + 4 i32])
    owner = getpid!
-   pid = fork!
+   pid = cabi::c_int(fork!)
    pid < 0
       |
          libc::close(parent_fd)
@@ -759,7 +874,7 @@ start_blocking = w, c, callback, req =>
          // A worker crash must not orphan its blocking callbacks.
          prctl(1, 9, 0, 0, 0) != 0 || getppid! != owner | _exit(1)
          // Keep stdio and IPC only; don't retain any listener/client/ring fd.
-         dup2(child_fd, 3) < 0 | _exit(1)
+         cabi::c_int(dup2(child_fd, 3)) < 0 | _exit(1)
          rc = libc::syscall(436, Addr(4), Addr(4294967295), Addr(0), Addr(0), Addr(0), Addr(0))
          rc < 0 | _exit(1)
          libc::signal(2, Addr(0))

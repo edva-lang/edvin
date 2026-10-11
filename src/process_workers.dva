@@ -1,5 +1,6 @@
 // Standalone process supervisor. Each child owns one independent server/ring.
 #use libc
+#use "cabi"
 #use io
 #use str
 #use sys
@@ -69,11 +70,20 @@ reap_children = children =>
       child = children(i)!!
       child.pid > 0
          |
-            rc = libc::waitpid(child.pid, sys::addr_null, 1)
+            rc = cabi::c_int(libc::waitpid(child.pid, sys::addr_null, 1))
             rc == child.pid
                |
                   child.pid = 0
                   exited' = <+>
+            rc < 0
+               |
+                  err = @[libc::__errno_location! i32]
+                  err != 4
+                     |
+                        // ECHILD means it has already been reaped; other errors
+                        // fail the pool so stop_children can terminate this worker.
+                        err == 10 | child.pid = 0
+                        exited' = <+>
    exited'
 
 stop_children: Children => ()
@@ -99,7 +109,7 @@ stop_children = children =>
             worker::kill(child.pid, 9)
             // After SIGKILL, reap without leaving zombies in a live supervisor.
             0.. @
-               rc = libc::waitpid(child.pid, sys::addr_null, 0)
+               rc = cabi::c_int(libc::waitpid(child.pid, sys::addr_null, 0))
                rc == child.pid || rc < 0 && @[libc::__errno_location! i32] != 4 | -->
             child.pid = 0
 
@@ -191,7 +201,7 @@ run = cfg, reg, count =>
       worker::socketpair(1, 1 .|. 524288, 0, &fds) != 0 | (failed' = <+>; -->)
       parent_fd = Int(@[&fds i32])
       child_fd = Int(@[&fds + 4 i32])
-      pid = worker::fork!
+      pid = cabi::c_int(worker::fork!)
       pid == 0
          |
             libc::close(parent_fd)

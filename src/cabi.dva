@@ -1,0 +1,9 @@
+// src/cabi.dva - Sign-correct wrappers for C functions that return `int`.
+
+#public
+
+// libc declares int results as Int, so a -1 return arrives zero-extended from the
+// 32-bit register as 4294967295 and every `< 0` check misses it. Sign-extend here;
+// wrap every int-returning call whose result is compared against zero.
+c_int: Int => Int
+c_int = x => Int(i32(x))

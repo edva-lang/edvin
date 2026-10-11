@@ -144,12 +144,13 @@ sysctl -w net.ipv4.ip_local_port_range="1024 65535"
 
 When accept encounters descriptor exhaustion or kernel memory pressure, the worker
 backs off until the next monotonic-second boundary and continues servicing existing
-connections. Failed socket setup or connection-arena allocation closes the new
-connection and uses the same retry delay. Failure to allocate startup poll storage
-returns an initialization error.
+connections. Failed socket setup closes only that client and continues accepting;
+connection-arena allocation failure closes the client and uses the retry delay.
+Failure to allocate startup poll storage returns an initialization error.
 
-Interrupted io_uring submissions are retried. Other submission errors log a failure
-and exit the worker with status 1; in supervised mode this stops the worker pool.
+Interrupted io_uring submissions are retried. EAGAIN and EBUSY receive bounded
+retries with a short pause. Other submission errors log a failure and exit the
+worker with status 1; in supervised mode this stops the worker pool.
 This avoids waiting indefinitely for operations that could not be submitted.
 
 ### Nginx Reverse Proxy Example
