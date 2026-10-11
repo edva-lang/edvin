@@ -988,8 +988,9 @@ class TestTransferIntegration(unittest.TestCase):
             data = s.recv(1024)
             elapsed = time.monotonic() - start
             self.assertEqual(data, b"", "Expected EOF on connection close")
-            self.assertGreaterEqual(elapsed, 1.8, f"Timeout fired too early: {elapsed:.2f}s")
-            self.assertLess(elapsed, 4.5, f"Timeout took too long: {elapsed:.2f}s")
+            # Measured close at 2.00 s; a 1 s poll granularity would allow up to ~3 s.
+            self.assertGreaterEqual(elapsed, 1.9, f"Timeout fired too early: {elapsed:.2f}s")
+            self.assertLess(elapsed, 2.6, f"Timeout took too long: {elapsed:.2f}s")
             s.close()
         finally:
             server.stop()
@@ -1010,8 +1011,9 @@ class TestTransferIntegration(unittest.TestCase):
             data = s.recv(1024)
             elapsed = time.monotonic() - start
             self.assertEqual(data, b"", "Expected EOF on keep-alive idle timeout")
-            self.assertGreaterEqual(elapsed, 1.8, f"Timeout fired too early: {elapsed:.2f}s")
-            self.assertLess(elapsed, 4.5, f"Timeout took too long: {elapsed:.2f}s")
+            # Measured close at 2.00 s; a 1 s poll granularity would allow up to ~3 s.
+            self.assertGreaterEqual(elapsed, 1.9, f"Timeout fired too early: {elapsed:.2f}s")
+            self.assertLess(elapsed, 2.6, f"Timeout took too long: {elapsed:.2f}s")
             s.close()
         finally:
             server.stop()
