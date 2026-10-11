@@ -241,6 +241,7 @@ def main():
                               "allowed_cpus": sorted(os.sched_getaffinity(0)),
                               "repository": nc.repo_info(nc.ROOT),
                               "harness_sha256": nc.file_hash(__file__),
+                              "candidate_ir": nc.ir_provenance(output),
                               "wrk_version": nc.command_output([args.wrk_bin, "--version"])},
               "settings": vars(args),
               "binaries": {label: {"path": binary, "kind": kind, "sha256": nc.file_hash(binary)}

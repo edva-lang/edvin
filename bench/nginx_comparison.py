@@ -91,6 +91,16 @@ def file_hash(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def ir_provenance(output):
+    """Hash and retain the candidate's generated LLVM IR beside the results."""
+    source = ROOT / "edvin.ll"
+    if not source.is_file():
+        return {"path": str(source), "present": False}
+    shutil.copyfile(source, output / "candidate-edvin.ll")
+    return {"path": str(source), "present": True, "bytes": source.stat().st_size,
+            "sha256": file_hash(source), "retained": "candidate-edvin.ll"}
+
+
 def repo_info(directory):
     return {"revision": command_output(["git", "rev-parse", "HEAD"], directory),
             "status": command_output(["git", "status", "--porcelain"], directory)}
@@ -278,7 +288,8 @@ def main():
                   "harness_sha256": file_hash(__file__),
                   "project_config": (ROOT / "edva.ccl").read_text(),
                   "lockfile": (ROOT / "edva.lock.ccl").read_text(),
-                  "wrk_version": command_output([args.wrk_bin, "--version"])},
+                  "wrk_version": command_output([args.wrk_bin, "--version"]),
+                  "candidate_ir": ir_provenance(output)},
               "settings": vars(args), "binaries": {}, "fixtures": {
                   path: {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
                   for path, body in BODIES.items()}, "runs": [], "summary": [], "valid": False}
