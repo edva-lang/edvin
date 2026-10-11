@@ -583,6 +583,52 @@ class TestTransferIntegration(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_file_descriptors_released_on_truncation_and_disconnect(self):
+        """Truncated files and mid-transfer disconnects end cleanly and release descriptors."""
+        with tempfile.TemporaryDirectory(prefix="edvin-fd-") as root:
+            Path(root, "big.bin").write_bytes(b"\x5a" * (4 * 1024 * 1024))
+            server = TransferIntegrationServer(root, workers=1)
+            server.start()
+            try:
+                baseline = server.get_open_fds()
+
+                # 1. The file is truncated while its body is being sent.
+                with socket.create_connection(("127.0.0.1", server.port), timeout=10) as sock:
+                    sock.sendall(b"GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    received = sock.recv(16384)
+                    self.assertIn(b"Content-Length: 4194304", received)
+                    os.truncate(Path(root, "big.bin"), 0)
+                    total = len(received)
+                    sock.settimeout(10)
+                    while True:
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                self.assertLess(total, 4194304 + 512, "truncated transfer must not claim a complete body")
+                self.assertIsNone(server.proc.poll(), "Server exited after truncation")
+
+                # 2. The peer disconnects midway through a fresh transfer.
+                Path(root, "big.bin").write_bytes(b"\x5a" * (4 * 1024 * 1024))
+                with socket.create_connection(("127.0.0.1", server.port), timeout=10) as sock:
+                    sock.sendall(b"GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    sock.recv(4096)
+                time.sleep(0.2)
+
+                # Every descriptor the file responses opened must be released.
+                deadline = time.monotonic() + 5
+                while server.get_open_fds() > baseline and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertLessEqual(server.get_open_fds(), baseline, "file descriptors leaked")
+
+                client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+                client.request("GET", "/plaintext")
+                response = client.getresponse()
+                self.assertEqual(response.read(), b"Hello, World!\n")
+                client.close()
+            finally:
+                server.stop()
+
     def test_range_requests(self):
         """Verify byte-range requests and HEAD method on static files."""
         server = TransferIntegrationServer(self.fixture_dir.name, workers=1)
