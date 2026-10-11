@@ -116,6 +116,7 @@ server_close = srv =>
       worker::worker_close(w)
 
    srv.poll_buf != sys::addr_null | libc::free(srv.poll_buf)
+   srv.poll_buf = sys::addr_null
 
    // Close opened site root directory descriptors
    ?srv.config.sites @ i =>

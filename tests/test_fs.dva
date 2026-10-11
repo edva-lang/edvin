@@ -35,6 +35,35 @@ main = !=>
    nul_date += "junk"
    nul_string = +nul_date
    assert(!<>(fs::parse_http_date(nul_string)), "embedded NUL cannot hide date suffix")
+   assert(fs::format_http_date(-1) == "Wed, 31 Dec 1969 23:59:59 GMT", "negative epoch date")
+   assert(fs::format_http_date(-86401) == "Tue, 30 Dec 1969 23:59:59 GMT", "negative day boundary")
+   assert(fs::format_http_date(-2203891200) == "Thu, 01 Mar 1900 00:00:00 GMT", "1900 is not a leap year")
+   assert(fs::format_http_date(951782400) == "Tue, 29 Feb 2000 00:00:00 GMT", "2000 leap day")
+   assert(fs::parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT")!! == -1, "minus one is a valid date")
+   assert(fs::parse_http_date("Thu, 01 Mar 1900 00:00:00 GMT")!! == -2203891200, "pre-epoch parsed")
+   assert(fs::format_http_date(9223372036854775807) == "", "out-of-range dates omitted in bounded time")
+   malformed: (String){}
+   malformed += "bytes=0-4junk"
+   malformed += "bytes=0junk-4"
+   malformed += "bytes=-4junk"
+   malformed += "bytes=0-1,3-4"
+   malformed += "bytes=4-1"
+   malformed += "bytes=0--1"
+   malformed += "bytes=-"
+   malformed += "bytes=999999999999999999999999999-9junk"
+   ?malformed @ i =>
+      parsed_range = fs::parse_byte_range(malformed(i)!!, 12)
+      assert(parsed_range [None], "malformed range ignored completely")
+   huge_end = fs::parse_byte_range("bytes=2-18446744073709551616", 12)
+   huge_end
+      [Valid r] assert(r.start == 2 && r.end == 11, "huge end clamps without wrapping")
+      | assert(<->, "huge end must remain valid")
+   huge_suffix = fs::parse_byte_range("bytes=-18446744073709551616", 12)
+   huge_suffix
+      [Valid r] assert(r.start == 0 && r.end == 11, "huge suffix selects whole file")
+      | assert(<->, "huge suffix must remain valid")
+   huge_start = fs::parse_byte_range("bytes=18446744073709551616-", 12)
+   assert(huge_start [Unsatisfiable], "huge start cannot wrap to a valid offset")
    // Single-slot cache forces eviction and proves response strings own their bytes.
    cache = fs::meta_cache_new(1)
    meta = (size = 12, mtime = 784111777, is_dir = <->, mtime_nsec = 1,

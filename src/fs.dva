@@ -9,6 +9,7 @@
 
 #foreign "c"
    calloc : (count: Int, size: Int) => Addr
+   gmtime_r : (seconds: Addr, tm: Addr) => Addr
    strptime : (value: String, format: String, tm: Addr) => Addr
    timegm : (tm: Addr) => Int
 
@@ -276,60 +277,47 @@ mime_type = path =>
       [".pdf"] "application/pdf"
       | "application/octet-stream"
 
-// Parses an HTTP Range header value "bytes=start-end" against file size.
+// Decimal range fields must contain only digits. Saturation preserves the
+// meaning of arbitrarily large ends/suffixes without wrapping signed arithmetic.
+range_decimal: String => Int
+range_decimal = value =>
+   ?value == 0 | --| -1
+   result' = 0
+   valid' = <+>
+   ?value @ i =>
+      digit = Int(value(i)) - 48
+      digit < 0 || digit > 9 | (valid' = <->; -->)
+      result' > (9223372036854775807 - digit) / 10
+         | result' = 9223372036854775807
+         | result' = result' * 10 + digit
+   valid' | result' | -1
+
+// Ignore malformed or unsupported multi-range fields; reserve 416 for valid
+// byte ranges that cannot select any bytes from this representation.
 parse_byte_range: String, Int => RangeOutcome
 parse_byte_range = range_hdr, total_size =>
-   prefix = "bytes="
-   plen = ?prefix
-   has_prefix = ?range_hdr !< plen && range_hdr(0..plen) == prefix
-   !has_prefix | --| RangeOutcome(None)
-   spec = range_hdr(plen..)
-   dash_idx' = -1
-   slen = ?spec
-   slen @ i =>
-      spec(i) == '-' | (dash_idx' = i; -->)
-   dash_idx' < 0 | --| RangeOutcome(None)
-
-   dash_idx' == 0
+   ?range_hdr < 6 || range_hdr(0..6) != "bytes=" | --| RangeOutcome(None)
+   spec = range_hdr(6..)
+   dash' = -1
+   ?spec @ i =>
+      spec(i) == '-' | (dash' = i; -->)
+   dash' < 0 | --| RangeOutcome(None)
+   dash' == 0
       |
-         // Suffix range: "-suffix_len"
-         num_digits = str::to_int(spec(1..))
-         num_digits
-            | pair =>
-               v = pair.0
-               v !> 0 || total_size == 0
-                  | RangeOutcome(Unsatisfiable)
-                  |
-                     suffix_len = v < total_size | v | total_size
-                     start_pos = total_size - suffix_len
-                     end_pos = total_size - 1
-                     RangeOutcome(Valid, (start = start_pos, end = end_pos))
-            | RangeOutcome(Unsatisfiable)
+         suffix = range_decimal(spec(1..))
+         suffix < 0 | --| RangeOutcome(None)
+         suffix == 0 || total_size !> 0 | --| RangeOutcome(Unsatisfiable)
+         length = suffix < total_size | suffix | total_size
+         RangeOutcome(Valid, (start = total_size - length, end = total_size - 1))
       |
-         // Normal range: "start-end" or "start-"
-         num_digits1 = str::to_int(spec(0..dash_idx'))
-         num_digits1
-            | p1 =>
-               start_val = p1.0
-               start_val !< total_size || start_val < 0
-                  | RangeOutcome(Unsatisfiable)
-                  |
-                     has_end = dash_idx' + 1 < slen
-                     has_end
-                        |
-                           num_digits2 = str::to_int(spec(dash_idx' + 1..))
-                           num_digits2
-                              | p2 =>
-                                 end_val = p2.0
-                                 end_val < start_val
-                                    | RangeOutcome(Unsatisfiable)
-                                    |
-                                       end_clamped = end_val < total_size | end_val | total_size - 1
-                                       RangeOutcome(Valid, (start = start_val, end = end_clamped))
-                              | RangeOutcome(Unsatisfiable)
-                        |
-                           RangeOutcome(Valid, (start = start_val, end = total_size - 1))
-            | RangeOutcome(Unsatisfiable)
+         start = range_decimal(spec(0..dash'))
+         start < 0 | --| RangeOutcome(None)
+         open_end = dash' + 1 == ?spec
+         end = open_end | 9223372036854775807 | range_decimal(spec(dash' + 1..))
+         end < 0 || end < start | --| RangeOutcome(None)
+         start !< total_size | --| RangeOutcome(Unsatisfiable)
+         last = end < total_size | end | total_size - 1
+         RangeOutcome(Valid, (start = start, end = last))
 
 // Strips weak ETag prefix "W/" and quotes for comparison.
 normalize_etag: String => String
@@ -375,38 +363,27 @@ get_month_days = m, is_leap =>
             [3, 5, 8, 10] 30
             | 31
 
-// Formats a UTC timestamp into standard HTTP date format.
+// libc handles negative epochs and Gregorian leap years in bounded time.
+// Unrepresentable four-digit years omit Last-Modified instead of inventing a date.
 format_http_date: Int => String
 format_http_date = ts =>
-   sec = ts % 60
-   min = (ts / 60) % 60
-   hour = (ts / 3600) % 24
-   days = ts / 86400
-   wday_idx = (days + 4) % 7
-
-   // Calculate year
-   y' = 1970
-   rem_days' = days
-   0.. @
-      is_leap = (y' % 4 == 0 && y' % 100 != 0) || (y' % 400 == 0)
-      y_days = is_leap | 366 | 365
-      rem_days' !< y_days | (rem_days' = rem_days' - y_days; y' = y' + 1) | -->
-
-   m' = 0
-   0..12 @ mi =>
-      is_leap = (y' % 4 == 0 && y' % 100 != 0) || (y' % 400 == 0)
-      m_days = get_month_days(mi, is_leap)
-      rem_days' !< m_days | (rem_days' = rem_days' - m_days; m' = mi + 1) | -->
-
-   day_of_month = rem_days' + 1
-   wday_str = get_weekday_name(wday_idx)
-   month_str = get_month_name(m')
-
+   ts < -62167219200 || ts > 253402300799 | --| ""
+   seconds = {8}
+   @[&seconds] = ts
+   tm = {56}
+   raw = &tm
+   gmtime_r(&seconds, raw) == sys::addr_null | --| ""
+   year = Int(@[raw + 20 i32]) + 1900
    pad2: Int => String
    pad2 = n => n < 10 | "0" + str::from_int(n) | str::from_int(n)
-
-   wday_str + ", " + pad2(day_of_month) + " " + month_str + " " +
-      str::from_int(y') + " " + pad2(hour) + ":" + pad2(min) + ":" + pad2(sec) + " GMT"
+   year_str' = str::from_int(year)
+   0.. @
+      ?year_str' !< 4 | -->
+      year_str' = "0" + year_str'
+   get_weekday_name(Int(@[raw + 24 i32])) + ", " + pad2(Int(@[raw + 12 i32])) + " " +
+      get_month_name(Int(@[raw + 16 i32])) + " " + year_str' + " " +
+      pad2(Int(@[raw + 8 i32])) + ":" + pad2(Int(@[raw + 4 i32])) + ":" +
+      pad2(Int(@[raw i32])) + " GMT"
 
 // Parse HTTP dates in the preferred form and the two legacy wire formats.
 // Invalid dates are ignored, never normalized into a different calendar date.
@@ -420,7 +397,8 @@ parse_http_date = value =>
    formats += "%a, %d %b %Y %H:%M:%S GMT"
    formats += "%A, %d-%b-%y %H:%M:%S GMT"
    formats += "%a %b %e %H:%M:%S %Y"
-   result' = -1
+   result' = 0
+   found' = <->
    ?formats @ i =>
       tm = {56}
       raw = &tm
@@ -439,13 +417,14 @@ parse_http_date = value =>
             @[raw + 20] = i32(year' - 1900)
       month = Int(@[raw + 16 i32])
       day = Int(@[raw + 12 i32])
-      year' < 1970 || month < 0 || month > 11 | --^
+      year' < 0 || year' > 9999 || month < 0 || month > 11 | --^
       leap = (year' % 4 == 0 && year' % 100 != 0) || year' % 400 == 0
       day < 1 || day > get_month_days(month, leap) | --^
       Int(@[raw i32]) > 59 | --^
       result' = timegm(raw)
+      found' = <+>
       -->
-   result' < 0 | <--> | <+ result' +>
+   found' | <+ result' +> | <-->
 
 trim_ows: String => String
 trim_ows = value =>
@@ -551,7 +530,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
          libc::close(fd)
          hdrs = http::Headers()
          hdrs += http::new_header("ETag", etag_val)
-         hdrs += http::new_header("Last-Modified", mtime_str)
+         ?mtime_str > 0 | hdrs += http::new_header("Last-Modified", mtime_str)
          --| (status = 304, headers = hdrs, body = http::ResponseBody(Empty))
 
    // 2. Check If-Modified-Since
@@ -567,7 +546,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
          libc::close(fd)
          hdrs = http::Headers()
          hdrs += http::new_header("ETag", etag_val)
-         hdrs += http::new_header("Last-Modified", mtime_str)
+         ?mtime_str > 0 | hdrs += http::new_header("Last-Modified", mtime_str)
          --| (status = 304, headers = hdrs, body = http::ResponseBody(Empty))
 
    // 3. Check Range request
@@ -598,7 +577,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                hdrs206 += http::new_header("Content-Length", str::from_int(rlen))
                hdrs206 += http::new_header("Accept-Ranges", "bytes")
                hdrs206 += http::new_header("ETag", etag_val)
-               hdrs206 += http::new_header("Last-Modified", mtime_str)
+               ?mtime_str > 0 | hdrs206 += http::new_header("Last-Modified", mtime_str)
                (status = 206, headers = hdrs206, body = http::ResponseBody(Empty))
             |
                rlen > 4096
@@ -611,7 +590,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                      hdrs206 += http::new_header("Content-Length", str::from_int(rlen))
                      hdrs206 += http::new_header("Accept-Ranges", "bytes")
                      hdrs206 += http::new_header("ETag", etag_val)
-                     hdrs206 += http::new_header("Last-Modified", mtime_str)
+                     ?mtime_str > 0 | hdrs206 += http::new_header("Last-Modified", mtime_str)
                      payload = (file_path, r.start, rlen, fd)
                      (status = 206, headers = hdrs206, body = http::ResponseBody(File, payload))
                   |
@@ -627,7 +606,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                            hdrs206 += http::new_header("Content-Length", str::from_int(rlen))
                            hdrs206 += http::new_header("Accept-Ranges", "bytes")
                            hdrs206 += http::new_header("ETag", etag_val)
-                           hdrs206 += http::new_header("Last-Modified", mtime_str)
+                           ?mtime_str > 0 | hdrs206 += http::new_header("Last-Modified", mtime_str)
                            (status = 206, headers = hdrs206, body = http::ResponseBody(Bytes, body_chunk))
                         | err => http::response_error(500, err)
       |
@@ -641,7 +620,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                hdrs200 += http::new_header("Content-Length", str::from_int(meta.size))
                hdrs200 += http::new_header("Accept-Ranges", "bytes")
                hdrs200 += http::new_header("ETag", etag_val)
-               hdrs200 += http::new_header("Last-Modified", mtime_str)
+               ?mtime_str > 0 | hdrs200 += http::new_header("Last-Modified", mtime_str)
                (status = 200, headers = hdrs200, body = http::ResponseBody(Empty))
             |
                meta.size > 4096
@@ -651,7 +630,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                      hdrs200 += http::new_header("Content-Length", str::from_int(meta.size))
                      hdrs200 += http::new_header("Accept-Ranges", "bytes")
                      hdrs200 += http::new_header("ETag", etag_val)
-                     hdrs200 += http::new_header("Last-Modified", mtime_str)
+                     ?mtime_str > 0 | hdrs200 += http::new_header("Last-Modified", mtime_str)
                      payload = (file_path, 0, meta.size, fd)
                      (status = 200, headers = hdrs200, body = http::ResponseBody(File, payload))
                   |
@@ -664,7 +643,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                            hdrs200 += http::new_header("Content-Length", str::from_int(meta.size))
                            hdrs200 += http::new_header("Accept-Ranges", "bytes")
                            hdrs200 += http::new_header("ETag", etag_val)
-                           hdrs200 += http::new_header("Last-Modified", mtime_str)
+                           ?mtime_str > 0 | hdrs200 += http::new_header("Last-Modified", mtime_str)
                            (status = 200, headers = hdrs200, body = http::ResponseBody(Bytes, file_bytes))
                         | err => http::response_error(500, err)
 

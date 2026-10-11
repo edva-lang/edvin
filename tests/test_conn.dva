@@ -1,6 +1,7 @@
 // Slot reuse, accounting, generation checks, and I/O retirement.
 #use libc
 #use io
+#use sys
 #use "src/ring_buf"
 #use "src/http"
 #use "src/parser"
@@ -63,6 +64,9 @@ main = !=>
    conn::table_remove(tbl, reused_id)
    assert(tbl.active_count == 1, "pending close not active")
    assert(tbl.pending_count == 2, "two operations retained")
+   arena_before = reused.req_arena
+   conn::conn_destroy(reused)
+   assert(reused.req_arena == arena_before, "pending I/O prevents arena destruction")
    assert(!<>(conn::table_add(tbl, -1, 128, limits)), "pending slot unavailable")
    assert(!<>(conn::table_complete(tbl, first_id)), "stale completion ignored")
    assert(tbl.pending_count == 2, "stale completion preserves pending count")
@@ -93,6 +97,12 @@ main = !=>
    last.conn_id = exhausted_id
    conn::table_remove(exhausted, last.conn_id)
    assert(!<>(conn::table_add(exhausted, -1, 128, limits)), "generation never wraps")
+   conn::conn_destroy(last)
+   assert(last.req_arena == sys::addr_null, "final teardown frees retired arena")
+   conn::conn_destroy(last)
+   ?tbl.conns @ i => conn::conn_destroy(tbl.conns(i)!!)
+   ?tbl.conns @ i =>
+      assert(tbl.conns(i)!!.req_arena == sys::addr_null, "all reusable arenas destroyed")
    0
 
 main!

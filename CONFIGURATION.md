@@ -143,12 +143,12 @@ When a request does not match an explicit dynamic route in `routes`, Edvin resol
 
 3. **HTTP Caching**:
    - Computes ETags from device/inode identity, size, and nanosecond modification/change timestamps. Treat the returned value as opaque.
-   - Generates RFC-compliant `Last-Modified` timestamps.
+   - Generates UTC `Last-Modified` timestamps, including dates before 1970. Timestamps outside four-digit calendar years omit this header.
    - Evaluates `If-None-Match` (including weak tags, lists, and `*`) before `If-Modified-Since`. When an ETag condition is present, the date condition is ignored. Date conditions accept the standard and legacy HTTP date formats. Matches return `304 Not Modified` with no body.
 
 4. **Range Requests**:
    - Supports `Range: bytes=start-end`, open-ended (`start-`), and suffix (`-N`) ranges with `206 Partial Content` and `Content-Range` headers.
-   - Rejects out-of-bounds ranges with `416 Range Not Satisfiable`.
+   - Rejects out-of-bounds ranges with `416 Range Not Satisfiable`. Malformed fields and unsupported multiple ranges are ignored and receive the full response. Oversized numeric fields never wrap: large ends/suffixes clamp to the representation, and large starts are unsatisfiable.
    - Applies `Range` only when `If-Range` is absent or matches the current strong ETag or exact modification date. A weak, invalid, or nonmatching `If-Range` returns the full `200` response.
 
 5. **Kernel Zero-Copy Acceleration**:

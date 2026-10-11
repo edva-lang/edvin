@@ -189,6 +189,15 @@ conn_close = c =>
    dva_arena_restore(c.req_arena, 0)
    --|
 
+// Final teardown only, after removal and retirement of every kernel operation.
+// Ordinary connection closure keeps the arena for slot reuse.
+conn_destroy: Connection => ()
+conn_destroy = c =>
+   c.registered || c.pending_ops > 0 || c.req_arena == sys::addr_null | --|
+   dva_arena_destroy(c.req_arena)
+   libc::free(c.req_arena)
+   c.req_arena = sys::addr_null
+
 // Feeds raw received bytes from recv_buf into the connection's circular ring buffer.
 conn_feed_recv_bytes: Connection, Int => ()
 conn_feed_recv_bytes = c, num_bytes =>

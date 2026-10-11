@@ -599,6 +599,7 @@ worker_step = w, wait_nr =>
 
 worker_close: Worker => ()
 worker_close = w =>
+   w.listen_fd < 0 | --|
    w.is_running = <->
    // Wake the outstanding accept and socket operations, including queued SQEs.
    libc::shutdown(w.listen_fd, 2)
@@ -618,8 +619,10 @@ worker_close = w =>
             libc::waitpid(job.pid, sys::addr_null, 0)
             job.pid = 0
    w.job_count = 0
+   ?w.conns.conns @ i => conn::conn_destroy(w.conns.conns(i)!!)
    fs::meta_cache_close(w.metadata_cache)
    net::close_socket(w.listen_fd)
+   w.listen_fd = -1
    uring::close(w.ring)
    --|
 

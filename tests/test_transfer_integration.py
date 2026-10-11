@@ -440,6 +440,74 @@ class TestTransferIntegration(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_directory_resolution_and_disconnects(self):
+        with tempfile.TemporaryDirectory(prefix="edvin-async-files-") as root:
+            directory = Path(root) / "sub"
+            directory.mkdir()
+            (directory / "index.html").write_bytes(b"directory index")
+            (Path(root) / "escape").symlink_to("/etc/passwd")
+            server = TransferIntegrationServer(root)
+            server.start()
+            try:
+                client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+                for method, path, status, expected in [
+                    ("GET", "/sub", 200, b"directory index"),
+                    ("HEAD", "/sub/", 200, b""),
+                    ("GET", "/escape", 404, None),
+                    ("GET", "/plaintext", 200, b"Hello, World!\n"),
+                ]:
+                    client.request(method, path)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, status)
+                    body = response.read()
+                    if expected is not None:
+                        self.assertEqual(body, expected)
+                client.close()
+                time.sleep(0.05)
+                descriptors = server.get_open_fds()
+                # Disconnect while asynchronous open/stat/read can still be in flight.
+                for _ in range(100):
+                    with socket.create_connection(("127.0.0.1", server.port), timeout=3) as sock:
+                        sock.sendall(b"GET /sub HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                deadline = time.monotonic() + 3
+                while server.get_open_fds() > descriptors and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertLessEqual(server.get_open_fds(), descriptors)
+            finally:
+                server.stop()
+
+    def test_strict_ranges_and_pre_epoch_dates(self):
+        with tempfile.TemporaryDirectory(prefix="edvin-p2-files-") as root:
+            path = Path(root) / "old.txt"
+            body = b"0123456789ab"
+            path.write_bytes(body)
+            os.utime(path, ns=(-1_000_000_000, -1_000_000_000))
+            server = TransferIntegrationServer(root)
+            server.start()
+            try:
+                client = http.client.HTTPConnection("127.0.0.1", server.port, timeout=3)
+                date = "Wed, 31 Dec 1969 23:59:59 GMT"
+                cases = [
+                    ({}, 200, body),
+                    ({"If-Modified-Since": date}, 304, b""),
+                    ({"Range": "bytes=2-4", "If-Range": date}, 206, b"234"),
+                    ({"Range": "bytes=0-4junk"}, 200, body),
+                    ({"Range": "bytes=0-1,3-4"}, 200, body),
+                    ({"Range": "bytes=2-18446744073709551616"}, 206, body[2:]),
+                    ({"Range": "bytes=-18446744073709551616"}, 206, body),
+                    ({"Range": "bytes=18446744073709551616-"}, 416, b""),
+                ]
+                for headers, status, expected in cases:
+                    client.request("GET", "/old.txt", headers=headers)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, status, headers)
+                    self.assertEqual(response.read(), expected, headers)
+                    if status != 416:
+                        self.assertEqual(response.getheader("Last-Modified"), date)
+                client.close()
+            finally:
+                server.stop()
+
     def test_exact_body_transfers(self):
         """Verify exact byte transfers across small/large buffer growth boundaries."""
         server = TransferIntegrationServer(self.fixture_dir.name, workers=1)
