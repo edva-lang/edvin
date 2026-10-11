@@ -555,6 +555,32 @@ worker_check_timeouts = w, now =>
                   closed_count' = closed_count' + 1
    closed_count'
 
+// Earliest absolute deadline (monotonic seconds) among live connections, or -1
+// if none. Mirrors the limits applied by worker_check_timeouts.
+worker_next_deadline: Worker, Int => Int
+worker_next_deadline = w, now =>
+   next' = -1
+   ?w.conns.conns @ i =>
+      c = w.conns.conns(i)!!
+      !conn::is_closed(c)
+         |
+            due' = now
+            c.state
+                [ReadingHead]
+                   is_idle = c.requests_served > 0 && ring_buf::count(c.in_buf) == 0
+                   due' = is_idle
+                      | c.last_active_ts + w.config.limits.keep_alive_idle_timeout
+                      | c.header_started_ts + w.config.limits.time_to_complete_headers
+                [ReadingBody]
+                   due' = c.last_active_ts + w.config.limits.body_no_progress_timeout
+                [WaitingHandler]
+                   due' = c.job_started_ts + w.config.limits.blocking_handler_deadline
+                [WritingResponse]
+                   due' = c.last_active_ts + w.config.limits.time_to_complete_headers
+            next' < 0 | next' = due'
+            due' < next' | next' = due'
+   next'
+
 // Reaps and dispatches ready completions without waiting or heap allocation.
 // Returns count of CQEs handled.
 worker_drain: Worker => Int

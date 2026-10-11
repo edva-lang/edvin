@@ -87,6 +87,29 @@ server_step = srv, wait_nr =>
       total_cqes' = total_cqes' + cqes
    total_cqes'
 
+// Earliest pending deadline across all workers, or -1 if none.
+server_next_deadline: Server, Int => Int
+server_next_deadline = srv, now =>
+   next' = -1
+   ?srv.workers @ i =>
+      w = srv.workers(i)!!
+      due = worker::worker_next_deadline(w, now)
+      due !< 0
+         |
+            next' < 0 | next' = due
+            due < next' | next' = due
+   next'
+
+// Blocks until any worker has completion activity or the earliest pending
+// deadline arrives, whichever is first. Capped at 1 s so shutdown stays prompt.
+server_wait_deadline: Server, Int => ()
+server_wait_deadline = srv, now =>
+   next = server_next_deadline(srv, now)
+   wait_ms = next < 0 | 1000 | (next - now) * 1000
+   wait_ms > 1000 | wait_ms = 1000
+   wait_ms < 1 | wait_ms = 1
+   server_wait(srv, wait_ms)
+
 // Checks timeouts and deadlines across all worker connection tables.
 server_check_timeouts: Server, Int => Int
 server_check_timeouts = srv, now =>

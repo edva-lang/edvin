@@ -50,8 +50,8 @@ run_loop = srv =>
          |
             stopping ::= <+>
             -->
-      cqes == 0 | server::server_wait(srv, 1000)
       now = conn::monotonic_sec!
+      cqes == 0 | server::server_wait_deadline(srv, now)
       now != last_timeout'
          |
             server::server_check_timeouts(srv, now)
