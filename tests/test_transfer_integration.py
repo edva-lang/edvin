@@ -15,6 +15,7 @@ import ctypes
 import hashlib
 import json
 import platform
+import resource
 import os
 from pathlib import Path
 import socket
@@ -48,7 +49,9 @@ def wait_for_server(port, timeout=5.0):
 
 
 class TransferIntegrationServer:
-    def __init__(self, public_dir, workers=1, extra_limits=""):
+    def __init__(self, public_dir, workers=1, extra_limits="", env=None, nofile=None):
+        self.env = env
+        self.nofile = nofile
         self.public_dir = str(Path(public_dir).resolve())
         self.workers = workers
         self.extra_limits = extra_limits
@@ -105,11 +108,17 @@ limits =
         self.proc = subprocess.Popen(
             [str(BINARY), "-c", str(conf_path), "-w", str(self.workers)],
             stdout=self.log_file,
-            stderr=subprocess.STDOUT
+            stderr=subprocess.STDOUT,
+            env=self.env,
+            preexec_fn=(lambda: resource.setrlimit(resource.RLIMIT_NOFILE,
+                                                  (self.nofile, self.nofile))) if self.nofile else None,
         )
         if not wait_for_server(self.port):
+            code = self.proc.poll()
+            self.log_file.flush()
+            detail = (Path(self.td.name) / "server.log").read_text()
             self.stop()
-            raise RuntimeError("Edvin failed to start")
+            raise RuntimeError(f"Edvin failed to start (exit={code}): {detail}")
 
     def stop(self):
         if self.proc:

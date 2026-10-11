@@ -1,0 +1,99 @@
+{
+  "workload": "plaintext",
+  "workers": 1,
+  "batch_requests": 20000,
+  "warmup_requests": 2000,
+  "batches": 5,
+  "open_clients": 16,
+  "churn": false,
+  "binary_sha256": "9207a78e31096fb5f3261b05fc43f3e1acb4a72270638c2f272049bd7b03e7d3",
+  "revision": "238d87bc098ab61d639c253fa05a7bec2797a485",
+  "platform": "Linux-7.2.8-arch1-2-x86_64-with-glibc2.44",
+  "samples": [
+    {
+      "processes": {
+        "4201": {
+          "rss_kib": 7064,
+          "pss_kib": 5075,
+          "private_kib": 4992,
+          "fds": 22
+        }
+      },
+      "rss_kib": 7064,
+      "pss_kib": 5075,
+      "private_kib": 4992,
+      "fds": 22,
+      "completed_requests": 0,
+      "elapsed_seconds": 0.18855544799998825
+    },
+    {
+      "processes": {
+        "4201": {
+          "rss_kib": 7064,
+          "pss_kib": 5075,
+          "private_kib": 4992,
+          "fds": 22
+        }
+      },
+      "rss_kib": 7064,
+      "pss_kib": 5075,
+      "private_kib": 4992,
+      "fds": 22,
+      "completed_requests": 20000,
+      "elapsed_seconds": 2.0588553839997985
+    },
+    {
+      "processes": {
+        "4201": {
+          "rss_kib": 7064,
+          "pss_kib": 5075,
+          "private_kib": 4992,
+          "fds": 22
+        }
+      },
+      "rss_kib": 7064,
+      "pss_kib": 5075,
+      "private_kib": 4992,
+      "fds": 22,
+      "completed_requests": 40000,
+      "elapsed_seconds": 3.913699899999756
+    },
+    {
+      "processes": {
+        "4201": {
+          "rss_kib": 9112,
+          "pss_kib": 7123,
+          "private_kib": 7040,
+          "fds": 22
+        }
+      },
+      "rss_kib": 9112,
+      "pss_kib": 7123,
+      "private_kib": 7040,
+      "fds": 22,
+      "completed_requests": 60000,
+      "elapsed_seconds": 5.766015221000089
+    }
+  ],
+  "passed": false,
+  "budgets_kib": {
+    "growth": 256,
+    "tail_span": 128,
+    "absolute_rss": 81920
+  },
+  "before_clients": {
+    "processes": {
+      "4201": {
+        "rss_kib": 6880,
+        "pss_kib": 4891,
+        "private_kib": 4808,
+        "fds": 6
+      }
+    },
+    "rss_kib": 6880,
+    "pss_kib": 4891,
+    "private_kib": 4808,
+    "fds": 6
+  },
+  "elapsed_seconds": 5.766292926999995
+}

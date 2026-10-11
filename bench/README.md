@@ -90,3 +90,10 @@ provenance is incomplete; do not use them as acceptance gates. The legacy raw
 The [2026-10-11 checkpoint](baselines/2026-10-11-sendfile/NOTES.md) contains
 raw alternating comparisons, exact configurations, and a separate syscall profile
 of the restored sendfile implementation. These short runs are exploratory.
+
+## Memory stability checks
+
+Run `EDVIN_MEMORY_REPORT_DIR=bench/runs/memory-check tests/run_all.sh` to run
+all test layers and save the six long-soak reports. See the
+[2026-10-11 memory report](baselines/2026-10-11-memory/REPORT.md) for the
+workloads, allocation fixes, results, and limits of the evidence.

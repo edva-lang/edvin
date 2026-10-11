@@ -51,13 +51,14 @@ This produces the native binary `./edvin`.
 ### Run Test Suite
 
 Run every test layer (build, native Dva suites, Python integration and
-benchmark-tool tests, and the long memory soaks), failing on the first failure:
+benchmark-tool tests, resource-exhaustion tests, and the long memory soaks), failing on the first failure:
 
 ```bash
 tests/run_all.sh
 ```
 
-`edva test` alone runs only the native Dva suites.
+`edva test` alone runs only the native Dva suites. The allocation-failure tests
+require Linux with glibc and a C compiler (`cc`) to build their fault injector.
 
 ### Run Server
 
@@ -140,6 +141,16 @@ ulimit -n 65536
 sysctl -w net.core.somaxconn=65535
 sysctl -w net.ipv4.ip_local_port_range="1024 65535"
 ```
+
+When accept encounters descriptor exhaustion or kernel memory pressure, the worker
+backs off until the next monotonic-second boundary and continues servicing existing
+connections. Failed socket setup or connection-arena allocation closes the new
+connection and uses the same retry delay. Failure to allocate startup poll storage
+returns an initialization error.
+
+Interrupted io_uring submissions are retried. Other submission errors log a failure
+and exit the worker with status 1; in supervised mode this stops the worker pool.
+This avoids waiting indefinitely for operations that could not be submitted.
 
 ### Nginx Reverse Proxy Example
 

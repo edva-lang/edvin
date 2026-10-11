@@ -76,6 +76,7 @@ get_conn_id = ud => ud .&. 281474976710655
    job_count: Int,
    metadata_cache: fs::MetaCache,
    accept_pending: <>,
+   accept_retry_at: Int,
    is_running: <>,
    parser_limits: parser::ParserLimits
 )
@@ -106,6 +107,7 @@ worker_new = wid, cpuid, cfg, reg =>
                   job_count = 0,
                   metadata_cache = fs::meta_cache_new(256),
                   accept_pending = <->,
+                  accept_retry_at = 0,
                   is_running = <+>,
                   // Built once: a per-accept tuple would allocate in the worker arena.
                   parser_limits = (
@@ -122,17 +124,34 @@ worker_new = wid, cpuid, cfg, reg =>
                <- "Failed to create listener: " + err +>
       | err => <- "Failed to create io_uring: " + err +>
 
+// Submission failure leaves SQEs owning live buffers. On a persistent kernel
+// error, terminate the worker so kernel process teardown retires those operations;
+// attempting an ordinary drain could wait forever or free in-flight storage.
+submit_checked: Worker, Int => Int
+submit_checked = w, wait_nr =>
+   result' = 0
+   0.. @
+      result' = uring::submit_and_wait(w.ring, wait_nr)
+      result' !< 0 | -->
+      err = @[libc::__errno_location! i32]
+      err == EINTR | --^
+      message = "edvin: io_uring submission failed; stopping worker\n"
+      libc::write(2, message, ?message)
+      libc::exit(1)
+   result'
+
 // The std wrapper does not check capacity before overwriting an SQE.
 reserve_sqe: Worker => <>
 reserve_sqe = w =>
    uring::sq_space(w.ring) > 0 | --| <+>
-   uring::submit(w.ring)
+   submit_checked(w, 0)
    uring::sq_space(w.ring) > 0
 
 // Submits one accept operation on the worker's SO_REUSEPORT listener.
 submit_accept: Worker => ()
 submit_accept = w =>
    !w.is_running || w.accept_pending | --|
+   w.accept_retry_at > 0 && conn::monotonic_sec! < w.accept_retry_at | --|
    !reserve_sqe(w) | --|
    ud = make_user_data(OP_ACCEPT_TAG, 0)
    w.accept_pending = uring::prep_accept(w.ring, w.listen_fd,
@@ -339,16 +358,27 @@ handle_accept = w, client_fd =>
       |
          client_fd !< 0 | libc::close(client_fd)
          --|
+   // CQE errors are negative errno values, unlike libc syscall's -1 + errno.
+   // ENOMEM, ENFILE, EMFILE, ENOBUFS: let resource pressure subside before retrying.
+   client_fd == -12 || client_fd == -23 || client_fd == -24 || client_fd == -105
+      |
+         w.accept_retry_at = conn::monotonic_sec! + 1
+         --|
    client_fd !< 0
       |
-         net::set_nonblocking(client_fd, 1)
-         net::set_nodelay(client_fd, 1)
+         net::set_nonblocking(client_fd, 1) < 0 || net::set_nodelay(client_fd, 1) < 0
+            |
+               libc::close(client_fd)
+               w.accept_retry_at = conn::monotonic_sec! + 1
+               --|
+         w.accept_retry_at = 0
          c_res = conn::table_add(w.conns, client_fd, 8192, w.parser_limits)
          c_res
             | c =>
                submit_recv(w, c)
             | _ =>
                libc::close(client_fd)
+               w.accept_retry_at = conn::monotonic_sec! + 1
    submit_accept(w)
 
 handle_recv: Worker, Int, Int => ()
@@ -618,11 +648,11 @@ worker_step = w, wait_nr =>
    wait_nr > 0 && cqes' < wait_nr
       |
          needed = wait_nr - cqes'
-         ret = uring::submit_and_wait(w.ring, needed)
+         ret = submit_checked(w, needed)
          ret < 0 | --| ret
          cqes' = cqes' + worker_drain(w)
       |
-         to_submit > 0 | uring::submit(w.ring)
+         to_submit > 0 | submit_checked(w, 0)
    cqes'
 
 worker_close: Worker => ()

@@ -12,15 +12,17 @@ not on GitHub issue status.
 - Deadline-aware server waiting; quiet header, stalled fixed/chunked body, body
   progress refresh, and competing header/body/keepalive deadline coverage. New
   body/deadline cases run with one worker and two supervised workers.
-- Request arena reset and explicit final arena destruction; short memory/churn coverage.
+- Request arena reset and explicit final arena destruction; sustained plaintext,
+  static-file, and connection-churn coverage with flat post-warmup RSS/private
+  memory. See [recorded evidence](baselines/2026-10-11-memory/REPORT.md).
 - Sandboxed openat2 resolution, validated metadata cache, HEAD without body reads,
   bounded sendfile transfers, range/date/conditional correctness tests.
 - Blocking callbacks isolated in bounded child processes.
 - Forced asynchronous static-file open/stat/read implementation reverted after a
   local warm-file throughput regression. No async static-I/O completion claim remains.
-- Latest validation: rebuilt server and all 21 transfer integration tests passed.
-  The last Dva suite run passed all 11 suites; this coverage change modifies no
-  server code.
+- Latest validation at `f9e1dc7`: all 11 Dva suites, 31 ordinary Python tests,
+  and three long memory tests (one and two workers each) passed via
+  `tests/run_all.sh`.
 
 ## Remaining work, in order
 
@@ -37,10 +39,12 @@ not on GitHub issue status.
    and sendfile can wait for storage. Evaluate cold and mixed traffic, then a
    selective bounded offload strategy. Do not restore forced executor handoffs
    for every warm-file operation without meeting throughput and latency gates.
-4. **Long-run allocation evidence.** Existing integration coverage is short.
-   Measure at least 100,000 plaintext and 20,000 static requests in equal batches,
-   plus connection churn, tracking live arena bytes when available and RSS slope.
-   Reusable slots retaining memory are distinct from unbounded per-request growth.
+4. **Long-run memory regression completed.** After 2,000 warmup requests,
+   100,000 plaintext requests, 20,000 static requests, and 10,000 connection
+   churn requests each showed flat RSS and private memory in one- and two-worker
+   runs. Descriptors returned to baseline. Fixes reuse connection states and
+   parser limits and release TCP_NODELAY storage. Future broader workload checks
+   or live arena counters can extend this evidence; they are not measured here.
 5. **Quiet-server deadline coverage completed.** Fixed-length and chunked bodies
    expire without unrelated traffic, including stalls in chunk framing/trailers.
    Partial body progress refreshes the timeout. Competing header, body, and

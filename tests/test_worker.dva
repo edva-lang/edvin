@@ -5,6 +5,7 @@
 #use io
 #use str
 #use sys
+#use uring
 #use "src/http"
 #use "src/router"
 #use "src/handler"
@@ -134,6 +135,32 @@ main = !=>
    assert(w.worker_id == 0, "worker_id is 0")
    assert(w.is_running, "worker is running")
    assert(w.conns.active_count == 0, "no connections initially")
+
+   // A failed nonblocking submission must terminate, not claim progress or
+   // hang trying to drain operations that were never submitted.
+   child = worker::fork!
+   assert(child !< 0, "submission failure test forks")
+   child == 0
+      |
+         w.ring.fd = -1
+         worker::worker_step(w, 0)
+         worker::_exit(99)
+   status = {4}
+   assert(libc::waitpid(child, &status, 0) == child, "failed submission child reaped")
+   assert(@[&status i32] == 256, "fatal submission exits with status 1")
+
+   // Fill the SQ beside the pending accept. Reserving another SQE must flush
+   // it without overwriting existing operations; every NOP must complete.
+   nops = uring::sq_space(w.ring)
+   nops @ _ => assert(uring::prep_nop(w.ring, 0), "NOP queued")
+   assert(uring::sq_space(w.ring) == 0, "submission queue is full")
+   assert(worker::reserve_sqe(w), "full queue flush frees space")
+   completed' = 0
+   0.. @
+      completed' == nops | -->
+      completed' = completed' + worker::worker_step(w, 1)
+      assert(completed' !> nops, "no duplicate completions after queue pressure")
+   assert(w.accept_pending, "accept remains owned while NOPs drain")
 
    // 1. Client connects
    cfd = client_connect(test_port)

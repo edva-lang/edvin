@@ -1,0 +1,241 @@
+{
+  "workload": "static-64k",
+  "workers": 2,
+  "batch_requests": 4000,
+  "warmup_requests": 2000,
+  "batches": 5,
+  "open_clients": 16,
+  "churn": false,
+  "binary_sha256": "351365677b756c66dccea6df42e36454ccdb413adb346662fe17bc200c2fd83e",
+  "revision": "f9e1dc7618d6acfc4a4a5cd70822e7c8688b2bf5",
+  "platform": "Linux-7.2.8-arch1-2-x86_64-with-glibc2.44",
+  "samples": [
+    {
+      "processes": {
+        "18685": {
+          "rss_kib": 6652,
+          "pss_kib": 1695,
+          "private_kib": 164,
+          "fds": 6
+        },
+        "18687": {
+          "rss_kib": 6348,
+          "pss_kib": 1987,
+          "private_kib": 436,
+          "fds": 12
+        },
+        "18686": {
+          "rss_kib": 6396,
+          "pss_kib": 2069,
+          "private_kib": 552,
+          "fds": 16
+        }
+      },
+      "rss_kib": 19396,
+      "pss_kib": 5751,
+      "private_kib": 1152,
+      "fds": 34,
+      "completed_requests": 0,
+      "elapsed_seconds": 0.2997066299976723
+    },
+    {
+      "processes": {
+        "18685": {
+          "rss_kib": 6652,
+          "pss_kib": 1695,
+          "private_kib": 164,
+          "fds": 6
+        },
+        "18687": {
+          "rss_kib": 6348,
+          "pss_kib": 1987,
+          "private_kib": 436,
+          "fds": 12
+        },
+        "18686": {
+          "rss_kib": 6396,
+          "pss_kib": 2069,
+          "private_kib": 552,
+          "fds": 16
+        }
+      },
+      "rss_kib": 19396,
+      "pss_kib": 5751,
+      "private_kib": 1152,
+      "fds": 34,
+      "completed_requests": 4000,
+      "elapsed_seconds": 0.8560760029977246
+    },
+    {
+      "processes": {
+        "18685": {
+          "rss_kib": 6652,
+          "pss_kib": 1695,
+          "private_kib": 164,
+          "fds": 6
+        },
+        "18687": {
+          "rss_kib": 6348,
+          "pss_kib": 1987,
+          "private_kib": 436,
+          "fds": 12
+        },
+        "18686": {
+          "rss_kib": 6396,
+          "pss_kib": 2069,
+          "private_kib": 552,
+          "fds": 16
+        }
+      },
+      "rss_kib": 19396,
+      "pss_kib": 5751,
+      "private_kib": 1152,
+      "fds": 34,
+      "completed_requests": 8000,
+      "elapsed_seconds": 1.4184085019987833
+    },
+    {
+      "processes": {
+        "18685": {
+          "rss_kib": 6652,
+          "pss_kib": 1695,
+          "private_kib": 164,
+          "fds": 6
+        },
+        "18687": {
+          "rss_kib": 6348,
+          "pss_kib": 1987,
+          "private_kib": 436,
+          "fds": 12
+        },
+        "18686": {
+          "rss_kib": 6396,
+          "pss_kib": 2069,
+          "private_kib": 552,
+          "fds": 16
+        }
+      },
+      "rss_kib": 19396,
+      "pss_kib": 5751,
+      "private_kib": 1152,
+      "fds": 34,
+      "completed_requests": 12000,
+      "elapsed_seconds": 1.9769928040004743
+    },
+    {
+      "processes": {
+        "18685": {
+          "rss_kib": 6652,
+          "pss_kib": 1695,
+          "private_kib": 164,
+          "fds": 6
+        },
+        "18687": {
+          "rss_kib": 6348,
+          "pss_kib": 1987,
+          "private_kib": 436,
+          "fds": 12
+        },
+        "18686": {
+          "rss_kib": 6396,
+          "pss_kib": 2069,
+          "private_kib": 552,
+          "fds": 16
+        }
+      },
+      "rss_kib": 19396,
+      "pss_kib": 5751,
+      "private_kib": 1152,
+      "fds": 34,
+      "completed_requests": 16000,
+      "elapsed_seconds": 2.5339672209993296
+    },
+    {
+      "processes": {
+        "18685": {
+          "rss_kib": 6652,
+          "pss_kib": 1695,
+          "private_kib": 164,
+          "fds": 6
+        },
+        "18687": {
+          "rss_kib": 6348,
+          "pss_kib": 1987,
+          "private_kib": 436,
+          "fds": 12
+        },
+        "18686": {
+          "rss_kib": 6396,
+          "pss_kib": 2069,
+          "private_kib": 552,
+          "fds": 16
+        }
+      },
+      "rss_kib": 19396,
+      "pss_kib": 5751,
+      "private_kib": 1152,
+      "fds": 34,
+      "completed_requests": 20000,
+      "elapsed_seconds": 3.1044428770001105
+    }
+  ],
+  "passed": true,
+  "budgets_kib": {
+    "growth": 512,
+    "tail_span": 256,
+    "absolute_rss": 147456
+  },
+  "before_clients": {
+    "processes": {
+      "18685": {
+        "rss_kib": 6652,
+        "pss_kib": 1618,
+        "private_kib": 60,
+        "fds": 6
+      },
+      "18687": {
+        "rss_kib": 5964,
+        "pss_kib": 1831,
+        "private_kib": 264,
+        "fds": 6
+      },
+      "18686": {
+        "rss_kib": 5828,
+        "pss_kib": 1693,
+        "private_kib": 124,
+        "fds": 6
+      }
+    },
+    "rss_kib": 18444,
+    "pss_kib": 5142,
+    "private_kib": 448,
+    "fds": 18
+  },
+  "after_disconnect": {
+    "processes": {
+      "18685": {
+        "rss_kib": 6652,
+        "pss_kib": 1695,
+        "private_kib": 164,
+        "fds": 6
+      },
+      "18687": {
+        "rss_kib": 6348,
+        "pss_kib": 1987,
+        "private_kib": 436,
+        "fds": 6
+      },
+      "18686": {
+        "rss_kib": 6396,
+        "pss_kib": 2069,
+        "private_kib": 552,
+        "fds": 6
+      }
+    },
+    "rss_kib": 19396,
+    "pss_kib": 5751,
+    "private_kib": 1152,
+    "fds": 18
+  },
+  "elapsed_seconds": 3.105957973999466
+}

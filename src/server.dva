@@ -45,6 +45,10 @@ server_new = cfg, reg, num_workers =>
          <- "Failed to initialize server workers: " + err' +>
       |
          pfd_mem = libc::malloc(n * 8)
+         pfd_mem == sys::addr_null
+            |
+               ?w_list @ i => worker::worker_close(w_list(i)!!)
+               --| <- "Failed to allocate server poll storage" +>
          %memset(pfd_mem, 0, n * 8)
          n @ i =>
             w = w_list(i)!!

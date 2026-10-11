@@ -105,15 +105,16 @@ monotonic_sec = !=>
    clock_gettime(1, ts_buf') != 0 | libc::exit(1)
    Int(@[ts_buf' Int])
 
-conn_new: Int, Int, Int, parser::ParserLimits => Connection
+conn_new: Int, Int, Int, parser::ParserLimits => < Connection | String >
 conn_new = fd, cid, in_cap, limits =>
    arena_mem = calloc(1, 131104)
+   arena_mem == sys::addr_null | --| <- "Connection arena allocation failed" +>
    // The runtime rejects individual allocations larger than a chunk. Reserve
    // a lazy virtual chunk large enough for bounded body/response builders.
    arena_cap = limits.max_body_size * 4 + 65536
    arena_cap < 67108864 | arena_cap = 67108864
    dva_arena_init(arena_mem, arena_cap)
-   (
+   <+ (
       fd = fd,
       conn_id = cid,
       state = state_reading_head,
@@ -139,7 +140,7 @@ conn_new = fd, cid, in_cap, limits =>
       job_started_ts = 0,
       job_expected = -1,
       req_arena = arena_mem
-   )
+   ) ->
 
 // Reuse ordinary response storage only after send completion. Drop oversized
 // builders so subsequent small responses do not retain their large capacity.
@@ -259,10 +260,13 @@ table_add = tbl, fd, in_cap, limits =>
          ?tbl.conns !< tbl.max_conns
             | --| <- "Connection slots awaiting I/O completion" +>
          cid = ?tbl.conns + 1
-         c = conn_new(fd, cid, in_cap, limits)
-         tbl.conns += c
-         tbl.active_count = tbl.active_count + 1
-         <+ c ->
+         created = conn_new(fd, cid, in_cap, limits)
+         created
+            | c =>
+               tbl.conns += c
+               tbl.active_count = tbl.active_count + 1
+               <+ c ->
+            | err => <- err +>
 
 is_closed: Connection => <>
 is_closed = c => c.state [Closed]

@@ -1,0 +1,9 @@
+{
+  "server_revision": "f9e1dc7618d6acfc4a4a5cd70822e7c8688b2bf5",
+  "server_binary_sha256": "351365677b756c66dccea6df42e36454ccdb413adb346662fe17bc200c2fd83e",
+  "compiler_revision": "603e47b3bac1c7e3f7436ccc8fa388bc6c7f330f",
+  "compiler_status": "M src/version.dva",
+  "compiler_binary_sha256": "6a159d7a4aea5a438e9972601a80d7d4778a201bea8df22a60d1069d797a672f",
+  "command": "EDVIN_MEMORY_REPORT_DIR=bench/runs/memory-f9e1dc7 tests/run_all.sh",
+  "build_command": "../edva/edva build"
+}

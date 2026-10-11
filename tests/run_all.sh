@@ -15,7 +15,7 @@ echo "== Dva suites"
 "$EDVA" test
 
 echo "== Python tests (integration, benchmark tools)"
-python3 -m unittest tests.test_benchmark_tools tests.test_load_test tests.test_transfer_integration
+python3 -m unittest tests.test_benchmark_tools tests.test_load_test tests.test_transfer_integration tests.test_resource_exhaustion
 
 echo "== long memory soaks"
 EDVIN_LONG_MEMORY=1 python3 -m unittest tests.test_transfer_integration -k long_memory
