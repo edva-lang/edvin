@@ -228,17 +228,17 @@ dispatch_request = w, c, head =>
                      outc
                         [Respond res]
                            serializer::serialize_into(res, <+ head +>, c.out_buf)
-                           c.state = conn::ConnState(WritingResponse)
+                           c.state = conn::state_writing_response
                            submit_send(w, c)
                         |
                            res_unsupp = http::response_error(501, "Streaming not yet supported")
                            serializer::serialize_into(res_unsupp, <+ head +>, c.out_buf)
-                           c.state = conn::ConnState(WritingResponse)
+                           c.state = conn::state_writing_response
                            submit_send(w, c)
                   |
                      res_missing = http::response_error(500, "Handler missing: " + r.handler_name)
                      serializer::serialize_into(res_missing, <+ head +>, c.out_buf)
-                     c.state = conn::ConnState(WritingResponse)
+                     c.state = conn::state_writing_response
                      submit_send(w, c)
             [Blocking]
                b_opt = r.blocking_cb | b => <+ b +> | handler::get_blocking(w.registry, r.handler_name)
@@ -250,7 +250,7 @@ dispatch_request = w, c, head =>
                   |
                      res_missing = http::response_error(500, "Handler missing: " + r.handler_name)
                      serializer::serialize_into(res_missing, <+ head +>, c.out_buf)
-                     c.state = conn::ConnState(WritingResponse)
+                     c.state = conn::state_writing_response
                      submit_send(w, c)
       |
          is_get_head = head.method [Get, Head]
@@ -267,12 +267,12 @@ dispatch_request = w, c, head =>
                      c.file_fd = -1
                      c.file_remaining = 0
                serializer::serialize_into(res_static, <+ head +>, c.out_buf)
-               c.state = conn::ConnState(WritingResponse)
+               c.state = conn::state_writing_response
                submit_send(w, c)
             |
                res404 = http::response_error(404, "Not Found")
                serializer::serialize_into(res404, <+ head +>, c.out_buf)
-               c.state = conn::ConnState(WritingResponse)
+               c.state = conn::state_writing_response
                submit_send(w, c)
 
 // Retain the head for header-span consumers; discard parsed body framing/data.
@@ -301,7 +301,7 @@ step_connection = w, c =>
             has_body = head.content_length > 0 || head.is_chunked
             has_body
                |
-                  c.state = conn::ConnState(ReadingBody)
+                  c.state = conn::state_reading_body
                   --^
                |
                   dispatch_request(w, c, head)
@@ -320,7 +320,7 @@ step_connection = w, c =>
             res_err = http::response_error(ep.status, ep.msg)
             serializer::serialize_into(res_err, <-->, c.out_buf)
             c.is_keep_alive = <->
-            c.state = conn::ConnState(WritingResponse)
+            c.state = conn::state_writing_response
             submit_send(w, c)
             -->
 
@@ -656,7 +656,7 @@ job_error = w, c, status =>
    c.parser.head.is_keep_alive = <->
    res = http::response_error(status, "Blocking handler failed or unavailable")
    serializer::serialize_into(res, <+ c.parser.head +>, out)
-   c.state = conn::ConnState(WritingResponse)
+   c.state = conn::state_writing_response
    submit_send(w, c)
 
 submit_job_recv: Worker, conn::Connection => ()
@@ -738,7 +738,7 @@ start_blocking = w, c, callback, req =>
    c.job_fd = parent_fd
    c.job_expected = -1
    c.job_started_ts = conn::monotonic_sec!
-   c.state = conn::ConnState(WaitingHandler)
+   c.state = conn::state_waiting_handler
    submit_job_recv(w, c)
 
 handle_job: Worker, Int, Int => ()
@@ -768,7 +768,7 @@ handle_job = w, cid, n =>
                         libc::close(c.job_fd)
                         c.job_fd = -1
                         c.job_pid = 0
-                        c.state = conn::ConnState(WritingResponse)
+                        c.state = conn::state_writing_response
                         c.last_active_ts = conn::monotonic_sec!
                         submit_send(w, c)
                      | submit_job_recv(w, c)

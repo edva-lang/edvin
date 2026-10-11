@@ -16,6 +16,14 @@
    Closed
 >
 
+// Enum construction allocates in the current arena. Reuse immutable states so
+// resets, closure, and slot reuse never accumulate values in the worker arena.
+state_reading_head = ConnState(ReadingHead)
+state_reading_body = ConnState(ReadingBody)
+state_writing_response = ConnState(WritingResponse)
+state_waiting_handler = ConnState(WaitingHandler)
+state_closed = ConnState(Closed)
+
 #foreign "c"
    clock_gettime     : (clock_id: Int, value: Addr) => Int
    kill              : (pid: Int, sig: Int) => Int
@@ -108,7 +116,7 @@ conn_new = fd, cid, in_cap, limits =>
    (
       fd = fd,
       conn_id = cid,
-      state = ConnState(ReadingHead),
+      state = state_reading_head,
       in_buf = ring_buf::new(in_cap),
       parser = parser::new_parser(limits),
       out_buf = {65536},
@@ -148,7 +156,7 @@ reset_output = c =>
 // Resets connection state to receive the next keep-alive request.
 conn_reset_for_next: Connection => ()
 conn_reset_for_next = c =>
-   c.state = ConnState(ReadingHead)
+   c.state = state_reading_head
    // Do not retain the physical pages of a large upload/response on keep-alive.
    c.parser.body_consumed > 65536 || ?c.out_buf > 65536
       | dva_arena_destroy(c.req_arena)
@@ -173,7 +181,7 @@ conn_reset_for_next = c =>
 // Closes socket and marks connection as Closed.
 conn_close: Connection => ()
 conn_close = c =>
-   c.state = ConnState(Closed)
+   c.state = state_closed
    c.job_fd !< 0 | libc::close(c.job_fd)
    c.job_fd = -1
    c.job_pid = 0
@@ -220,7 +228,7 @@ table_add = tbl, fd, in_cap, limits =>
          // Reuse buffers only after every old operation has completed.
          c.conn_id = c.conn_id + 65536
          c.fd = fd
-         c.state = ConnState(ReadingHead)
+         c.state = state_reading_head
          c.registered = <+>
          c.free_next = -1
          c.in_buf.r_head = 0
@@ -321,7 +329,7 @@ table_remove = tbl, cid =>
       c.registered = <->
       c.job_pid > 0 | kill(c.job_pid, 9)
       c.job_fd !< 0 | libc::shutdown(c.job_fd, 2)
-      c.state = ConnState(Closed)
+      c.state = state_closed
       tbl.active_count = tbl.active_count - 1
       c.pending_ops > 0
          |
