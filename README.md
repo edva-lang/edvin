@@ -50,11 +50,14 @@ This produces the native binary `./edvin`.
 
 ### Run Test Suite
 
-Run all unit, integration, and CLI test suites:
+Run every test layer (build, native Dva suites, Python integration and
+benchmark-tool tests, and the long memory soaks), failing on the first failure:
 
 ```bash
-edva test
+tests/run_all.sh
 ```
+
+`edva test` alone runs only the native Dva suites.
 
 ### Run Server
 
