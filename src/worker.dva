@@ -76,7 +76,8 @@ get_conn_id = ud => ud .&. 281474976710655
    job_count: Int,
    metadata_cache: fs::MetaCache,
    accept_pending: <>,
-   is_running: <>
+   is_running: <>,
+   parser_limits: parser::ParserLimits
 )
 
 worker_new: Int, Int, config::Config, handler::Registry => < Worker | String >
@@ -105,7 +106,14 @@ worker_new = wid, cpuid, cfg, reg =>
                   job_count = 0,
                   metadata_cache = fs::meta_cache_new(256),
                   accept_pending = <->,
-                  is_running = <+>
+                  is_running = <+>,
+                  // Built once: a per-accept tuple would allocate in the worker arena.
+                  parser_limits = (
+                     cfg.limits.max_req_line,
+                     cfg.limits.max_headers_size,
+                     cfg.limits.max_headers_count,
+                     cfg.limits.max_body_size
+                  )
                )
                submit_accept(w)
                <+ w ->
@@ -335,13 +343,7 @@ handle_accept = w, client_fd =>
       |
          net::set_nonblocking(client_fd, 1)
          net::set_nodelay(client_fd, 1)
-         p_limits = (
-            w.config.limits.max_req_line,
-            w.config.limits.max_headers_size,
-            w.config.limits.max_headers_count,
-            w.config.limits.max_body_size
-         )
-         c_res = conn::table_add(w.conns, client_fd, 8192, p_limits)
+         c_res = conn::table_add(w.conns, client_fd, 8192, w.parser_limits)
          c_res
             | c =>
                submit_recv(w, c)
