@@ -4,6 +4,7 @@ import http.client
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -65,13 +66,16 @@ class ResourceExhaustion(unittest.TestCase):
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 extern void *__libc_malloc(size_t);
 extern void *__libc_calloc(size_t, size_t);
@@ -98,6 +102,56 @@ static long take(const char *name, long *counter) {
     }
     if (*counter > 0) { (*counter)--; return 1; }
     return 0;
+}
+/* Process faults are armed with a marker and recorded so tests prove the
+   intended failing call happened, rather than merely observing a healthy server. */
+static int armed(void) {
+    const char *marker = getenv("EDVIN_FAILURE_MARKER");
+    return marker && access(marker, F_OK) == 0;
+}
+static void record(char kind) {
+    const char *path = getenv("EDVIN_FAULT_LOG");
+    if (path) {
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd >= 0) { write(fd, &kind, 1); close(fd); }
+    }
+}
+static void record_child(pid_t pid) {
+    const char *path = getenv("EDVIN_CHILD_LOG");
+    if (path && pid > 0) {
+        char text[64];
+        int length = snprintf(text, sizeof(text), "%ld\n", (long)pid);
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (fd >= 0) { write(fd, text, length); close(fd); }
+    }
+}
+static long fork_failures = -1, socketpair_failures = -1, waitpid_failures = -1;
+static long fork_skips = -1, socketpair_skips = -1;
+pid_t fork(void) {
+    static pid_t (*real)(void);
+    if (!real) real = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
+    if (armed() && !take("EDVIN_SKIP_FORK", &fork_skips) && take("EDVIN_FAIL_FORK", &fork_failures)) {
+        record('f'); errno = EAGAIN; return -1;
+    }
+    pid_t pid = real();
+    record_child(pid);
+    return pid;
+}
+int socketpair(int domain, int type, int protocol, int pair[2]) {
+    static int (*real)(int, int, int, int *);
+    if (!real) real = (int (*)(int, int, int, int *))dlsym(RTLD_NEXT, "socketpair");
+    if (armed() && !take("EDVIN_SKIP_SOCKETPAIR", &socketpair_skips) && take("EDVIN_FAIL_SOCKETPAIR", &socketpair_failures)) {
+        record('s'); errno = EMFILE; return -1;
+    }
+    return real(domain, type, protocol, pair);
+}
+pid_t waitpid(pid_t pid, int *status, int options) {
+    static pid_t (*real)(pid_t, int *, int);
+    if (!real) real = (pid_t (*)(pid_t, int *, int))dlsym(RTLD_NEXT, "waitpid");
+    if (armed() && take("EDVIN_FAIL_WAITPID", &waitpid_failures)) {
+        record('w'); errno = EINTR; return -1;
+    }
+    return real(pid, status, options);
 }
 static long enter_failures = -1;
 static long nodelay_failures = -1;
@@ -179,6 +233,49 @@ int setsockopt(int fd, int level, int name, const void *value, socklen_t length)
             marker.unlink()
             with socket.create_connection(("127.0.0.1", server.port), timeout=5) as resumed:
                 self.request(resumed)
+
+    def test_supervisor_process_creation_failures_exit_cleanly(self):
+        for setting, skip_setting, event in (("EDVIN_FAIL_FORK", "EDVIN_SKIP_FORK", "f"),
+                                             ("EDVIN_FAIL_SOCKETPAIR", "EDVIN_SKIP_SOCKETPAIR", "s")):
+            for skip in (0, 1):
+                with self.subTest(fault=setting, successful_workers=skip), tempfile.TemporaryDirectory() as root:
+                    marker = Path(root) / "arm"
+                    marker.touch()
+                    events = Path(root) / "events"
+                    children = Path(root) / "children"
+                    server = TransferIntegrationServer(root, workers=2, env=self.environment(
+                        marker, EDVIN_FAULT_LOG=str(events), EDVIN_CHILD_LOG=str(children),
+                        **{setting: "1", skip_setting: str(skip)}))
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, r"exit=1.*worker pool failed"):
+                            server.start()
+                        self.assertEqual(events.read_text(), event)
+                        pids = children.read_text().split() if children.exists() else []
+                        self.assertEqual(len(pids), skip, "Actually start workers before the injected failure")
+                        self.assertTrue(all(not Path(f"/proc/{pid}").exists() for pid in pids),
+                                        "Partially started workers must be reaped")
+                    finally:
+                        server.stop()
+
+    def test_interrupted_waitpid_still_reaps_failed_worker_pool(self):
+        with tempfile.TemporaryDirectory() as root, ExitStack() as cleanup:
+            marker = Path(root) / "arm"
+            events = Path(root) / "events"
+            server = TransferIntegrationServer(root, workers=2, env=self.environment(
+                marker, EDVIN_FAULT_LOG=str(events), EDVIN_FAIL_WAITPID="2"))
+            cleanup.callback(server.stop)
+            server.start()
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as warm:
+                self.request(warm)
+            pid = server.proc.pid
+            children = [int(p) for p in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+            self.assertEqual(len(children), 2)
+            marker.touch()
+            os.kill(children[0], signal.SIGKILL)
+            self.assertEqual(server.proc.wait(timeout=6), 1)
+            self.assertEqual(events.read_text(), "ww")
+            self.assertTrue(all(not Path(f"/proc/{child}").exists() for child in children),
+                            "All workers must be reaped despite interrupted waits")
 
     def test_transient_submission_failures_are_retried(self):
         with tempfile.TemporaryDirectory() as root, ExitStack() as cleanup:

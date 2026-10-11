@@ -145,8 +145,6 @@ worker_new = wid, cpuid, cfg, reg =>
 // times. Any other persistent error terminates the worker so kernel process
 // teardown retires those operations; an ordinary drain could wait forever or
 // free in-flight storage.
-SYS_IO_URING_ENTER = 426
-IORING_ENTER_GETEVENTS = 1
 
 // Completion buffer capacity. The connection limit of 10000 bounds in-flight
 // operations to roughly twice that, so this leaves ample room for kernel overflow.
@@ -179,8 +177,8 @@ buffer_ready_completions = w =>
 // Deliberately does not reap: reaping dispatches handlers that may submit again.
 flush_completion_overflow: Worker => ()
 flush_completion_overflow = w =>
-   libc::syscall(SYS_IO_URING_ENTER, Addr(w.ring.fd), Addr(0), Addr(0),
-      Addr(IORING_ENTER_GETEVENTS), sys::addr_null, sys::addr_null)
+   libc::syscall(uring::SYS_IO_URING_ENTER, Addr(w.ring.fd), Addr(0), Addr(0),
+      Addr(uring::IORING_ENTER_GETEVENTS), sys::addr_null, sys::addr_null)
    --|
 
 // Sleeps about one millisecond. Uses malloc storage: this runs only under pressure,

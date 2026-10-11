@@ -162,6 +162,43 @@ main = !=>
       assert(completed' !> nops, "no duplicate completions after queue pressure")
    assert(w.accept_pending, "accept remains owned while NOPs drain")
 
+   // Generate more completions than fit in the real CQ without dispatching.
+   // Unique NOP IDs expose loss/duplication; start near the software-buffer end
+   // so copying also crosses its wrap boundary.
+   w.cqe_head = worker::cqe_capacity! - 16
+   w.cqe_tail = w.cqe_head
+   batches = w.ring.cq_entries / w.ring.sq_entries + 1
+   overflow_nops = batches * w.ring.sq_entries
+   batches @ batch =>
+      w.ring.sq_entries @ i =>
+         id = batch * w.ring.sq_entries + i + 1
+         assert(uring::prep_nop(w.ring, id), "overflow NOP queued")
+      submitted = uring::submit(w.ring)
+      assert(submitted !< 0, "overflow batch submitted")
+   cq_head = Int(@[w.ring.cq_ptr + w.ring.cq_head_off u32])
+   cq_tail = Int(@[w.ring.cq_ptr + w.ring.cq_tail_off u32])
+   assert(cq_tail - cq_head == w.ring.cq_entries, "real completion ring is full")
+   // Exercise the same recovery entry point used after EBUSY, with real CQEs.
+   assert(worker::submit_after_error(w, 0, 8, worker::EBUSY) !< 0, "busy recovery succeeds")
+   assert(w.cqe_tail > w.cqe_head, "busy recovery buffered real completions")
+   0..100 @ _ =>
+      worker::flush_completion_overflow(w)
+      worker::buffer_ready_completions(w)
+      w.cqe_tail - w.cqe_head == overflow_nops | -->
+      worker::pause_briefly!
+   assert(w.cqe_tail - w.cqe_head == overflow_nops, "all overflow completions recovered")
+   seen = {overflow_nops}
+   overflow_nops @ i =>
+      slot = w.cqe_buf + ((w.cqe_head + i) % worker::cqe_capacity!) * 16
+      id = @[slot Int]
+      assert(id > 0 && id !> overflow_nops, "completion ID in range")
+      assert(@[&seen + id - 1 u8] == 0u8, "completion ID occurs once")
+      @[&seen + id - 1] = 1u8
+      assert(@[slot + 8 Int] == 0, "buffered NOP result preserved")
+   assert(worker::worker_drain(w) == overflow_nops, "buffered completions dispatched once")
+   assert(worker::worker_drain(w) == 0, "no duplicate completions remain")
+   assert(w.accept_pending, "accept survives completion overflow")
+
    // 1. Client connects
    cfd = client_connect(test_port)
 
