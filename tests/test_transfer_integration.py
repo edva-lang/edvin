@@ -12,6 +12,9 @@ import http.client
 from contextlib import ExitStack
 import email.utils
 import ctypes
+import hashlib
+import json
+import platform
 import os
 from pathlib import Path
 import socket
@@ -24,7 +27,7 @@ import time
 import unittest
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-BINARY = ROOT_DIR / "edvin"
+BINARY = Path(os.environ.get("EDVIN_TEST_BINARY", ROOT_DIR / "edvin")).resolve()
 
 
 def get_ephemeral_port():
@@ -700,6 +703,151 @@ class TestTransferIntegration(unittest.TestCase):
                             f"RSS exceeded ceiling: {final_rss / 1024.0:.1f} MB")
         finally:
             server.stop()
+
+    def memory_snapshot(self, server):
+        """Sample all server processes; never substitute zero for a failed sample."""
+        self.assertIsNone(server.proc.poll(), "Server exited during memory soak")
+        pending = [server.proc.pid]
+        processes = {}
+        while pending:
+            pid = pending.pop()
+            status = Path(f"/proc/{pid}/status").read_text()
+            fields = {line.split(":", 1)[0]: line.split(":", 1)[1].strip()
+                      for line in status.splitlines() if ":" in line}
+            rollup = Path(f"/proc/{pid}/smaps_rollup").read_text()
+            memory = {line.split(":", 1)[0]: int(line.split()[1])
+                      for line in rollup.splitlines() if ":" in line and line.endswith(" kB")}
+            processes[str(pid)] = {
+                "rss_kib": int(fields["VmRSS"].split()[0]),
+                "pss_kib": memory["Pss"],
+                "private_kib": memory["Private_Clean"] + memory["Private_Dirty"],
+                "fds": len(os.listdir(f"/proc/{pid}/fd")),
+            }
+            pending.extend(self.worker_pids(pid))
+        self.assertEqual(len(processes), server.workers + (server.workers > 1))
+        return {"processes": processes, **{
+            field: sum(item[field] for item in processes.values())
+            for field in ("rss_kib", "pss_kib", "private_kib", "fds")}}
+
+    def run_long_memory_soak(self, name, path, body, batch_requests, churn=False):
+        """Fixed-capacity soak, with exact bodies and persistent clients between batches."""
+        for workers in (1, 2):
+            with self.subTest(workers=workers), ExitStack() as cleanup:
+                server = TransferIntegrationServer(self.fixture_dir.name, workers=workers)
+                cleanup.callback(server.stop)
+                report = {
+                    "workload": name, "workers": workers, "batch_requests": batch_requests,
+                    "warmup_requests": 2000, "batches": 5,
+                    "open_clients": 1 if churn else 16, "churn": churn,
+                    "binary_sha256": hashlib.sha256(BINARY.read_bytes()).hexdigest(),
+                    "revision": subprocess.check_output(
+                        ["git", "rev-parse", "HEAD"], cwd=ROOT_DIR, text=True).strip(),
+                    "platform": platform.platform(), "samples": [], "passed": False,
+                }
+                # These are regression budgets, not a claim of zero allocations:
+                # 256 KiB/worker after warmup, with <=128 KiB variation in the last
+                # three batches. This detects the historical multi-MiB growth per
+                # 20k plaintext requests while allowing allocator page granularity.
+                growth_limit = 256 * workers
+                tail_limit = 128 * workers
+                ceiling = 65536 * workers + 16384  # KiB; abort well before host pressure
+                report["budgets_kib"] = {"growth": growth_limit, "tail_span": tail_limit,
+                                          "absolute_rss": ceiling}
+                started = time.monotonic()
+                report_dir = os.environ.get("EDVIN_MEMORY_REPORT_DIR")
+                try:
+                    server.start()
+                    before = self.memory_snapshot(server)
+                    report["before_clients"] = before
+                    request = (f"GET {path} HTTP/1.1\r\nHost: localhost\r\n"
+                               f"Connection: {'close' if churn else 'keep-alive'}\r\n\r\n").encode()
+
+                    def connect():
+                        return socket.create_connection(("127.0.0.1", server.port), timeout=5)
+
+                    def receive(sock):
+                        with http.client.HTTPResponse(sock) as response:
+                            response.begin()
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual(response.getheader("Content-Length"), str(len(body)))
+                            self.assertEqual(response.read(), body)
+                        if churn:
+                            self.assertEqual(sock.recv(1), b"", "Close response must retire connection")
+
+                    def sample(completed):
+                        snapshot = self.memory_snapshot(server)
+                        snapshot["completed_requests"] = completed
+                        snapshot["elapsed_seconds"] = time.monotonic() - started
+                        report["samples"].append(snapshot)
+                        print(f"\n{name} workers={workers} requests={completed}: "
+                              f"RSS={snapshot['rss_kib']} KiB, private={snapshot['private_kib']} KiB, "
+                              f"fds={snapshot['fds']}", flush=True)
+                        self.assertLess(snapshot["rss_kib"], ceiling, "Memory abort ceiling exceeded")
+                        return snapshot
+
+                    with ExitStack() as clients:
+                        sockets = [] if churn else [clients.enter_context(connect()) for _ in range(16)]
+
+                        def batch(count):
+                            width = 1 if churn else len(sockets)
+                            for offset in range(0, count, width):
+                                if churn:
+                                    with connect() as sock:
+                                        sock.sendall(request)
+                                        receive(sock)
+                                else:
+                                    active = sockets[:min(width, count - offset)]
+                                    for sock in active:
+                                        sock.sendall(request)
+                                    for sock in active:
+                                        receive(sock)
+                                # Check during batches as well, so runaway growth
+                                # is bounded before the next recorded sample.
+                                if offset % 1000 < width:
+                                    self.assertLess(self.memory_snapshot(server)["rss_kib"], ceiling,
+                                                    "Memory abort ceiling exceeded during batch")
+
+                        batch(2000)
+                        baseline = sample(0)
+                        for number in range(1, 6):
+                            batch(batch_requests)
+                            current = sample(number * batch_requests)
+                            self.assertEqual(set(current["processes"]), set(baseline["processes"]))
+                            for field in ("rss_kib", "private_kib"):
+                                self.assertLessEqual(current[field] - baseline[field], growth_limit,
+                                                     f"{field} keeps growing after warmup")
+                        tail = report["samples"][-3:]
+                        for field in ("rss_kib", "private_kib"):
+                            self.assertLessEqual(max(s[field] for s in tail) - min(s[field] for s in tail),
+                                                 tail_limit, f"{field} did not reach a reusable plateau")
+                    # Closing clients must release descriptors without another
+                    # request. Retained reusable buffers need not return to startup RSS.
+                    deadline = time.monotonic() + 2
+                    after = self.memory_snapshot(server)
+                    while after["fds"] > before["fds"] and time.monotonic() < deadline:
+                        time.sleep(.02)
+                        after = self.memory_snapshot(server)
+                    report["after_disconnect"] = after
+                    self.assertLessEqual(after["fds"], before["fds"], "Descriptors leaked after disconnect")
+                    report["passed"] = True
+                finally:
+                    report["elapsed_seconds"] = time.monotonic() - started
+                    if report_dir:
+                        directory = Path(report_dir)
+                        directory.mkdir(parents=True, exist_ok=True)
+                        (directory / f"{name}-{workers}w.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    @unittest.skipUnless(os.environ.get("EDVIN_LONG_MEMORY") == "1", "opt-in long memory soak")
+    def test_long_memory_plaintext(self):
+        self.run_long_memory_soak("plaintext", "/plaintext", b"Hello, World!\n", 20000)
+
+    @unittest.skipUnless(os.environ.get("EDVIN_LONG_MEMORY") == "1", "opt-in long memory soak")
+    def test_long_memory_static(self):
+        self.run_long_memory_soak("static-64k", "/65536.bin", self.fixtures[65536], 4000)
+
+    @unittest.skipUnless(os.environ.get("EDVIN_LONG_MEMORY") == "1", "opt-in long memory soak")
+    def test_long_memory_connection_churn(self):
+        self.run_long_memory_soak("churn", "/plaintext", b"Hello, World!\n", 2000, churn=True)
 
     def observe_quiet_deadlines(self, connections):
         """Only observe EOF: no sends, new connections, or health checks while waiting.
