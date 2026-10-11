@@ -9,3 +9,4 @@ PERFORMANCE_PLAN.md
 bench/uwebsockets_server
 bench/*.o
 
+bench/runs/

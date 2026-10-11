@@ -1,0 +1,37 @@
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ------------------
+ 47.40    0.009091           4      2003           io_uring_enter
+ 31.17    0.005978           5       997       997 poll
+ 13.50    0.002590           2       997           restart_syscall
+  2.18    0.000418         209         2           execve
+  1.80    0.000346           8        39           mmap
+  0.83    0.000160           4        35        13 openat
+  0.54    0.000103           3        26           close
+  0.35    0.000068           3        20           fstat
+  0.34    0.000065           9         7           read
+  0.29    0.000056          11         5           munmap
+  0.24    0.000046           6         7           mprotect
+  0.20    0.000039          39         1           io_uring_setup
+  0.16    0.000031           6         5           newfstatat
+  0.14    0.000026          13         2           shutdown
+  0.10    0.000019           3         5           setsockopt
+  0.10    0.000019           4         4           fcntl
+  0.09    0.000017          17         1           sched_setaffinity
+  0.08    0.000015          15         1           writev
+  0.06    0.000012           2         6           brk
+  0.05    0.000009           9         1           socket
+  0.05    0.000009           2         4           getrandom
+  0.04    0.000008           4         2         2 access
+  0.04    0.000008           2         4           prlimit64
+  0.04    0.000007           3         2           arch_prctl
+  0.03    0.000006           1         4           rt_sigaction
+  0.03    0.000006           6         1           bind
+  0.03    0.000006           3         2           set_tid_address
+  0.03    0.000006           3         2           set_robust_list
+  0.03    0.000005           5         1           sched_getaffinity
+  0.03    0.000005           2         2           rseq
+  0.02    0.000004           4         1           listen
+  0.02    0.000003           3         1           rt_sigreturn
+  0.00    0.000000           0         1           futex
+------ ----------- ----------- --------- --------- ------------------
+100.00    0.019181           4      4191      1012 total

@@ -1,4 +1,10 @@
-# Edvin vs Nginx vs H2O vs uWebSockets Benchmark Results
+# Historical Edvin vs Nginx vs H2O vs uWebSockets results
+
+These figures are retained as historical observations. The original artifact does
+not identify the Edvin/compiler revisions or binary hashes, and the old runner
+did not enforce HTTP/socket-error or response-body validation. They cannot serve
+as a verified baseline for the current revision. Use [the reproducible harness](README.md)
+and retain its complete output directory for new comparisons.
 
 ## Environment & Methodology
 
@@ -11,7 +17,7 @@
 
 ## Servers Tested
 
-1. **Edvin**: Asynchronous HTTP/1.1 server in Dva (`edvin`), running hybrid cache architecture (RAM cache for responses $\le$ 64KB, zero-copy `sendfile(2)` for larger files), worker processes with epoll & `SO_REUSEPORT`.
+1. **Edvin**: Asynchronous HTTP/1.1 server in Dva (`edvin`), The tested binary was not identified. The current source uses per-worker io_uring socket operations, `SO_REUSEPORT`, a validated metadata cache (not a response-body cache), buffered bodies up to 4 KiB, and `sendfile(2)` for larger bodies.
 2. **uWebSockets**: `uSockets` epoll event loop + C++ HTTP engine, running 4 worker threads with `SO_REUSEPORT`.
 3. **Nginx**: Version 1.30.5, 4 worker processes, `epoll`, `sendfile on`, `tcp_nopush on`, `tcp_nodelay on`.
 4. **H2O**: Version 2.3.0-DEV, 4 threads, epoll event loop with mruby handlers.
@@ -41,4 +47,4 @@
 
 2. **Static File Serving**:
    - uWebSockets serves in-memory buffers at 623,401 req/s.
-   - Edvin's hybrid RAM cache serves static files at 466,195 req/s (2.3× faster than Nginx's file serving at 201,328 req/s).
+   - The historical table reports 466,195 req/s for Edvin and 201,328 req/s for nginx. The missing binary provenance does not support attribution to a particular cache implementation.

@@ -1,0 +1,59 @@
+[
+  {
+    "workload": "plaintext",
+    "validated_requests": 1000,
+    "command": [
+      "strace",
+      "-f",
+      "-c",
+      "-o",
+      "/home/ike/Z/edvin/bench/runs/2026-10-11-sendfile/profile-plaintext.txt",
+      "taskset",
+      "-c",
+      "0",
+      "/home/ike/Z/edvin/edvin",
+      "-c",
+      "/tmp/edvin-profile-e710zqb6/edvin.ccl",
+      "-w",
+      "1"
+    ]
+  },
+  {
+    "workload": "small",
+    "validated_requests": 1000,
+    "command": [
+      "strace",
+      "-f",
+      "-c",
+      "-o",
+      "/home/ike/Z/edvin/bench/runs/2026-10-11-sendfile/profile-small.txt",
+      "taskset",
+      "-c",
+      "0",
+      "/home/ike/Z/edvin/edvin",
+      "-c",
+      "/tmp/edvin-profile-rdjwwlmm/edvin.ccl",
+      "-w",
+      "1"
+    ]
+  },
+  {
+    "workload": "medium",
+    "validated_requests": 1000,
+    "command": [
+      "strace",
+      "-f",
+      "-c",
+      "-o",
+      "/home/ike/Z/edvin/bench/runs/2026-10-11-sendfile/profile-medium.txt",
+      "taskset",
+      "-c",
+      "0",
+      "/home/ike/Z/edvin/edvin",
+      "-c",
+      "/tmp/edvin-profile-tbmf5qbb/edvin.ccl",
+      "-w",
+      "1"
+    ]
+  }
+]

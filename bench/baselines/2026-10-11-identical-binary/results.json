@@ -1,0 +1,400 @@
+{
+  "schema_version": 1,
+  "created_utc": "2026-10-11T10:04:13.542612+00:00",
+  "environment": {
+    "platform": "Linux-7.2.8-arch1-2-x86_64-with-glibc2.44",
+    "cpu": "Intel(R) Core(TM) i5-5350U CPU @ 1.80GHz",
+    "allowed_cpus": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "nofile": [
+      4096,
+      524288
+    ],
+    "repository": {
+      "revision": "052724825d670bdc58543997adfa482e87ced8dd",
+      "status": "M .gitignore\n M README.md\n M bench/RESULTS.md\n M bench/bench_vs_nginx.nu\n?? bench/BACKLOG.md\n?? bench/README.md\n?? bench/bench.nu\n?? bench/generate_report.py\n?? bench/load_test.py\n?? bench/nginx_comparison.py\n?? bench/results.json\n?? bench/run.py\n?? tests/test_benchmark_tools.py"
+    },
+    "compiler_repository": {
+      "revision": "603e47b3bac1c7e3f7436ccc8fa388bc6c7f330f",
+      "status": "M src/version.dva"
+    },
+    "compiler_sha256": "6a159d7a4aea5a438e9972601a80d7d4778a201bea8df22a60d1069d797a672f",
+    "harness_sha256": "8470e3219c958162abf8b81e6a77737d51722bab8f7e68d5b149fac0de253eca",
+    "project_config": "name = edvin\nversion = 0.1.0\nedva = 1.0.0\n",
+    "lockfile": "lock = 1\n\npackages =\n\nroot =\n",
+    "wrk_version": "wrk f8eb608 [epoll] Copyright (C) 2012 Will Glozer\nUsage: wrk <options> <url>                            \n  Options:                                            \n    -c, --connections <N>  Connections to keep open   \n    -d, --duration    <T>  Duration of test           \n    -t, --threads     <N>  Number of threads to use   \n                                                      \n    -s, --script      <S>  Load Lua script file       \n    -H, --header      <H>  Add header to request      \n        --latency          Print latency statistics   \n        --timeout     <T>  Socket/request timeout     \n    -v, --version          Print version details      \n                                                      \n  Numeric arguments may include a SI unit (1k, 1M, 1G)\n  Time arguments may include a time unit (2s, 2m, 2h)"
+  },
+  "settings": {
+    "edvin_bin": "/home/ike/Z/edvin/edvin",
+    "baseline_bin": "/home/ike/Z/edvin/edvin",
+    "nginx_bin": "nginx",
+    "wrk_bin": "/usr/bin/wrk",
+    "compiler": "../edva/edva",
+    "build_command": "not recorded",
+    "workers": 1,
+    "concurrency": 100,
+    "threads": 1,
+    "duration": 2,
+    "warmup": 1,
+    "repeats": 2,
+    "workloads": [
+      "medium"
+    ],
+    "server_cpus": "0",
+    "client_cpus": "1",
+    "max_regression_percent": 10.0,
+    "output": "bench/runs/2026-10-11-identical-binary"
+  },
+  "binaries": {
+    "candidate": {
+      "path": "/home/ike/Z/edvin/edvin",
+      "kind": "edvin",
+      "sha256": "9207a78e31096fb5f3261b05fc43f3e1acb4a72270638c2f272049bd7b03e7d3",
+      "version": "edvin 0.1.0"
+    },
+    "baseline": {
+      "path": "/home/ike/Z/edvin/edvin",
+      "kind": "edvin",
+      "sha256": "9207a78e31096fb5f3261b05fc43f3e1acb4a72270638c2f272049bd7b03e7d3",
+      "version": "edvin 0.1.0"
+    }
+  },
+  "fixtures": {
+    "/plaintext": {
+      "bytes": 14,
+      "sha256": "c98c24b677eff44860afea6f493bbaec5bb1c4cbb209c6fc2bbb47f66ff2ad31"
+    },
+    "/small.txt": {
+      "bytes": 1024,
+      "sha256": "785b0751fc2c53dc14a4ce3d800e69ef9ce1009eb327ccf458afe09c242c26c9"
+    },
+    "/medium.txt": {
+      "bytes": 65536,
+      "sha256": "7daca2095d0438260fa849183dfc67faa459fdf4936e1bc91eec6b281b27e4c2"
+    }
+  },
+  "runs": [
+    {
+      "requests": 66321,
+      "rps": 32969.49,
+      "p50": "1.67ms",
+      "p99": "3.82ms",
+      "socket_errors": 0,
+      "http_errors": 0,
+      "command": [
+        "taskset",
+        "-c",
+        "1",
+        "/usr/bin/wrk",
+        "-t",
+        "1",
+        "-c",
+        "100",
+        "-d",
+        "2s",
+        "--latency",
+        "-s",
+        "/home/ike/Z/edvin/bench/runs/2026-10-11-identical-binary/medium.lua",
+        "http://127.0.0.1:33873"
+      ],
+      "raw_output": "medium-1-baseline.txt",
+      "peak_rss_kib": 16476,
+      "server_cpu_seconds": 1.19,
+      "client_cpu_seconds": 1.71136,
+      "wall_seconds": 2.0191443000001073,
+      "valid": true,
+      "label": "baseline",
+      "workload": "medium",
+      "repetition": 1,
+      "server_command": [
+        "taskset",
+        "-c",
+        "0",
+        "/home/ike/Z/edvin/edvin",
+        "-c",
+        "/tmp/edvin-comparison-d3supbxg/medium-1-baseline/edvin.ccl",
+        "-w",
+        "1"
+      ],
+      "config": "medium-1-baseline.conf",
+      "warmup": {
+        "requests": 32183,
+        "rps": 31787.25,
+        "p50": "1.63ms",
+        "p99": "3.93ms",
+        "socket_errors": 0,
+        "http_errors": 0,
+        "command": [
+          "taskset",
+          "-c",
+          "1",
+          "/usr/bin/wrk",
+          "-t",
+          "1",
+          "-c",
+          "100",
+          "-d",
+          "1s",
+          "--latency",
+          "-s",
+          "/home/ike/Z/edvin/bench/runs/2026-10-11-identical-binary/medium.lua",
+          "http://127.0.0.1:33873"
+        ],
+        "raw_output": "medium-1-baseline-warmup.txt",
+        "peak_rss_kib": 16476,
+        "server_cpu_seconds": 0.59,
+        "client_cpu_seconds": 0.856402,
+        "wall_seconds": 1.0618996059999972,
+        "valid": true
+      }
+    },
+    {
+      "requests": 66629,
+      "rps": 33118.21,
+      "p50": "1.67ms",
+      "p99": "3.93ms",
+      "socket_errors": 0,
+      "http_errors": 0,
+      "command": [
+        "taskset",
+        "-c",
+        "1",
+        "/usr/bin/wrk",
+        "-t",
+        "1",
+        "-c",
+        "100",
+        "-d",
+        "2s",
+        "--latency",
+        "-s",
+        "/home/ike/Z/edvin/bench/runs/2026-10-11-identical-binary/medium.lua",
+        "http://127.0.0.1:54837"
+      ],
+      "raw_output": "medium-1-candidate.txt",
+      "peak_rss_kib": 16388,
+      "server_cpu_seconds": 1.2000000000000002,
+      "client_cpu_seconds": 1.7080489999999995,
+      "wall_seconds": 2.068069764000029,
+      "valid": true,
+      "label": "candidate",
+      "workload": "medium",
+      "repetition": 1,
+      "server_command": [
+        "taskset",
+        "-c",
+        "0",
+        "/home/ike/Z/edvin/edvin",
+        "-c",
+        "/tmp/edvin-comparison-d3supbxg/medium-1-candidate/edvin.ccl",
+        "-w",
+        "1"
+      ],
+      "config": "medium-1-candidate.conf",
+      "warmup": {
+        "requests": 33670,
+        "rps": 33346.11,
+        "p50": "1.60ms",
+        "p99": "3.61ms",
+        "socket_errors": 0,
+        "http_errors": 0,
+        "command": [
+          "taskset",
+          "-c",
+          "1",
+          "/usr/bin/wrk",
+          "-t",
+          "1",
+          "-c",
+          "100",
+          "-d",
+          "1s",
+          "--latency",
+          "-s",
+          "/home/ike/Z/edvin/bench/runs/2026-10-11-identical-binary/medium.lua",
+          "http://127.0.0.1:54837"
+        ],
+        "raw_output": "medium-1-candidate-warmup.txt",
+        "peak_rss_kib": 16388,
+        "server_cpu_seconds": 0.6,
+        "client_cpu_seconds": 0.8588399999999998,
+        "wall_seconds": 1.05973673099993,
+        "valid": true
+      }
+    },
+    {
+      "requests": 66198,
+      "rps": 32926.79,
+      "p50": "1.66ms",
+      "p99": "3.87ms",
+      "socket_errors": 0,
+      "http_errors": 0,
+      "command": [
+        "taskset",
+        "-c",
+        "1",
+        "/usr/bin/wrk",
+        "-t",
+        "1",
+        "-c",
+        "100",
+        "-d",
+        "2s",
+        "--latency",
+        "-s",
+        "/home/ike/Z/edvin/bench/runs/2026-10-11-identical-binary/medium.lua",
+        "http://127.0.0.1:38125"
+      ],
+      "raw_output": "medium-2-candidate.txt",
+      "peak_rss_kib": 16488,
+      "server_cpu_seconds": 1.2000000000000002,
+      "client_cpu_seconds": 1.7189770000000006,
+      "wall_seconds": 2.0202386010000737,
+      "valid": true,
+      "label": "candidate",
+      "workload": "medium",
+      "repetition": 2,
+      "server_command": [
+        "taskset",
+        "-c",
+        "0",
+        "/home/ike/Z/edvin/edvin",
+        "-c",
+        "/tmp/edvin-comparison-d3supbxg/medium-2-candidate/edvin.ccl",
+        "-w",
+        "1"
+      ],
+      "config": "medium-2-candidate.conf",
+      "warmup": {
+        "requests": 33131,
+        "rps": 32754.91,
+        "p50": "1.68ms",
+        "p99": "3.85ms",
+        "socket_errors": 0,
+        "http_errors": 0,
+        "command": [
+          "taskset",
+          "-c",
+          "1",
+          "/usr/bin/wrk",
+          "-t",
+          "1",
+          "-c",
+          "100",
+          "-d",
+          "1s",
+          "--latency",
+          "-s",
+          "/home/ike/Z/edvin/bench/runs/2026-10-11-identical-binary/medium.lua",
+          "http://127.0.0.1:38125"
+        ],
+        "raw_output": "medium-2-candidate-warmup.txt",
+        "peak_rss_kib": 16488,
+        "server_cpu_seconds": 0.6,
+        "client_cpu_seconds": 0.8597639999999993,
+        "wall_seconds": 1.061308107000059,
+        "valid": true
+      }
+    },
+    {
+      "requests": 66958,
+      "rps": 33206.03,
+      "p50": "1.68ms",
+      "p99": "4.00ms",
+      "socket_errors": 0,
+      "http_errors": 0,
+      "command": [
+        "taskset",
+        "-c",
+        "1",
+        "/usr/bin/wrk",
+        "-t",
+        "1",
+        "-c",
+        "100",
+        "-d",
+        "2s",
+        "--latency",
+        "-s",
+        "/home/ike/Z/edvin/bench/runs/2026-10-11-identical-binary/medium.lua",
+        "http://127.0.0.1:54857"
+      ],
+      "raw_output": "medium-2-baseline.txt",
+      "peak_rss_kib": 16452,
+      "server_cpu_seconds": 1.21,
+      "client_cpu_seconds": 1.721392999999999,
+      "wall_seconds": 2.0738397310001346,
+      "valid": true,
+      "label": "baseline",
+      "workload": "medium",
+      "repetition": 2,
+      "server_command": [
+        "taskset",
+        "-c",
+        "0",
+        "/home/ike/Z/edvin/edvin",
+        "-c",
+        "/tmp/edvin-comparison-d3supbxg/medium-2-baseline/edvin.ccl",
+        "-w",
+        "1"
+      ],
+      "config": "medium-2-baseline.conf",
+      "warmup": {
+        "requests": 33526,
+        "rps": 33187.22,
+        "p50": "1.57ms",
+        "p99": "3.63ms",
+        "socket_errors": 0,
+        "http_errors": 0,
+        "command": [
+          "taskset",
+          "-c",
+          "1",
+          "/usr/bin/wrk",
+          "-t",
+          "1",
+          "-c",
+          "100",
+          "-d",
+          "1s",
+          "--latency",
+          "-s",
+          "/home/ike/Z/edvin/bench/runs/2026-10-11-identical-binary/medium.lua",
+          "http://127.0.0.1:54857"
+        ],
+        "raw_output": "medium-2-baseline-warmup.txt",
+        "peak_rss_kib": 16452,
+        "server_cpu_seconds": 0.61,
+        "client_cpu_seconds": 0.868665,
+        "wall_seconds": 1.0611635340001158,
+        "valid": true
+      }
+    }
+  ],
+  "summary": [
+    {
+      "workload": "medium",
+      "median_rps": {
+        "candidate": 33022.5,
+        "baseline": 33087.759999999995
+      },
+      "range_rps": {
+        "candidate": [
+          32926.79,
+          33118.21
+        ],
+        "baseline": [
+          32969.49,
+          33206.03
+        ]
+      },
+      "candidate_delta_percent": -0.19723305536547553
+    }
+  ],
+  "valid": true,
+  "regression_gate_passed": true
+}

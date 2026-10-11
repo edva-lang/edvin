@@ -1,0 +1,482 @@
+[
+  {
+    "scenario": {
+      "name": "Latency (c=1)",
+      "path": "/plaintext",
+      "workers": 1,
+      "c": 1,
+      "t": 1,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 30489.28,
+      "transfer": "3.61MB",
+      "lat_avg": "48.39us",
+      "lat_max": "2.39ms",
+      "p50": "27.00us",
+      "p75": "33.00us",
+      "p90": "45.00us",
+      "p99": "788.00us",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 91473,
+      "peak_rss_mb": 8.64,
+      "final_rss_mb": 8.64
+    },
+    "nginx": {
+      "rps": 27013.81,
+      "transfer": "4.17MB",
+      "lat_avg": "46.21us",
+      "lat_max": "2.63ms",
+      "p50": "32.00us",
+      "p75": "38.00us",
+      "p90": "45.00us",
+      "p99": "449.00us",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 81046,
+      "peak_rss_mb": 16.19,
+      "final_rss_mb": 16.19
+    }
+  },
+  {
+    "scenario": {
+      "name": "Latency (c=10)",
+      "path": "/plaintext",
+      "workers": 1,
+      "c": 10,
+      "t": 2,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 84933.79,
+      "transfer": "10.04MB",
+      "lat_avg": "153.24us",
+      "lat_max": "4.10ms",
+      "p50": "109.00us",
+      "p75": "118.00us",
+      "p90": "136.00us",
+      "p99": "1.73ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 263219,
+      "peak_rss_mb": 13.68,
+      "final_rss_mb": 13.68
+    },
+    "nginx": {
+      "rps": 84204.81,
+      "transfer": "13.01MB",
+      "lat_avg": "158.42us",
+      "lat_max": "7.25ms",
+      "p50": "113.00us",
+      "p75": "133.00us",
+      "p90": "157.00us",
+      "p99": "1.67ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 261019,
+      "peak_rss_mb": 16.2,
+      "final_rss_mb": 16.2
+    }
+  },
+  {
+    "scenario": {
+      "name": "Plaintext (1w, c=100)",
+      "path": "/plaintext",
+      "workers": 1,
+      "c": 100,
+      "t": 4,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 86949.13,
+      "transfer": "10.28MB",
+      "lat_avg": "1.14ms",
+      "lat_max": "19.75ms",
+      "p50": "1.03ms",
+      "p75": "1.09ms",
+      "p90": "1.49ms",
+      "p99": "3.42ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 261461,
+      "peak_rss_mb": 30.09,
+      "final_rss_mb": 30.09
+    },
+    "nginx": {
+      "rps": 75128.13,
+      "transfer": "11.61MB",
+      "lat_avg": "1.34ms",
+      "lat_max": "7.53ms",
+      "p50": "1.23ms",
+      "p75": "1.32ms",
+      "p90": "1.67ms",
+      "p99": "3.44ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 225851,
+      "peak_rss_mb": 16.25,
+      "final_rss_mb": 16.25
+    }
+  },
+  {
+    "scenario": {
+      "name": "Plaintext (2w, c=100)",
+      "path": "/plaintext",
+      "workers": 2,
+      "c": 100,
+      "t": 4,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 81996.98,
+      "transfer": "9.70MB",
+      "lat_avg": "1.22ms",
+      "lat_max": "11.23ms",
+      "p50": "1.09ms",
+      "p75": "1.17ms",
+      "p90": "1.57ms",
+      "p99": "3.45ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 247000,
+      "peak_rss_mb": 31.75,
+      "final_rss_mb": 31.75
+    },
+    "nginx": {
+      "rps": 120817.5,
+      "transfer": "18.67MB",
+      "lat_avg": "0.88ms",
+      "lat_max": "10.45ms",
+      "p50": "747.00us",
+      "p75": "0.96ms",
+      "p90": "1.61ms",
+      "p99": "3.68ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 363565,
+      "peak_rss_mb": 23.65,
+      "final_rss_mb": 23.65
+    }
+  },
+  {
+    "scenario": {
+      "name": "Plaintext (4w, c=100)",
+      "path": "/plaintext",
+      "workers": 4,
+      "c": 100,
+      "t": 4,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 77896.74,
+      "transfer": "9.21MB",
+      "lat_avg": "1.29ms",
+      "lat_max": "10.73ms",
+      "p50": "1.17ms",
+      "p75": "1.25ms",
+      "p90": "1.67ms",
+      "p99": "3.56ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 234257,
+      "peak_rss_mb": 32.26,
+      "final_rss_mb": 32.26
+    },
+    "nginx": {
+      "rps": 118288.88,
+      "transfer": "18.28MB",
+      "lat_avg": "1.00ms",
+      "lat_max": "12.22ms",
+      "p50": "587.00us",
+      "p75": "1.43ms",
+      "p90": "2.44ms",
+      "p99": "4.90ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 357136,
+      "peak_rss_mb": 38.91,
+      "final_rss_mb": 38.91
+    }
+  },
+  {
+    "scenario": {
+      "name": "JSON (1w, c=100)",
+      "path": "/json",
+      "workers": 1,
+      "c": 100,
+      "t": 4,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 85353.65,
+      "transfer": "11.72MB",
+      "lat_avg": "1.17ms",
+      "lat_max": "19.73ms",
+      "p50": "1.03ms",
+      "p75": "1.12ms",
+      "p90": "1.56ms",
+      "p99": "3.33ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 256574,
+      "peak_rss_mb": 26.46,
+      "final_rss_mb": 26.46
+    },
+    "nginx": {
+      "rps": 68865.62,
+      "transfer": "11.95MB",
+      "lat_avg": "1.48ms",
+      "lat_max": "10.04ms",
+      "p50": "1.27ms",
+      "p75": "1.48ms",
+      "p90": "2.06ms",
+      "p99": "4.40ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 207134,
+      "peak_rss_mb": 16.31,
+      "final_rss_mb": 16.31
+    }
+  },
+  {
+    "scenario": {
+      "name": "JSON (2w, c=100)",
+      "path": "/json",
+      "workers": 2,
+      "c": 100,
+      "t": 4,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 69394.74,
+      "transfer": "9.53MB",
+      "lat_avg": "1.46ms",
+      "lat_max": "17.70ms",
+      "p50": "1.12ms",
+      "p75": "1.55ms",
+      "p90": "2.40ms",
+      "p99": "5.06ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 215108,
+      "peak_rss_mb": 31.42,
+      "final_rss_mb": 31.42
+    },
+    "nginx": {
+      "rps": 115968.03,
+      "transfer": "20.13MB",
+      "lat_avg": "0.90ms",
+      "lat_max": "9.76ms",
+      "p50": "732.00us",
+      "p75": "0.94ms",
+      "p90": "1.65ms",
+      "p99": "3.52ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 348825,
+      "peak_rss_mb": 23.59,
+      "final_rss_mb": 23.59
+    }
+  },
+  {
+    "scenario": {
+      "name": "JSON (4w, c=100)",
+      "path": "/json",
+      "workers": 4,
+      "c": 100,
+      "t": 4,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 78349.43,
+      "transfer": "10.76MB",
+      "lat_avg": "1.26ms",
+      "lat_max": "10.68ms",
+      "p50": "1.15ms",
+      "p75": "1.23ms",
+      "p90": "1.65ms",
+      "p99": "3.63ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 242895,
+      "peak_rss_mb": 29.42,
+      "final_rss_mb": 29.42
+    },
+    "nginx": {
+      "rps": 117507.23,
+      "transfer": "20.40MB",
+      "lat_avg": "1.07ms",
+      "lat_max": "15.42ms",
+      "p50": "641.00us",
+      "p75": "1.48ms",
+      "p90": "2.61ms",
+      "p99": "6.05ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 354291,
+      "peak_rss_mb": 39.05,
+      "final_rss_mb": 39.05
+    }
+  },
+  {
+    "scenario": {
+      "name": "Static index.html (225B, 4w)",
+      "path": "/index.html",
+      "workers": 4,
+      "c": 100,
+      "t": 4,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 46548.47,
+      "transfer": "19.62MB",
+      "lat_avg": "2.15ms",
+      "lat_max": "16.95ms",
+      "p50": "1.98ms",
+      "p75": "2.10ms",
+      "p90": "2.67ms",
+      "p99": "5.18ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 139957,
+      "peak_rss_mb": 30.34,
+      "final_rss_mb": 30.34
+    },
+    "nginx": {
+      "rps": 66665.21,
+      "transfer": "29.37MB",
+      "lat_avg": "1.76ms",
+      "lat_max": "14.72ms",
+      "p50": "1.35ms",
+      "p75": "2.68ms",
+      "p90": "3.91ms",
+      "p99": "7.64ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 200873,
+      "peak_rss_mb": 39.75,
+      "final_rss_mb": 39.75
+    }
+  },
+  {
+    "scenario": {
+      "name": "Static small.txt (1KB, 4w)",
+      "path": "/small.txt",
+      "workers": 4,
+      "c": 100,
+      "t": 4,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 45210.65,
+      "transfer": "53.64MB",
+      "lat_avg": "2.20ms",
+      "lat_max": "16.35ms",
+      "p50": "2.05ms",
+      "p75": "2.15ms",
+      "p90": "2.73ms",
+      "p99": "4.28ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 135918,
+      "peak_rss_mb": 26.62,
+      "final_rss_mb": 26.62
+    },
+    "nginx": {
+      "rps": 68936.93,
+      "transfer": "83.10MB",
+      "lat_avg": "1.53ms",
+      "lat_max": "13.10ms",
+      "p50": "1.29ms",
+      "p75": "2.09ms",
+      "p90": "3.00ms",
+      "p99": "5.78ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 207663,
+      "peak_rss_mb": 39.11,
+      "final_rss_mb": 39.11
+    }
+  },
+  {
+    "scenario": {
+      "name": "Static medium.txt (64KB, 4w)",
+      "path": "/medium.txt",
+      "workers": 4,
+      "c": 100,
+      "t": 4,
+      "d": 3
+    },
+    "edvin": {
+      "rps": 23894.06,
+      "transfer": "1.46GB",
+      "lat_avg": "4.05ms",
+      "lat_max": "26.25ms",
+      "p50": "3.95ms",
+      "p75": "4.22ms",
+      "p90": "4.99ms",
+      "p99": "7.05ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 74065,
+      "peak_rss_mb": 26.04,
+      "final_rss_mb": 26.04
+    },
+    "nginx": {
+      "rps": 39225.65,
+      "transfer": "2.40GB",
+      "lat_avg": "3.29ms",
+      "lat_max": "51.78ms",
+      "p50": "1.96ms",
+      "p75": "3.12ms",
+      "p90": "4.81ms",
+      "p99": "36.77ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 119007,
+      "peak_rss_mb": 39.82,
+      "final_rss_mb": 39.82
+    }
+  },
+  {
+    "scenario": {
+      "name": "Soak Plaintext 30s (4w)",
+      "path": "/plaintext",
+      "workers": 4,
+      "c": 100,
+      "t": 4,
+      "d": 30
+    },
+    "edvin": {
+      "rps": 76449.75,
+      "transfer": "9.04MB",
+      "lat_avg": "1.33ms",
+      "lat_max": "11.18ms",
+      "p50": "1.16ms",
+      "p75": "1.28ms",
+      "p90": "1.81ms",
+      "p99": "4.08ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 2295216,
+      "peak_rss_mb": 57.27,
+      "final_rss_mb": 57.27
+    },
+    "nginx": {
+      "rps": 113288.79,
+      "transfer": "17.50MB",
+      "lat_avg": "0.99ms",
+      "lat_max": "13.40ms",
+      "p50": "0.86ms",
+      "p75": "1.24ms",
+      "p90": "2.15ms",
+      "p99": "4.57ms",
+      "errors": "0",
+      "has_errors": false,
+      "requests": 3404461,
+      "peak_rss_mb": 38.76,
+      "final_rss_mb": 38.76
+    }
+  }
+]

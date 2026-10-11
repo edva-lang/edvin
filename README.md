@@ -167,44 +167,19 @@ server {
 
 ## Performance & Benchmarks
 
-Run the integrated Nushell benchmark driver:
+Run repeated, alternating warm-cache comparisons against nginx:
 
 ```bash
-nu bench/bench.nu
+python3 bench/nginx_comparison.py --duration 10 --repeats 4 --output bench/runs/current
+python3 bench/generate_report.py bench/runs/current/results.json
 ```
 
-Run a validated request/churn check against an isolated server:
+Compare against a saved Edvin binary with `--baseline-bin /path/to/edvin-baseline`.
+Use `--max-regression-percent 10` to fail when any workload's median throughput
+falls more than 10% below that baseline. Results include binary hashes, host and
+toolchain details, exact configurations, raw output, error counts, CPU use, and RSS.
 
-```bash
-python3 bench/run.py -- --requests 20000 --per-connection 1
-python3 bench/run.py -- --warmup 3 --duration 30
-```
-
-Use `wrk` for throughput measurements:
-
-```bash
-python3 bench/run.py --wrk --keep-alive-requests 100000 -- -t2 -c100 -d10s --latency
-```
-
-To run the automated side-by-side benchmark comparison against Nginx:
-
-```bash
-python3 bench/nginx_comparison.py --duration 10
-```
-
-### Benchmark Summary (vs. Nginx 1.30.5)
-
-Direct HTTP/1.1 loopback benchmarks conducted on Linux 6.18 (x86_64, Intel Core i5-5350U @ 1.80GHz, 2 cores / 4 threads) with matching configurations (access logging disabled, 100k keepalive limit, identical response payloads):
-
-| Workload | Concurrency | Workers | Edvin 0.1.0 | Nginx 1.30.5 | Delta |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **Plaintext (latency)** | 1 | 1 | **30,946 req/s** (27 µs p50) | 28,382 req/s (31 µs p50) | **+9.0%** (lower latency) |
-| **Plaintext** | 100 | 1 | **106,752 req/s** (826 µs p50) | 75,934 req/s (1.25 ms p50) | **+40.6%** |
-| **Plaintext (peak)** | 100 | 2 | **146,966 req/s** (511 µs p50) | 116,936 req/s (745 µs p50) | **+25.7%** |
-| **JSON** | 100 | 2 | **145,922 req/s** (506 µs p50) | 116,358 req/s (801 µs p50) | **+25.4%** |
-| **Static index.html (225B)** | 100 | 4 | **89,741 req/s** (0.94 ms p50) | 72,308 req/s (1.24 ms p50) | **+24.1%** |
-| **Static small.txt (1KB)** | 100 | 4 | **84,367 req/s** (0.99 ms p50) | 65,673 req/s (1.30 ms p50) | **+28.5%** |
-| **Static medium.txt (64KB)** | 100 | 4 | **40,246 req/s** (1.67 ms p50, 6.7ms p99) | 40,259 req/s (1.82 ms p50, 34.5ms p99) | Parity (5.1x lower p99 latency via kernel `sendfile`) |
-| **Sustained Soak (30s)** | 100 | 4 | **141,378 req/s** (4.24M reqs, 0 err) | 127,397 req/s (3.82M reqs, 0 err) | **+11.0%** |
-
-See [PERFORMANCE_PLAN.md](PERFORMANCE_PLAN.md) for full implementation details and [bench/RESULTS.md](bench/RESULTS.md) for detailed latency percentiles, error rates, and analysis.
+See [bench/README.md](bench/README.md) for validation checks, limitations, and
+CPU allocation options, and [bench/BACKLOG.md](bench/BACKLOG.md) for remaining
+performance work. [Historical results](bench/RESULTS.md) are not measurements of
+the current revision.
