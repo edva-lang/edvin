@@ -94,6 +94,11 @@ limits =
         path = /plaintext
         handler = bench::plaintext
         mode = fast
+      greeting =
+        method = GET
+        path = /hello/:name
+        handler = app::greeting
+        mode = fast
 """
         conf_path.write_text(conf_content)
         self.log_file = open(Path(self.td.name) / "server.log", "w")
@@ -533,6 +538,48 @@ class TestTransferIntegration(unittest.TestCase):
                 finally:
                     client.close()
                 self.assertIsNone(server.proc.poll(), f"Server crashed on size {size}")
+        finally:
+            server.stop()
+
+    def test_large_dynamic_bodies_and_pipelining(self):
+        """Dynamic responses above 64 KiB keep exact bodies across keep-alive and pipelining."""
+        server = TransferIntegrationServer(self.fixture_dir.name, workers=1,
+                                           extra_limits="  max_req_line = 262144\n")
+        server.start()
+        try:
+            def read_response(stream):
+                status = stream.readline()
+                self.assertTrue(status.startswith(b"HTTP/1.1 200 OK"), status)
+                length = None
+                while True:
+                    line = stream.readline()
+                    if line in (b"\r\n", b""):
+                        break
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1])
+                self.assertIsNotNone(length, "missing Content-Length")
+                return stream.read(length)
+
+            def greeting(name):
+                return b"Hello, " + name + b"!\n"
+
+            with socket.create_connection(("127.0.0.1", server.port), timeout=10) as sock:
+                stream = sock.makefile("rb")
+                # Sequential keep-alive requests with sizes straddling 64 KiB.
+                for size in (4000, 65000, 65536, 70000, 200000):
+                    name = b"a" * size
+                    sock.sendall(b"GET /hello/" + name + b" HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    self.assertEqual(read_response(stream), greeting(name), f"dynamic body {size}")
+                # One write containing large dynamic and static requests in order.
+                batch_names = [b"b" * 70000, b"c" * 3000, b"d" * 131072]
+                payload = b"".join(b"GET /hello/" + n + b" HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                                   for n in batch_names)
+                payload += b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                sock.sendall(payload)
+                for name in batch_names:
+                    self.assertEqual(read_response(stream), greeting(name), f"pipelined {len(name)}")
+                self.assertEqual(read_response(stream), b"Hello, World!\n", "pipelined plaintext")
+            self.assertIsNone(server.proc.poll(), "Server crashed during dynamic bodies")
         finally:
             server.stop()
 
