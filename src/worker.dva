@@ -103,7 +103,7 @@ worker_new = wid, cpuid, cfg, reg =>
                   router::bind_handlers(s.router, reg)
                tbl = conn::table_new(10000)
                jobs = Jobs()
-               32 @ _ => jobs += Job(0)
+               32 @ jobs += Job(0)
                w = (
                   worker_id = wid,
                   cpu_id = cpuid,
@@ -382,7 +382,7 @@ dispatch_request = w, c, head =>
                      c.file_fd = fp.fd
                      c.file_offset = fp.offset
                      c.file_remaining = fp.len
-                  | _ =>
+                  |
                      c.file_fd = -1
                      c.file_remaining = 0
                serializer::serialize_into(res_static, <+ head +>, c.out_buf)
@@ -470,7 +470,7 @@ handle_accept = w, client_fd =>
          c_res
             | c =>
                submit_recv(w, c)
-            | _ =>
+            |
                libc::close(client_fd)
                w.accept_retry_at = conn::monotonic_sec! + 1
    submit_accept(w)
@@ -550,12 +550,12 @@ transmit_file_chunk = w, c =>
          --|
    bytes_sent' = 0
    err' = <->
-   0..4 @ _ =>
+   0..4 @
       c.file_remaining !> 0 | -->
       bytes_sent' !< 262144 | -->
       to_send = c.file_remaining > 262144 | 262144 | c.file_remaining
       c.off_box.val = c.file_offset
-      sent = sendfile(c.fd, c.file_fd, Addr(c.off_box), to_send)
+      sent = sendfile(c.fd, c.file_fd, &c.off_box, to_send)
       sent !> 0
          |
             sent == 0

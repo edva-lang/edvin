@@ -28,10 +28,10 @@ child_signal = sig => --|
 install_signals: () => ()
 install_signals = !=>
    libc::signal(13, Addr(1))
-   stop_ptr = @[Addr(stop_signal) Addr]
+   stop_ptr = @[&stop_signal Addr]
    libc::signal(2, stop_ptr)
    libc::signal(15, stop_ptr)
-   child_ptr = @[Addr(child_signal) Addr]
+   child_ptr = @[&child_signal Addr]
    libc::signal(17, child_ptr)
    --|
 
@@ -195,7 +195,7 @@ run = cfg, reg, count =>
    children = Children()
    owner = getpid!
    failed' = <->
-   count @ _ =>
+   count @
       stopping | (failed' = <+>; -->)
       fds = {8}
       worker::socketpair(1, 1 .|. 524288, 0, &fds) != 0 | (failed' = <+>; -->)

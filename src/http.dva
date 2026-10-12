@@ -175,8 +175,7 @@ get_header = rb, spans, name =>
 
 has_header: ring_buf::RingBuf, HeaderSpans, String => <>
 has_header = rb, spans, name =>
-   val_opt = get_header(rb, spans, name)
-   val_opt | _ => <+> | <->
+   <>(get_header(rb, spans, name))
 
 // Response helper constructors
 new_header: String, String => Header

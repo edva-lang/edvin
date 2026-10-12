@@ -110,7 +110,7 @@ create_listener = ip_str, port, backlog =>
             sin_zero = 0
          ))
 
-         bind_res = cabi::c_int(libc::bind(sock, Addr(addr), 16))
+         bind_res = cabi::c_int(libc::bind(sock, &addr, 16))
          bind_res < 0
             |
                libc::close(sock)

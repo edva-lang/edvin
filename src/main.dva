@@ -47,14 +47,14 @@ Options:
 raise_nofile_limit: () => ()
 raise_nofile_limit = !=>
    rlim = (cur = 0, max = 0)
-   rc = libc::getrlimit(7, Addr(rlim))
+   rc = libc::getrlimit(7, &rlim)
    rc == 0
       |
          rlim.cur < 65536 && rlim.max > rlim.cur
             |
                new_cur = rlim.max < 65536 | rlim.max | 65536
                new_rlim = (cur = new_cur, max = rlim.max)
-               libc::setrlimit(7, Addr(new_rlim))
+               libc::setrlimit(7, &new_rlim)
    --|
 
 read_file_all: String => < String | String >

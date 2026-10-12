@@ -84,13 +84,11 @@ get_blocking = reg, name =>
 
 has_fast: Registry, String => <>
 has_fast = reg, name =>
-   opt = get_fast(reg, name)
-   opt | _ => <+> | <->
+   <>(get_fast(reg, name))
 
 has_blocking: Registry, String => <>
 has_blocking = reg, name =>
-   opt = get_blocking(reg, name)
-   opt | _ => <+> | <->
+   <>(get_blocking(reg, name))
 
 has_handler: Registry, String => <>
 has_handler = reg, name =>

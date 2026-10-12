@@ -39,7 +39,7 @@ client_connect = port =>
       sin_addr = i32(ip_addr),
       sin_zero = 0
    ))
-   rc = libc::connect(fd, Addr(addr), 16)
+   rc = libc::connect(fd, &addr, 16)
    assert(rc == 0, "client connected to server")
    fd
 
@@ -99,7 +99,7 @@ main = !=>
    c2 = client_connect(test_port)
 
    // Step server to accept both incoming connections
-   0..10 @ _ =>
+   0..10 @
       server::server_active_conns(srv) == 2 | -->
       server::server_poll(srv)
    assert(server::server_active_conns(srv) == 2, "both connections accepted across workers")
@@ -107,7 +107,7 @@ main = !=>
    // 2. Client 1 sends request
    req1 = "GET /hello/alice HTTP/1.1\r\nHost: example.test\r\n\r\n"
    client_send_str(c1, req1)
-   0..5 @ _ => server::server_poll(srv)
+   0..5 @ server::server_poll(srv)
    res1 = client_read_str(c1)
    assert(str_starts_with(res1, "HTTP/1.1 200 OK\r\n"), "c1 200 OK")
    assert(str_ends_with(res1, "\r\n\r\nHello, alice!"), "c1 body matches")
@@ -115,7 +115,7 @@ main = !=>
    // 3. Client 2 sends request
    req2 = "GET /hello/bob HTTP/1.1\r\nHost: example.test\r\n\r\n"
    client_send_str(c2, req2)
-   0..5 @ _ => server::server_poll(srv)
+   0..5 @ server::server_poll(srv)
    res2 = client_read_str(c2)
    assert(str_starts_with(res2, "HTTP/1.1 200 OK\r\n"), "c2 200 OK")
    assert(str_ends_with(res2, "\r\n\r\nHello, bob!"), "c2 body matches")

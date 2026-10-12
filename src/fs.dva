@@ -497,13 +497,13 @@ serve_static_file_cached = cache, root_fd, req_path, head, in_buf =>
                                     | err =>
                                        libc::close(sub_fd)
                                        http::response_error(500, err)
-                              | _ => http::response_error(404, "Not Found")
+                              | http::response_error(404, "Not Found")
                         |
                            serve_opened_file_cached(cache, root_fd, fd, target_path', meta, head, in_buf)
                   | err =>
                      libc::close(fd)
                      http::response_error(500, err)
-            | _ => http::response_error(404, "Not Found")
+            | http::response_error(404, "Not Found")
       | err => http::response_error(400, "Bad Request: " + err)
 
 serve_opened_file: Int, String, FileMeta, http::RequestHead, ring_buf::RingBuf => http::Response

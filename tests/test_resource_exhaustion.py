@@ -211,7 +211,7 @@ int setsockopt(int fd, int level, int name, const void *value, socklen_t length)
                 "EDVIN_FAILURE_MARKER": str(marker), **faults}
 
     def test_connection_arena_failure_rejects_and_recovers(self):
-        self.assert_connection_failure_recovers(EDVIN_FAIL_CALLOC="131104")
+        self.assert_connection_failure_recovers(EDVIN_FAIL_CALLOC="131632")
 
     def test_socket_option_allocation_failure_rejects_and_recovers(self):
         self.assert_connection_failure_recovers(EDVIN_FAIL_MALLOC="4")

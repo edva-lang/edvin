@@ -42,7 +42,7 @@ client_connect = port =>
       sin_addr = i32(ip_addr),
       sin_zero = 0
    ))
-   rc = libc::connect(fd, Addr(addr), 16)
+   rc = libc::connect(fd, &addr, 16)
    assert(rc == 0, "connected to server")
    fd
 
@@ -101,17 +101,17 @@ main = !=>
 
    // 1. Test dynamic route /hello/Tester
    c1 = client_connect(test_port)
-   0..5 @ _ => server::server_poll(srv)
+   0..5 @ server::server_poll(srv)
 
    client_send(c1, "GET /hello/Tester HTTP/1.1\r\nHost: localhost\r\n\r\n")
-   0..5 @ _ => server::server_poll(srv)
+   0..5 @ server::server_poll(srv)
    res1 = client_recv(c1)
    assert(str_starts_with(res1, "HTTP/1.1 200 OK\r\n"), "c1 200 OK")
    assert(str_contains(res1, "Hello, Tester!\n"), "c1 greeting body")
 
    // 2. Test keep-alive pipelined request on same connection
    client_send(c1, "GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n")
-   0..5 @ _ => server::server_poll(srv)
+   0..5 @ server::server_poll(srv)
    res2 = client_recv(c1)
    assert(str_starts_with(res2, "HTTP/1.1 200 OK\r\n"), "c1 pipelined 200 OK")
    assert(str_contains(res2, "Hello, World!\n"), "c1 plaintext body")
@@ -119,10 +119,10 @@ main = !=>
 
    // 3. Test static file serving /index.html
    c2 = client_connect(test_port)
-   0..5 @ _ => server::server_poll(srv)
+   0..5 @ server::server_poll(srv)
 
    client_send(c2, "GET /index.html HTTP/1.1\r\nHost: localhost\r\n\r\n")
-   0..5 @ _ => server::server_poll(srv)
+   0..5 @ server::server_poll(srv)
    res3 = client_recv(c2)
    assert(str_starts_with(res3, "HTTP/1.1 200 OK\r\n"), "c2 static file 200 OK")
    assert(str_contains(res3, "Content-Type: text/html"), "c2 html content-type")
@@ -131,10 +131,10 @@ main = !=>
 
    // 4. Test 404 Not Found
    c3 = client_connect(test_port)
-   0..5 @ _ => server::server_poll(srv)
+   0..5 @ server::server_poll(srv)
 
    client_send(c3, "GET /nonexistent.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
-   0..5 @ _ => server::server_poll(srv)
+   0..5 @ server::server_poll(srv)
    res4 = client_recv(c3)
    assert(str_starts_with(res4, "HTTP/1.1 404 Not Found\r\n"), "c3 404 Not Found")
    libc::close(c3)

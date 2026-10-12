@@ -59,7 +59,7 @@ main = !=>
    assert(ring_buf::match_case_insensitive(rb, 10, "ABCDEFGHIJklmnopqrst"), "match wrap CI")
 
    // 5. Read byte by byte until empty
-   0..30 @ _ =>
+   0..30 @
       b = ring_buf::read_byte(rb)
       assert(<>(b), "read byte ok")
 

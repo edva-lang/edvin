@@ -80,7 +80,7 @@ main = !=>
    assert(first.content_type == "text/plain; charset=utf-8", "eviction preserves prior response")
    fs::response_meta_cached(cache, 11, "page.html", meta)
    assert(cache.misses == 4, "document roots have separate keys")
-   scratch = calloc(1, 131104)
+   scratch = calloc(1, 131632)
    dva_arena_init(scratch, 65536)
    previous = dva_arena_set_current(scratch)
    path_builder = {32}

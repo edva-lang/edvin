@@ -79,7 +79,7 @@ main = !=>
    assert(tbl.active_count == 0, "all registrations removed")
 
    // Churn far beyond capacity without timeout pruning or array growth.
-   20000 @ _ =>
+   20000 @
       c = conn::table_add(tbl, -1, 128, limits)!!
       cid = c.conn_id
       conn::table_begin_io(tbl, c)

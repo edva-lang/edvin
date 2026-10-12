@@ -107,7 +107,7 @@ monotonic_sec = !=>
 
 conn_new: Int, Int, Int, parser::ParserLimits => < Connection | String >
 conn_new = fd, cid, in_cap, limits =>
-   arena_mem = calloc(1, 131104)
+   arena_mem = calloc(1, 131632)
    arena_mem == sys::addr_null | --| <- "Connection arena allocation failed" +>
    // The runtime rejects individual allocations larger than a chunk. Reserve
    // a lazy virtual chunk large enough for bounded body/response builders.

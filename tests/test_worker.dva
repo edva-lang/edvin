@@ -75,7 +75,7 @@ client_connect = port =>
       sin_addr = i32(ip_addr),
       sin_zero = 0
    ))
-   rc = libc::connect(fd, Addr(addr), 16)
+   rc = libc::connect(fd, &addr, 16)
    assert(rc == 0, "client connected to server")
    fd
 
@@ -152,7 +152,7 @@ main = !=>
    // Fill the SQ beside the pending accept. Reserving another SQE must flush
    // it without overwriting existing operations; every NOP must complete.
    nops = uring::sq_space(w.ring)
-   nops @ _ => assert(uring::prep_nop(w.ring, 0), "NOP queued")
+   nops @ assert(uring::prep_nop(w.ring, 0), "NOP queued")
    assert(uring::sq_space(w.ring) == 0, "submission queue is full")
    assert(worker::reserve_sqe(w), "full queue flush frees space")
    completed' = 0
@@ -181,7 +181,7 @@ main = !=>
    // Exercise the same recovery entry point used after EBUSY, with real CQEs.
    assert(worker::submit_after_error(w, 0, 8, worker::EBUSY) !< 0, "busy recovery succeeds")
    assert(w.cqe_tail > w.cqe_head, "busy recovery buffered real completions")
-   0..100 @ _ =>
+   0..100 @
       worker::flush_completion_overflow(w)
       worker::buffer_ready_completions(w)
       w.cqe_tail - w.cqe_head == overflow_nops | -->
@@ -267,7 +267,7 @@ main = !=>
 
    // Large decoded bodies and IPC responses cross both ring and builder limits.
    large_builder = {200000}
-   200000 @ _ => large_builder += 'a'
+   200000 @ large_builder += 'a'
    large = +large_builder
    client_send_str(cfd, "POST /submit HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n" + large)
    reply = {201024}
@@ -304,7 +304,7 @@ main = !=>
    w.conns.max_conns = 2
 
    // Client EOF must decrement the count without needing timeout pruning.
-   32 @ _ =>
+   32 @
       client = client_connect(test_port)
       worker::worker_step(w, 1)
       assert(w.conns.active_count == 1, "churn connection accepted")
