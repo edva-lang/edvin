@@ -156,7 +156,7 @@ main = !=>
    parser::step(pc, rc)
    parser::step(pc, rc)
    malformed = parser::step(pc, rc)
-   assert(malformed [Error _], "junk chunk delimiter rejected")
+   assert(malformed [Error], "junk chunk delimiter rejected")
 
    // 6. Request line limit rejection (414)
    lim6 = (20, 1024, 10, 1024)

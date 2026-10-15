@@ -136,11 +136,11 @@ is_shape_ambiguous = s1, s2 =>
          [Lit l1]
             seg2
                [Lit l2] (l1 != l2 |->)
-               [Param _] --| <->
-         [Param _]
+               [Param] --| <->
+         [Param]
             seg2
-               [Lit _] --| <->
-               [Param _] --^
+               [Lit] --| <->
+               [Param] --^
    <+>
 
 method_eq: http::Method, http::Method => <>
