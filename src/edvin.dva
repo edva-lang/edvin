@@ -1,19 +1,306 @@
-// src/edvin.dva - Public entry point for Edvin web server package.
+// src/edvin.dva - Unified public entry point and Web Framework API for Edvin.
 
+#use libc
+#use str
+#use json
+#use "type"
+#use "cabi"
 #use "ring_buf"
 #use "http"
 #use "parser"
 #use "serializer"
 #use "router"
 #use "handler"
+#use "middleware"
+#use "html"
+#use "pug"
 #use "config"
 #use "net"
 #use "conn"
 #use "worker"
 #use "fs"
 #use "server"
+#use "process_workers"
 
 #public
 
+#type RequestContext: handler::RequestContext
+#type OwnedRequest: handler::OwnedRequest
+#type Response: http::Response
+#type HttpError: http::HttpError
+#type Method: http::Method
+#type RouteParams: http::RouteParams
+#type AppHandler: handler::AppHandler
+#type Middleware: middleware::Middleware
+#type FastHandler: handler::FastHandler
+#type BlockingHandler: handler::BlockingHandler
+
+#type App: (
+   address: String,
+   port: Int,
+   limits: config::ServerLimits,
+   root: String,
+   router: router::Router,
+   registry: handler::Registry
+)
+
 version: () => String
 version = !=> "0.1.0"
+
+// --- Programmatic App Builder & Lifecycle ---
+
+app: String, Int => App
+app = address, port =>
+   (
+      address = address,
+      port = port,
+      limits = config::default_limits!,
+      root = "",
+      router = router::router_new!,
+      registry = handler::registry_new!
+   )
+
+add_app_route: App, http::Method, String, (handler::RequestContext => < http::Response | http::HttpError >) => App
+add_app_route = a, method, pattern, h =>
+   idx = ?a.router.routes
+   rname = "route_" + str::from_int(idx)
+   hname = "app::" + rname
+   handler::register_app(a.registry, hname, h)
+   router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Fast))
+   a
+
+add_app_route_spec: #! T: Type, App, Method, String, T => App
+add_app_route_spec = a, method, pattern, spec =>
+   T
+      [type::is_record]
+         mw' = middleware::identity
+         h' = middleware::noop_handler
+         0..?T @ i =>
+            i + 1 < ?T
+               | mw' = middleware::compose(mw', spec.(i))
+               | h' = mw'(spec.(i))
+         add_app_route(a, method, pattern, h')
+      | add_app_route(a, method, pattern, spec)
+
+get: #! T: Type, App, String, T => App
+get = a, pattern, spec =>
+   add_app_route_spec(a, http::Method(Get), pattern, spec)
+
+post: #! T: Type, App, String, T => App
+post = a, pattern, spec =>
+   add_app_route_spec(a, http::Method(Post), pattern, spec)
+
+put: #! T: Type, App, String, T => App
+put = a, pattern, spec =>
+   add_app_route_spec(a, http::Method(Put), pattern, spec)
+
+delete: #! T: Type, App, String, T => App
+delete = a, pattern, spec =>
+   add_app_route_spec(a, http::Method(Delete), pattern, spec)
+
+patch: #! T: Type, App, String, T => App
+patch = a, pattern, spec =>
+   add_app_route_spec(a, http::Method(Patch), pattern, spec)
+
+add_blocking_route: App, http::Method, String, (handler::OwnedRequest => http::Response) => App
+add_blocking_route = a, method, pattern, h =>
+   idx = ?a.router.routes
+   rname = "route_" + str::from_int(idx)
+   hname = "blocking::" + rname
+   handler::register_blocking(a.registry, hname, h)
+   router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Blocking))
+   a
+
+get_blocking: App, String, (handler::OwnedRequest => http::Response) => App
+get_blocking = a, pattern, h =>
+   add_blocking_route(a, http::Method(Get), pattern, h)
+
+post_blocking: App, String, (handler::OwnedRequest => http::Response) => App
+post_blocking = a, pattern, h =>
+   add_blocking_route(a, http::Method(Post), pattern, h)
+
+static_dir: App, String => App
+static_dir = a, dir =>
+   a.root = dir
+   a
+
+build_config: App => config::Config
+build_config = a =>
+   router::bind_handlers(a.router, a.registry)
+   rfd' = -1
+   a.root != ""
+      |
+         opened = cabi::c_int(libc::open(a.root, 0x10000 .|. 0x80000))
+         opened !< 0 | rfd' = opened
+   sites = config::Sites()
+   sites += ("*", a.root, a.router, rfd')
+   (
+      listen = (a.address, a.port),
+      limits = a.limits,
+      sites = sites
+   )
+
+to_server: App, Int => < server::Server | String >
+to_server = a, num_workers =>
+   cfg = build_config(a)
+   server::server_new(cfg, a.registry, num_workers)
+
+serve: App, Int => Int
+serve = a, num_workers =>
+   cfg = build_config(a)
+   rc = process_workers::run(cfg, a.registry, num_workers)
+   rc != 0 | libc::exit(rc)
+   rc
+
+// --- Request Extractors ---
+
+param_opt: handler::RequestContext, String => < String | >
+param_opt = ctx, name => handler::param_opt(ctx, name)
+
+param: handler::RequestContext, String => < String | http::HttpError >
+param = ctx, name => handler::param(ctx, name)
+
+param_int: handler::RequestContext, String => < Int | http::HttpError >
+param_int = ctx, name => handler::param_int(ctx, name)
+
+query_params: handler::RequestContext => < http::RouteParams | http::HttpError >
+query_params = ctx => handler::query_params(ctx)
+
+query_opt: handler::RequestContext, String => < String | >
+query_opt = ctx, name => handler::query_opt(ctx, name)
+
+query: handler::RequestContext, String => < String | http::HttpError >
+query = ctx, name => handler::query(ctx, name)
+
+query_int: handler::RequestContext, String => < Int | http::HttpError >
+query_int = ctx, name => handler::query_int(ctx, name)
+
+header_opt: handler::RequestContext, String => < String | >
+header_opt = ctx, name => handler::header_opt(ctx, name)
+
+header: handler::RequestContext, String => < String | http::HttpError >
+header = ctx, name => handler::header(ctx, name)
+
+bearer_token: handler::RequestContext => < String | http::HttpError >
+bearer_token = ctx => handler::bearer_token(ctx)
+
+cookie_opt: handler::RequestContext, String => < String | >
+cookie_opt = ctx, name => handler::cookie_opt(ctx, name)
+
+cookie: handler::RequestContext, String => < String | http::HttpError >
+cookie = ctx, name => handler::cookie(ctx, name)
+
+json_body: handler::RequestContext => < json::Value | http::HttpError >
+json_body = ctx => handler::json_body(ctx)
+
+json_field: json::Value, String => < json::Value | http::HttpError >
+json_field = val, key => handler::json_field(val, key)
+
+json_str: json::Value, String => < String | http::HttpError >
+json_str = val, key => handler::json_str(val, key)
+
+json_num: json::Value, String => < Float | http::HttpError >
+json_num = val, key => handler::json_num(val, key)
+
+json_int: json::Value, String => < Int | http::HttpError >
+json_int = val, key => handler::json_int(val, key)
+
+json_bool: json::Value, String => < <> | http::HttpError >
+json_bool = val, key => handler::json_bool(val, key)
+
+form_body: handler::RequestContext => < http::RouteParams | http::HttpError >
+form_body = ctx => handler::form_body(ctx)
+
+get_param: http::RouteParams, String => < String | >
+get_param = params, name => http::get_param(params, name)
+
+// --- Response & Error Constructors + Modifiers ---
+
+ok_text: String => http::Response
+ok_text = body => http::ok_text(body)
+
+ok_html: String => http::Response
+ok_html = body => http::ok_html(body)
+
+ok_json: String => http::Response
+ok_json = body => http::ok_json(body)
+
+created_json: String => http::Response
+created_json = body => http::created_json(body)
+
+no_content: () => http::Response
+no_content = !=> http::no_content!
+
+redirect: Int, String => http::Response
+redirect = status, location => http::redirect(status, location)
+
+with_status: http::Response, Int => http::Response
+with_status = res, status => http::with_status(res, status)
+
+with_header: http::Response, String, String => http::Response
+with_header = res, name, value => http::with_header(res, name, value)
+
+with_cookie: http::Response, String, String, String => http::Response
+with_cookie = res, name, value, attrs => http::with_cookie(res, name, value, attrs)
+
+err_bad_request: String => http::HttpError
+err_bad_request = msg => http::err_bad_request(msg)
+
+err_unauthorized: String => http::HttpError
+err_unauthorized = msg => http::err_unauthorized(msg)
+
+err_forbidden: String => http::HttpError
+err_forbidden = msg => http::err_forbidden(msg)
+
+err_not_found: String => http::HttpError
+err_not_found = msg => http::err_not_found(msg)
+
+err_unprocessable: String => http::HttpError
+err_unprocessable = msg => http::err_unprocessable(msg)
+
+err_internal: String => http::HttpError
+err_internal = msg => http::err_internal(msg)
+
+// --- Composable Middleware ---
+
+with_cors: String => middleware::Middleware
+with_cors = allow_origin => middleware::with_cors(allow_origin)
+
+with_security_headers: (handler::RequestContext => < http::Response | http::HttpError >) => (handler::RequestContext => < http::Response | http::HttpError >)
+with_security_headers = next => middleware::with_security_headers(next)
+
+with_bearer_auth: (String => <>) => middleware::Middleware
+with_bearer_auth = validate => middleware::with_bearer_auth(validate)
+
+// --- HTML Escaping, Document Shell & Pug Templating ---
+
+escape_html: String => String
+escape_html = s => html::escape(s)
+
+html_page: String, String => String
+html_page = title, body_html => html::page(title, body_html)
+
+pug: String => String
+pug = src => pug::render(src)
+
+ok_pug: String => http::Response
+ok_pug = src => http::ok_html(pug::render(src))
+
+pug_with: String, json::Value => String
+pug_with = src, ctx => pug::render_with(src, ctx)
+
+ok_pug_with: String, json::Value => http::Response
+ok_pug_with = src, ctx => http::ok_html(pug::render_with(src, ctx))
+
+pug_json: String, String => < String | http::HttpError >
+pug_json = src, json_ctx => pug::render_json(src, json_ctx)
+
+ok_pug_json: String, String => < http::Response | http::HttpError >
+ok_pug_json = src, json_ctx =>
+   rendered = pug::render_json(src, json_ctx)--!
+   <+ http::ok_html(rendered) ->
+
+wasm_script: String => String
+wasm_script = wasm_url => html::wasm_script(wasm_url)
+
+

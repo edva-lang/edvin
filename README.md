@@ -1,11 +1,12 @@
 # Edvin
 
-Edvin is a high-performance, asynchronous HTTP/1.1 web server implemented natively
-in the [Dva](https://github.com/edva-lang/edva) systems programming language.
+Edvin is a high-performance, asynchronous HTTP/1.1 web server and native web framework
+implemented in the [Edva](https://github.com/edva-lang/edva) systems programming language.
 
 It uses Linux `io_uring` for asynchronous socket operations, `SO_REUSEPORT`
 for distributing connections across listeners, and Linux `openat2` with `RESOLVE_BENEATH` for
-provably sandboxed static file resolution.
+provably sandboxed static file resolution. Applications can use Edvin programmatically as a library
+via `#use @edvin` or run it as a standalone configuration-driven server (`edvin.ccl`).
 
 ## Architecture
 
@@ -22,6 +23,12 @@ provably sandboxed static file resolution.
 - **URL Router & Handler Registry**: Deterministic segment router supporting static paths,
   `:name` route captures with automatic percent-decoding, and pre-registered fast and blocking
   handler callbacks.
+- **Ergonomic Web Framework API (`@edvin` & `@edvin/web`)**: Fluent programmatic route builder (`get`, `post`, `put`,
+  `delete`, `patch`), typed request extractors (`param_int`, `query`, `header`, `bearer_token`,
+  `cookie`, `json_body`, `form_body`) with `--!` error short-circuiting, composable middleware
+  (`with_cors`, `with_security_headers`, `with_bearer_auth`), a built-in **Pug** HTML template engine
+  (`pug`, `ok_pug`, `pug_with`, `pug_json`, `ok_pug_json`), single-pass HTML escaping, and a client-side
+  **WebAssembly DOM / Event / 2D Canvas bridge** (`#use "@edvin/web"` + `wasm_script`).
 - **Sandboxed Static Files**: Static files are resolved relative to opened site directory
   descriptors using `openat2` (`SYS_OPENAT2` 437) with `RESOLVE_BENEATH` and
   `RESOLVE_NO_MAGICLINKS`. Path traversal sequences (`..`), embedded NUL bytes, and escaping
@@ -36,7 +43,47 @@ provably sandboxed static file resolution.
 - **Graceful Lifecycle**: Intercepts `SIGINT` and `SIGTERM` to close listeners, drain and
   close active connections, and release ring and directory descriptor resources.
 
-## Quickstart
+## Web Framework Quickstart (`#use @edvin`)
+
+Create a new Edva package and add `edvin` as a dependency:
+
+```bash
+edva pkg init my_app
+edva pkg add edvin --path ../edvin my_app
+```
+
+Write `my_app/src/main.dva`:
+
+```dva
+#use(import) @edvin
+
+get_user: RequestContext => < Response | HttpError >
+get_user = ctx =>
+   uid = param_int(ctx, "id")--!
+   lang = query_opt(ctx, "lang") |_| "en"
+   body = """
+      {
+         "id": ${uid},
+         "lang": "${lang}"
+      }
+      """
+   <+ ok_json(body) ->
+
+a = app("0.0.0.0", 8080)
+get(a, "/users/:id", (with_security_headers, with_cors("*"), get_user))
+serve(a, 2)
+```
+
+Build and run:
+
+```bash
+edva pkg build my_app
+./my_app/my_app
+```
+
+For full documentation on extractors, JSON/form bodies, responses, cookies, middleware, Pug/HTML templating, and client-side WebAssembly frontends (`@edvin/web` + `wasm_script`), see the [Web Application Development Guide](WEBAPP_DEVELOPMENT.md).
+
+## Standalone Server Quickstart
 
 ### Build
 

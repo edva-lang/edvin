@@ -1,13 +1,20 @@
-// src/handler.dva - Fast and blocking handler signatures, request contexts, and registry.
+// src/handler.dva - Fast, blocking, and ergonomic app handlers, request contexts, extractors, and registry.
 
+#use str
+#use json
+#use "ring_buf"
 #use "http"
 
 #public
 
 #type RequestContext: (
    head: http::RequestHead,
-   params: http::RouteParams
+   params: http::RouteParams,
+   raw_buf: ring_buf::RingBuf,
+   body: String
 )
+
+#type HttpError: http::HttpError
 
 #type BodyConsumer: (
    on_chunk: (String => < | http::Response >),
@@ -27,6 +34,7 @@
 
 #type FastHandler (RequestContext => FastOutcome)
 #type BlockingHandler (OwnedRequest => http::Response)
+#type AppHandler (RequestContext => < http::Response | HttpError >)
 
 #type FastEntry: (
    name: String,
@@ -60,11 +68,21 @@ register_blocking = reg, name, h =>
    reg.blocking += (name, h)
    --|
 
+wrap_app: (RequestContext => < http::Response | HttpError >) => (RequestContext => FastOutcome)
+wrap_app = app_fn => ctx =>
+   app_fn(ctx)
+      | res => FastOutcome(Respond, res)
+      | err => FastOutcome(Respond, http::response_error(err.status, err.message))
+
+register_app: Registry, String, (RequestContext => < http::Response | HttpError >) => ()
+register_app = reg, name, app_fn =>
+   register_fast(reg, name, wrap_app(app_fn))
+   --|
+
 get_fast: Registry, String => < (RequestContext => FastOutcome) | >
 get_fast = reg, name =>
    hit' = <-->
-   ?reg.fast @ i =>
-      e = reg.fast(i)!!
+   reg.fast @ e =>
       e.name == name
          |
             hit' = <+ e.handler +>
@@ -74,8 +92,7 @@ get_fast = reg, name =>
 get_blocking: Registry, String => < (OwnedRequest => http::Response) | >
 get_blocking = reg, name =>
    hit' = <-->
-   ?reg.blocking @ i =>
-      e = reg.blocking(i)!!
+   reg.blocking @ e =>
       e.name == name
          |
             hit' = <+ e.handler +>
@@ -93,3 +110,182 @@ has_blocking = reg, name =>
 has_handler: Registry, String => <>
 has_handler = reg, name =>
    has_fast(reg, name) || has_blocking(reg, name)
+
+// --- Phase 1 Request Extractors ---
+
+parse_int_strict: String => < Int | >
+parse_int_strict = s =>
+   slen = ?s
+   slen == 0 |-->
+   neg = s(0) == '-'
+   digits = neg | s(1..) | s
+   ?digits == 0 |-->
+   str::to_int(digits)
+      | pair =>
+         val = pair.0
+         rest = pair.1
+         ?rest == 0
+            |
+               res = neg | 0 - val | val
+               <+ res +>
+            | <-->
+      | <-->
+
+// Path parameter extractors
+param_opt: RequestContext, String => < String | >
+param_opt = ctx, name =>
+   http::get_param(ctx.params, name)
+
+param: RequestContext, String => < String | HttpError >
+param = ctx, name =>
+   http::get_param(ctx.params, name)
+      | v => <+ v ->
+      | <- (400, "Missing path parameter: " + name) +>
+
+param_int: RequestContext, String => < Int | HttpError >
+param_int = ctx, name =>
+   http::get_param(ctx.params, name)
+      | raw =>
+         parse_int_strict(raw)
+            | n => <+ n ->
+            | <- (400, "Invalid integer path parameter: " + name) +>
+      | <- (400, "Missing path parameter: " + name) +>
+
+// Query parameter extractors
+query_params: RequestContext => < http::RouteParams | HttpError >
+query_params = ctx =>
+   http::parse_urlencoded(ctx.head.query)
+      | ps => <+ ps ->
+      | <- (400, "Malformed query string") +>
+
+query_opt: RequestContext, String => < String | >
+query_opt = ctx, name =>
+   http::parse_urlencoded(ctx.head.query)
+      | ps => http::get_param(ps, name)
+      | <-->
+
+query: RequestContext, String => < String | HttpError >
+query = ctx, name =>
+   http::parse_urlencoded(ctx.head.query)
+      | ps =>
+         http::get_param(ps, name)
+            | v => <+ v ->
+            | <- (400, "Missing query parameter: " + name) +>
+      | <- (400, "Malformed query string") +>
+
+query_int: RequestContext, String => < Int | HttpError >
+query_int = ctx, name =>
+   query(ctx, name)
+      | raw =>
+         parse_int_strict(raw)
+            | n => <+ n ->
+            | <- (400, "Invalid integer query parameter: " + name) +>
+      | err => <- err +>
+
+// Header, Bearer token, and Cookie extractors
+header_opt: RequestContext, String => < String | >
+header_opt = ctx, name =>
+   http::get_header(ctx.raw_buf, ctx.head.headers, name)
+
+header: RequestContext, String => < String | HttpError >
+header = ctx, name =>
+   header_opt(ctx, name)
+      | v => <+ v ->
+      | <- (400, "Missing header: " + name) +>
+
+bearer_token: RequestContext => < String | HttpError >
+bearer_token = ctx =>
+   header_opt(ctx, "Authorization")
+      | auth =>
+         ?auth > 7
+            |
+               prefix = auth(0..7)
+               (prefix == "Bearer " || prefix == "bearer ")
+                  | <+ auth(7..) ->
+                  | <- (401, "Invalid Authorization scheme") +>
+            | <- (401, "Invalid Authorization header") +>
+      | <- (401, "Missing Authorization header") +>
+
+cookie_opt: RequestContext, String => < String | >
+cookie_opt = ctx, name =>
+   header_opt(ctx, "Cookie")
+      | raw_cookie => http::parse_cookie(raw_cookie, name)
+      | <-->
+
+cookie: RequestContext, String => < String | HttpError >
+cookie = ctx, name =>
+   cookie_opt(ctx, name)
+      | v => <+ v ->
+      | <- (401, "Missing cookie: " + name) +>
+
+// Body & JSON field extractors
+json_body: RequestContext => < json::Value | HttpError >
+json_body = ctx =>
+   ?ctx.body == 0
+      | <- (400, "Empty JSON request body") +>
+      |
+         json::parse(ctx.body)
+            | v => <+ v ->
+            | <- (400, "Invalid JSON request body") +>
+
+json_field: json::Value, String => < json::Value | HttpError >
+json_field = val, key =>
+   val
+      [Object pairs]
+         hit' = <-->
+         pairs @ p =>
+            p.key == key
+               |
+                  hit' = <+ p.value +>
+                  -->
+         hit'
+            | v => <+ v ->
+            | <- (422, "Missing JSON field: " + key) +>
+      | <- (422, "Expected JSON object") +>
+
+json_str: json::Value, String => < String | HttpError >
+json_str = val, key =>
+   json_field(val, key)
+      | fval =>
+         fval
+            [String s] <+ s ->
+            | <- (422, "Expected string for JSON field: " + key) +>
+      | err => <- err +>
+
+json_num: json::Value, String => < Float | HttpError >
+json_num = val, key =>
+   json_field(val, key)
+      | fval =>
+         fval
+            [Number n] <+ n ->
+            | <- (422, "Expected number for JSON field: " + key) +>
+      | err => <- err +>
+
+json_int: json::Value, String => < Int | HttpError >
+json_int = val, key =>
+   json_field(val, key)
+      | fval =>
+         fval
+            [Number n]
+               iv = Int(n)
+               Float(iv) == n
+                  | <+ iv ->
+                  | <- (422, "Expected integer for JSON field: " + key) +>
+            | <- (422, "Expected integer for JSON field: " + key) +>
+      | err => <- err +>
+
+json_bool: json::Value, String => < <> | HttpError >
+json_bool = val, key =>
+   json_field(val, key)
+      | fval =>
+         fval
+            [Boolean b] <+ b ->
+            | <- (422, "Expected boolean for JSON field: " + key) +>
+      | err => <- err +>
+
+form_body: RequestContext => < http::RouteParams | HttpError >
+form_body = ctx =>
+   http::parse_urlencoded(ctx.body)
+      | ps => <+ ps ->
+      | <- (400, "Malformed form body") +>
+

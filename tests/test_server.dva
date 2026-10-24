@@ -60,7 +60,7 @@ main: () => Int
 main = !=>
    test_port = 19093
 
-   cfg_text = """
+   cfg_text = "
       listen =
         address = 127.0.0.1
         port = 19093
@@ -78,7 +78,7 @@ main = !=>
               path = /hello/:name
               handler = app::hello
               mode = fast
-      """
+      "
 
    cfg_res = config::parse_config(cfg_text, "test_server.ccl")
    cfg = cfg_res!!

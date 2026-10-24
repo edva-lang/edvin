@@ -1,0 +1,166 @@
+// src/web.dva - Client-side WebAssembly DOM, Event, and 2D Canvas bridge for Edvin.
+// Import in browser-targeted Edva files (`edva -target wasm32-unknown-unknown`):
+//   #use "@edvin/web"
+
+#public
+
+#foreign "c"
+   edvin_web_log: (ptr: Addr, len: Int) => ()
+   edvin_web_set_text: (sel_p: Addr, sel_l: Int, txt_p: Addr, txt_l: Int) => ()
+   edvin_web_set_html: (sel_p: Addr, sel_l: Int, htm_p: Addr, htm_l: Int) => ()
+   edvin_web_set_attr: (sel_p: Addr, sel_l: Int, k_p: Addr, k_l: Int, v_p: Addr, v_l: Int) => ()
+   edvin_web_set_style: (sel_p: Addr, sel_l: Int, p_p: Addr, p_l: Int, v_p: Addr, v_l: Int) => ()
+   edvin_web_add_class: (sel_p: Addr, sel_l: Int, cls_p: Addr, cls_l: Int) => ()
+   edvin_web_remove_class: (sel_p: Addr, sel_l: Int, cls_p: Addr, cls_l: Int) => ()
+   edvin_web_toggle_class: (sel_p: Addr, sel_l: Int, cls_p: Addr, cls_l: Int) => Int
+   edvin_web_get_value: (sel_p: Addr, sel_l: Int, out_p: Addr, max_l: Int) => Int
+   edvin_web_set_value: (sel_p: Addr, sel_l: Int, val_p: Addr, val_l: Int) => ()
+   edvin_web_on: (sel_p: Addr, sel_l: Int, ev_p: Addr, ev_l: Int, id: Int) => ()
+   edvin_web_canvas_clear: (sel_p: Addr, sel_l: Int, col_p: Addr, col_l: Int) => ()
+   edvin_web_canvas_rect: (sel_p: Addr, sel_l: Int, x: Float, y: Float, w: Float, h: Float, col_p: Addr, col_l: Int) => ()
+   edvin_web_canvas_circle: (sel_p: Addr, sel_l: Int, x: Float, y: Float, r: Float, col_p: Addr, col_l: Int) => ()
+   edvin_web_canvas_line: (sel_p: Addr, sel_l: Int, x1: Float, y1: Float, x2: Float, y2: Float, w: Float, col_p: Addr, col_l: Int) => ()
+   edvin_web_canvas_text: (sel_p: Addr, sel_l: Int, txt_p: Addr, txt_l: Int, x: Float, y: Float, font_p: Addr, font_l: Int, col_p: Addr, col_l: Int) => ()
+   edvin_web_canvas_put_rgba: (sel_p: Addr, sel_l: Int, rgba_p: Addr, w: Int, h: Int) => ()
+   edvin_web_mouse_x: () => Float
+   edvin_web_mouse_y: () => Float
+   edvin_web_mouse_button: () => Int
+   edvin_web_request_frame: () => ()
+   edvin_web_now_ms: () => Float
+   edvin_web_sin: (x: Float) => Float
+   edvin_web_cos: (x: Float) => Float
+   edvin_web_sqrt: (x: Float) => Float
+   edvin_web_log_math: (x: Float) => Float
+
+// Logs a message to the browser developer console (`console.log`).
+console_log: String => ()
+console_log = msg =>
+   edvin_web_log(&msg, ?msg)
+
+// Sets `textContent` on all elements matching `selector`.
+set_text: String, String => ()
+set_text = selector, text =>
+   edvin_web_set_text(&selector, ?selector, &text, ?text)
+
+// Sets `innerHTML` on all elements matching `selector`.
+set_html: String, String => ()
+set_html = selector, html =>
+   edvin_web_set_html(&selector, ?selector, &html, ?html)
+
+// Sets attribute `name` to `value` on all elements matching `selector`.
+set_attr: String, String, String => ()
+set_attr = selector, name, value =>
+   edvin_web_set_attr(&selector, ?selector, &name, ?name, &value, ?value)
+
+// Sets inline CSS property `prop` to `value` on all elements matching `selector`.
+set_style: String, String, String => ()
+set_style = selector, prop, value =>
+   edvin_web_set_style(&selector, ?selector, &prop, ?prop, &value, ?value)
+
+// Adds CSS class `cls` to all elements matching `selector`.
+add_class: String, String => ()
+add_class = selector, cls =>
+   edvin_web_add_class(&selector, ?selector, &cls, ?cls)
+
+// Removes CSS class `cls` from all elements matching `selector`.
+remove_class: String, String => ()
+remove_class = selector, cls =>
+   edvin_web_remove_class(&selector, ?selector, &cls, ?cls)
+
+// Toggles CSS class `cls` on the first element matching `selector` (returns 1 if present, 0 otherwise).
+toggle_class: String, String => Int
+toggle_class = selector, cls =>
+   edvin_web_toggle_class(&selector, ?selector, &cls, ?cls)
+
+// Reads the `.value` of the first input/textarea/select matching `selector`.
+get_value: String => String
+get_value = selector =>
+   buf = {512}
+   n = edvin_web_get_value(&selector, ?selector, &buf, 511)
+   ?buf = n
+   +buf
+
+// Sets the `.value` of all input/textarea/select elements matching `selector`.
+set_value: String, String => ()
+set_value = selector, val =>
+   edvin_web_set_value(&selector, ?selector, &val, ?val)
+
+// Registers a DOM event listener (`event_name`, e.g. `"click"`, `"input"`) on `selector`
+// that invokes the Edva `#export` function `on_event(id: Int)` when triggered.
+on: String, String, Int => ()
+on = selector, event_name, id =>
+   edvin_web_on(&selector, ?selector, &event_name, ?event_name, id)
+
+// Registers a `"click"` listener on `selector` that calls `#export` `on_event(id)`.
+on_click: String, Int => ()
+on_click = selector, id =>
+   on(selector, "click", id)
+
+// Registers an `"input"` listener on `selector` that calls `#export` `on_event(id)`.
+on_input: String, Int => ()
+on_input = selector, id =>
+   on(selector, "input", id)
+
+// Returns the element-relative X coordinate of the most recent mouse/pointer event.
+mouse_x: () => Float
+mouse_x = !=> edvin_web_mouse_x!
+
+// Returns the element-relative Y coordinate of the most recent mouse/pointer event.
+mouse_y: () => Float
+mouse_y = !=> edvin_web_mouse_y!
+
+// Returns the mouse button (`0` = left, `1` = middle, `2` = right) of the most recent mouse event.
+mouse_button: () => Int
+mouse_button = !=> edvin_web_mouse_button!
+
+// Clears a `<canvas>` matching `selector` with CSS fill color `color`.
+canvas_clear: String, String => ()
+canvas_clear = selector, color =>
+   edvin_web_canvas_clear(&selector, ?selector, &color, ?color)
+
+// Draws a filled rectangle on a `<canvas>` matching `selector`.
+canvas_rect: String, Float, Float, Float, Float, String => ()
+canvas_rect = selector, x, y, w, h, color =>
+   edvin_web_canvas_rect(&selector, ?selector, x, y, w, h, &color, ?color)
+
+// Draws a filled circle on a `<canvas>` matching `selector`.
+canvas_circle: String, Float, Float, Float, String => ()
+canvas_circle = selector, x, y, r, color =>
+   edvin_web_canvas_circle(&selector, ?selector, x, y, r, &color, ?color)
+
+// Draws a stroked line segment on a `<canvas>` matching `selector`.
+canvas_line: String, Float, Float, Float, Float, Float, String => ()
+canvas_line = selector, x1, y1, x2, y2, width, color =>
+   edvin_web_canvas_line(&selector, ?selector, x1, y1, x2, y2, width, &color, ?color)
+
+// Draws filled text on a `<canvas>` matching `selector`.
+canvas_text: String, String, Float, Float, String, String => ()
+canvas_text = selector, text, x, y, font, color =>
+   edvin_web_canvas_text(&selector, ?selector, &text, ?text, x, y, &font, ?font, &color, ?color)
+
+// Blits a `w * h * 4` RGBA byte buffer (`rgba_ptr`, e.g. `&buf`) onto a `<canvas>` matching `selector`.
+canvas_put_rgba: String, Addr, Int, Int => ()
+canvas_put_rgba = selector, rgba_ptr, w, h =>
+   edvin_web_canvas_put_rgba(&selector, ?selector, rgba_ptr, w, h)
+
+// Requests the next animation frame, which calls the Edva `#export` function `on_frame(time_ms: Float)`.
+request_frame: () => ()
+request_frame = !=>
+   edvin_web_request_frame!
+
+// Returns `performance.now()` in milliseconds.
+now_ms: () => Float
+now_ms = !=> edvin_web_now_ms!
+
+// Math helpers backed by host `Math.sin`, `Math.cos`, `Math.sqrt`, `Math.log`.
+sin: Float => Float
+sin = x => edvin_web_sin(x)
+
+cos: Float => Float
+cos = x => edvin_web_cos(x)
+
+sqrt: Float => Float
+sqrt = x => edvin_web_sqrt(x)
+
+log: Float => Float
+log = x => edvin_web_log_math(x)

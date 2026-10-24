@@ -31,17 +31,18 @@ json_handler = ctx =>
 
 print_help: () => ()
 print_help = !=>
-   help = """edvin - High-performance asynchronous HTTP/1.1 web server in Dva
+   help = "
+      edvin - High-performance asynchronous HTTP/1.1 web server in Dva
 
-Usage:
-  edvin [options] [config_path]
+      Usage:
+        edvin [options] [config_path]
 
-Options:
-  -c, --config <path>   Path to configuration file (default: edvin.ccl)
-  -w, --workers <count> Number of worker processes (1–256; default: 1)
-  -v, --version         Display version and exit
-  -h, --help            Display this help and exit
-"""
+      Options:
+        -c, --config <path>   Path to configuration file (default: edvin.ccl)
+        -w, --workers <count> Number of worker processes (1–256; default: 1)
+        -v, --version         Display version and exit
+        -h, --help            Display this help and exit
+      "
    io::outs $ help
 
 raise_nofile_limit: () => ()

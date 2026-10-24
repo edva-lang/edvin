@@ -1,0 +1,41 @@
+// src/html.dva - Safe HTML/HTMX escaping and document shell helpers.
+
+#public
+
+// Single-pass HTML entity escaping for untrusted text (`&`, `<`, `>`, `"`, `'`).
+escape: String => String
+escape = s =>
+   slen = ?s
+   slen == 0 | --| ""
+   out = {slen + 16}
+   ?s @ i =>
+      c = s(i)
+      c
+         ['&'] out += "&amp;"
+         ['<'] out += "&lt;"
+         ['>'] out += "&gt;"
+         ['"'] out += "&quot;"
+         ['\''] out += "&#39;"
+         | out += c
+   +out
+
+// Wraps an escaped page title and an HTML body fragment in a standard HTML5 document shell.
+page: String, String => String
+page = title, body_html =>
+   safe_title = escape(title)
+   cap = ?safe_title + ?body_html + 128
+   b = {cap}
+   b += "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>"
+   b += safe_title
+   b += "</title></head><body>"
+   b += body_html
+   b += "</body></html>"
+   +b
+
+// Emits a <script> tag that loads an Edva-compiled WebAssembly module (`wasm_url`)
+// and wires up the Edvin DOM, Event, 2D Canvas, and runtime host bridge (`@edvin/web`).
+wasm_script: String => String
+wasm_script = wasm_url =>
+   safe_url = escape(wasm_url)
+   """<script>(function(){const url="${safe_url}",dec=new TextDecoder(),enc=new TextEncoder();let mem,inst,heapPtr=0,freePtr=0,freeSz=0,lastX=0,lastY=0,lastBtn=0;const str=(p,l)=>dec.decode(new Uint8Array(mem.buffer,p,Number(l))),cstr=(p)=>{const u=new Uint8Array(mem.buffer,p);let e=0;while(u[e]!==0)e++;return dec.decode(u.subarray(0,e));},q=(p,l)=>document.querySelector(str(p,l)),qa=(p,l)=>document.querySelectorAll(str(p,l)),ctx2d=(p,l)=>{const c=q(p,l);return c&&c.getContext?c.getContext("2d"):null;},trimArena=()=>{if(!inst||!inst.exports.global_arena)return;const ga=inst.exports.global_arena.value,dv=new DataView(mem.buffer);if(dv.getBigInt64(ga+8,true)===1n&&dv.getBigInt64(ga+16,true)>16777216n)dv.setBigInt64(ga+16,65536n,true);},env={malloc:(sz)=>{const n=(Number(sz)+7)&~7;if(freePtr&&freeSz>=n){const p=freePtr;freePtr=0;return p;}const p=heapPtr;heapPtr+=n;if(heapPtr>mem.buffer.byteLength)mem.grow(Math.ceil((heapPtr-mem.buffer.byteLength)/65536));freeSz=n;return p;},free:(p)=>{freePtr=p;},write:(fd,p,l)=>{console.log(str(p,l));return l;},printf:()=>0,exit:(c)=>{console.warn("Edva Wasm exit:",c);},snprintf:(buf,sz,fmtP,vaP)=>{const fmt=cstr(fmtP),dv=new DataView(mem.buffer);let out="";if(fmt.includes("d")||fmt.includes("i")||fmt.includes("u"))out=dv.getBigInt64(vaP,true).toString();else if(fmt.includes("g")||fmt.includes("f")||fmt.includes("e"))out=Number(dv.getFloat64(vaP,true).toPrecision(12)).toString();const b=enc.encode(out),n=Math.min(b.length,Number(sz)-1);new Uint8Array(mem.buffer,buf,n).set(b.subarray(0,n));new Uint8Array(mem.buffer)[buf+n]=0;return n;},dva_arena_current:()=>0,dva_arena_validate_tag:()=>1,edvin_web_log:(p,l)=>console.log(str(p,l)),edvin_web_set_text:(sp,sl,tp,tl)=>{const t=str(tp,tl);qa(sp,sl).forEach(el=>el.textContent=t);},edvin_web_set_html:(sp,sl,hp,hl)=>{const h=str(hp,hl);qa(sp,sl).forEach(el=>el.innerHTML=h);},edvin_web_set_attr:(sp,sl,kp,kl,vp,vl)=>{const k=str(kp,kl),v=str(vp,vl);qa(sp,sl).forEach(el=>el.setAttribute(k,v));},edvin_web_set_style:(sp,sl,pp,pl,vp,vl)=>{const p=str(pp,pl),v=str(vp,vl);qa(sp,sl).forEach(el=>el.style[p]=v);},edvin_web_add_class:(sp,sl,cp,cl)=>{const c=str(cp,cl);qa(sp,sl).forEach(el=>el.classList.add(c));},edvin_web_remove_class:(sp,sl,cp,cl)=>{const c=str(cp,cl);qa(sp,sl).forEach(el=>el.classList.remove(c));},edvin_web_toggle_class:(sp,sl,cp,cl)=>{const el=q(sp,sl);return el?(el.classList.toggle(str(cp,cl))?1n:0n):0n;},edvin_web_get_value:(sp,sl,outP,maxL)=>{const el=q(sp,sl),v=el&&el.value!==undefined?String(el.value):"",b=enc.encode(v),n=Math.min(b.length,Number(maxL));new Uint8Array(mem.buffer,outP,n).set(b.subarray(0,n));return BigInt(n);},edvin_web_set_value:(sp,sl,vp,vl)=>{const v=str(vp,vl);qa(sp,sl).forEach(el=>{el.value=v;});},edvin_web_on:(sp,sl,ep,el,id)=>{const ev=str(ep,el);qa(sp,sl).forEach(node=>node.addEventListener(ev,(e)=>{if(e&&typeof e.clientX==="number"){const r=node.getBoundingClientRect();lastX=(e.clientX-r.left)*(node.width?node.width/r.width:1);lastY=(e.clientY-r.top)*(node.height?node.height/r.height:1);lastBtn=e.button||0;}if(ev==="contextmenu"&&e&&e.preventDefault)e.preventDefault();if(inst&&inst.exports.on_event){inst.exports.on_event(BigInt(id));trimArena();}}));},edvin_web_mouse_x:()=>lastX,edvin_web_mouse_y:()=>lastY,edvin_web_mouse_button:()=>BigInt(lastBtn),edvin_web_canvas_clear:(sp,sl,cp,cl)=>{const c=q(sp,sl),g=ctx2d(sp,sl);if(c&&g){g.fillStyle=str(cp,cl);g.fillRect(0,0,c.width,c.height);}},edvin_web_canvas_rect:(sp,sl,x,y,w,h,cp,cl)=>{const g=ctx2d(sp,sl);if(g){g.fillStyle=str(cp,cl);g.fillRect(x,y,w,h);}},edvin_web_canvas_circle:(sp,sl,x,y,r,cp,cl)=>{const g=ctx2d(sp,sl);if(g){g.fillStyle=str(cp,cl);g.beginPath();g.arc(x,y,r,0,Math.PI*2);g.fill();}},edvin_web_canvas_line:(sp,sl,x1,y1,x2,y2,w,cp,cl)=>{const g=ctx2d(sp,sl);if(g){g.strokeStyle=str(cp,cl);g.lineWidth=w;g.beginPath();g.moveTo(x1,y1);g.lineTo(x2,y2);g.stroke();}},edvin_web_canvas_text:(sp,sl,tp,tl,x,y,fp,fl,cp,cl)=>{const g=ctx2d(sp,sl);if(g){g.font=str(fp,fl);g.fillStyle=str(cp,cl);g.fillText(str(tp,tl),x,y);}},edvin_web_canvas_put_rgba:(sp,sl,rp,w,h)=>{const g=ctx2d(sp,sl);if(g){const W=Number(w),H=Number(h);g.putImageData(new ImageData(new Uint8ClampedArray(mem.buffer,rp,W*H*4),W,H),0,0);}},edvin_web_request_frame:()=>{requestAnimationFrame((t)=>{if(inst&&inst.exports.on_frame){inst.exports.on_frame(t);trimArena();}});},edvin_web_now_ms:()=>performance.now(),edvin_web_sin:(x)=>Math.sin(x),edvin_web_cos:(x)=>Math.cos(x),edvin_web_sqrt:(x)=>Math.sqrt(x),edvin_web_log_math:(x)=>Math.log(x)};fetch(url).then(r=>r.arrayBuffer()).then(b=>WebAssembly.instantiate(b,{env})).then(res=>{inst=res.instance;mem=inst.exports.memory;heapPtr=inst.exports.__heap_base?inst.exports.__heap_base.value:65536;if(inst.exports.main)inst.exports.main(0,0);if(inst.exports.init)inst.exports.init(0n);}).catch(e=>console.error("Edvin Wasm load error:",e));})();</script>"""
+

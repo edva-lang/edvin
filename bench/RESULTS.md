@@ -9,7 +9,7 @@ and retain its complete output directory for new comparisons.
 ## Environment & Methodology
 
 - **Host System**: Intel Core i5-10600KF @ 4.10 GHz (6 Cores / 12 Threads)
-- **OS**: NixOS Linux 6.12.59
+- **OS**: Linux 6.12.59
 - **Memory**: 16 GB RAM
 - **Load Generator**: `wrk` (4 client threads, 100 persistent keep-alive connections, 10-second duration with 2-second warmup)
 - **Worker Concurrency**: 4 worker processes/threads per server

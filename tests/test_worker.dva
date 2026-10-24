@@ -96,7 +96,7 @@ main: () => Int
 main = !=>
    test_port = 19092
 
-   cfg_text = """
+   cfg_text = "
       listen =
         address = 127.0.0.1
         port = 19092
@@ -120,7 +120,7 @@ main = !=>
               path = /submit
               handler = app::submit
               mode = blocking
-      """
+      "
 
    cfg_res = config::parse_config(cfg_text, "test_worker.ccl")
    cfg = cfg_res!!

@@ -136,8 +136,12 @@ status_reason = code =>
       [206] "Partial Content"
       [301] "Moved Permanently"
       [302] "Found"
+      [303] "See Other"
       [304] "Not Modified"
+      [307] "Temporary Redirect"
+      [308] "Permanent Redirect"
       [400] "Bad Request"
+      [401] "Unauthorized"
       [403] "Forbidden"
       [404] "Not Found"
       [405] "Method Not Allowed"
@@ -146,6 +150,7 @@ status_reason = code =>
       [413] "Payload Too Large"
       [414] "URI Too Long"
       [416] "Range Not Satisfiable"
+      [422] "Unprocessable Entity"
       [431] "Request Header Fields Too Large"
       [500] "Internal Server Error"
       [501] "Not Implemented"
@@ -177,7 +182,160 @@ has_header: ring_buf::RingBuf, HeaderSpans, String => <>
 has_header = rb, spans, name =>
    <>(get_header(rb, spans, name))
 
+hex_val: Int => Int
+hex_val = c =>
+   str::is_digit(c)
+      | c - '0'
+      | c !< 'A' && c !> 'F'
+         | c - 'A' + 10
+         | c - 'a' + 10
+
+// Percent-decodes a string. Rejects invalid escapes or embedded NUL bytes.
+percent_decode: String => < String | >
+percent_decode = s =>
+   slen = ?s
+   out = {slen}
+   i' = 0
+   0.. @
+      i' !< slen | -->
+      c = s(i')
+      c == 37
+         |
+            i' + 2 !< slen |-->
+            h1 = s(i' + 1)
+            h2 = s(i' + 2)
+            !str::is_hex(h1) || !str::is_hex(h2) |-->
+            v1 = hex_val(h1)
+            v2 = hex_val(h2)
+            byte_val = (v1 .<. 4) + v2
+            byte_val == 0 |-->
+            out += byte_val
+            i' = i' + 3
+         |
+            out += c
+            i' = i' + 1
+   <+ +out +>
+
+// Form-decodes a query/form component ('+' -> ' ' plus percent-decoding).
+form_decode: String => < String | >
+form_decode = s =>
+   slen = ?s
+   out = {slen}
+   i' = 0
+   0.. @
+      i' !< slen | -->
+      c = s(i')
+      c == '+'
+         |
+            out += ' '
+            i' = i' + 1
+         | c == 37
+            |
+               i' + 2 !< slen |-->
+               h1 = s(i' + 1)
+               h2 = s(i' + 2)
+               !str::is_hex(h1) || !str::is_hex(h2) |-->
+               v1 = hex_val(h1)
+               v2 = hex_val(h2)
+               byte_val = (v1 .<. 4) + v2
+               byte_val == 0 |-->
+               out += byte_val
+               i' = i' + 3
+            |
+               out += c
+               i' = i' + 1
+   <+ +out +>
+
+// Parses a URL query string or application/x-www-form-urlencoded body ("k1=v1&k2=v2").
+parse_urlencoded: String => < RouteParams | >
+parse_urlencoded = raw =>
+   params = RouteParams()
+   rlen = ?raw
+   rlen == 0 | --| <+ params +>
+   start' = 0
+   0.. @
+      start' > rlen | -->
+      amp' = rlen
+      eq' = -1
+      idx' = start'
+      0.. @
+         idx' !< rlen | -->
+         ch = raw(idx')
+         ch == '&'
+            |
+               amp' = idx'
+               -->
+         ch == '=' && eq' < 0 | eq' = idx'
+         idx' = idx' + 1
+      amp' > start'
+         |
+            k_raw = eq' !< 0 | raw(start'..eq') | raw(start'..amp')
+            v_raw = eq' !< 0 | raw((eq' + 1)..amp') | ""
+            k_opt = form_decode(k_raw)
+            v_opt = form_decode(v_raw)
+            k_opt
+               | k_dec =>
+                  v_opt
+                     | v_dec => params += (k_dec, v_dec)
+                     | --| <-->
+               | --| <-->
+      start' = amp' + 1
+   <+ params +>
+
+get_param: RouteParams, String => < String | >
+get_param = params, name =>
+   hit' = <-->
+   params @ p =>
+      p.name == name
+         |
+            hit' = <+ p.value +>
+            -->
+   hit'
+
+// Extracts a named cookie from a raw Cookie header value ("a=1; b=2").
+parse_cookie: String, String => < String | >
+parse_cookie = cookie_hdr, target =>
+   clen = ?cookie_hdr
+   clen == 0 |-->
+   i' = 0
+   hit' = <-->
+   0.. @
+      i' !< clen | -->
+      // Skip leading spaces/semicolons
+      0.. @
+         i' !< clen | -->
+         ch = cookie_hdr(i')
+         (ch == ' ' || ch == '\t' || ch == ';') | (i' = i' + 1) | -->
+      i' !< clen | -->
+      semi' = clen
+      eq' = -1
+      j' = i'
+      0.. @
+         j' !< clen | -->
+         ch = cookie_hdr(j')
+         ch == ';'
+            |
+               semi' = j'
+               -->
+         ch == '=' && eq' < 0 | eq' = j'
+         j' = j' + 1
+      eq' > i'
+         |
+            k = cookie_hdr(i'..eq')
+            k == target
+               |
+                  v = cookie_hdr((eq' + 1)..semi')
+                  hit' = <+ v +>
+                  -->
+      i' = semi' + 1
+   hit'
+
 // Response helper constructors
+#type HttpError: (
+   status: Int,
+   message: String
+)
+
 new_header: String, String => Header
 new_header = name, value => (name, value)
 
@@ -196,3 +354,65 @@ response_error = status, msg =>
    hdrs = Headers()
    hdrs += ("Content-Type", "text/plain; charset=utf-8")
    (status, hdrs, ResponseBody(Bytes, msg))
+
+// --- Phase 2 Ergonomic Response & Error Constructors ---
+
+ok_text: String => Response
+ok_text = body =>
+   response_bytes(200, "text/plain; charset=utf-8", body)
+
+ok_html: String => Response
+ok_html = body =>
+   response_bytes(200, "text/html; charset=utf-8", body)
+
+ok_json: String => Response
+ok_json = body =>
+   response_bytes(200, "application/json", body)
+
+created_json: String => Response
+created_json = body =>
+   response_bytes(201, "application/json", body)
+
+no_content: () => Response
+no_content = !=>
+   response_empty(204)
+
+redirect: Int, String => Response
+redirect = status, location =>
+   hdrs = Headers()
+   hdrs += ("Location", location)
+   (status, hdrs, ResponseBody(Empty))
+
+with_status: Response, Int => Response
+with_status = res, status =>
+   (status, res.headers, res.body)
+
+with_header: Response, String, String => Response
+with_header = res, name, value =>
+   res.headers += (name, value)
+   res
+
+with_cookie: Response, String, String, String => Response
+with_cookie = res, name, value, attrs =>
+   cookie_val = ?attrs > 0 | name + "=" + value + "; " + attrs | name + "=" + value
+   res.headers += ("Set-Cookie", cookie_val)
+   res
+
+err_bad_request: String => HttpError
+err_bad_request = msg => (400, msg)
+
+err_unauthorized: String => HttpError
+err_unauthorized = msg => (401, msg)
+
+err_forbidden: String => HttpError
+err_forbidden = msg => (403, msg)
+
+err_not_found: String => HttpError
+err_not_found = msg => (404, msg)
+
+err_unprocessable: String => HttpError
+err_unprocessable = msg => (422, msg)
+
+err_internal: String => HttpError
+err_internal = msg => (500, msg)
+

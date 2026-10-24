@@ -1,70 +1,505 @@
-# Developing web applications with Edva and Edvin
+# Web Application Development Guide (`@edvin`)
 
-## Recommendation
+Edvin provides a unified web framework API in `src/edvin.dva` (`#use @edvin` or `#use(import) @edvin`) built directly on top of its `io_uring` + `SO_REUSEPORT` HTTP/1.1 engine and per-request arena allocator.
 
-Build each web application as its own Edva package, with Edvin as a dependency.
-Keep Edvin responsible for HTTP parsing, routing, connections, static files, and
-worker processes. Put application handlers, data access, and UI code in the
-application package. Add optional web-framework conveniences on top of Edvin's
-server rather than building a second HTTP runtime.
+---
 
-A separate framework package may eventually be useful if it needs its own
-release cycle or strong conventions. It should depend on Edvin and reuse its
-runtime. Edva's standard library should remain a home for general-purpose
-networking and data utilities, not application-specific web conventions.
+## 1. Project Setup
 
-## How to build an application today
+Initialize a new Edva package and add `edvin` as a dependency:
 
-1. Create an Edva package for the application and add Edvin as a dependency.
-   For sibling directories, `edva add edvin --path ../edvin` records the path
-   dependency in the application's `edva.ccl`.
-2. Define request handlers in the application's `src/main.dva`, importing
-   Edvin modules such as `@edvin/handler`, `@edvin/http`, and `@edvin/router`.
-3. Create a handler registry and register each callback under a stable name.
-   Edvin's `src/main.dva` demonstrates `handler::registry_new`,
-   `handler::register_fast`, and `process_workers::run`.
-4. Configure routes in `edvin.ccl`, mapping each route's `handler` name to a
-   registered callback and choosing `mode = fast` or `mode = blocking`.
-5. Build and run the application's executable. The stock `edvin` executable
-   only registers its example handlers; a configuration file cannot load new
-   application callbacks into it.
+```bash
+edva pkg init my_app
+edva pkg add edvin --path ../edvin my_app
+```
 
-A fast handler receives the request head and route parameters and can return a
-response immediately. The example greeting handler in `src/main.dva` shows
-this pattern. A blocking handler receives an owned request including the body.
-Static GET/HEAD requests can fall through to Edvin's configured site root.
+This generates `my_app/edva.ccl`:
 
-## Current constraints for application authors
+```ccl
+name = my_app
+version = 0.1.0
+edva = 1.4.2
 
-- Fast handlers do not receive request bodies. Their streaming outcome is
-  declared in `src/handler.dva`, but `src/worker.dva` currently responds with
-  HTTP 501 for it.
-- Blocking handlers receive bodies, but Edvin forks a bounded subprocess for
-  each invocation. This is useful for isolating blocking work, but it is an
-  expensive default for routine application requests. Blocking handlers also
-  cannot return file or streaming response bodies today.
-- Handler names must be registered in compiled Edva code and matched by the
-  CCL route configuration. Application startup currently requires adapting
-  the bootstrapping code in Edvin's `src/main.dva`.
-- With multiple workers, mutable application memory is private to each worker
-  process. Shared sessions or other cross-worker state need external storage
-  or explicit IPC.
+dependencies =
+  edvin =
+    path = ../edvin
+```
 
-## Suggested development path
+Import `@edvin` in `src/main.dva` (either qualified via `#use @edvin` or unqualified via `#use(import) @edvin`).
 
-1. Add a small public application-startup API to Edvin: load configuration,
-   accept a handler registry, and run workers. Keep the lower-level modules
-   available for applications that need them.
-2. Improve request-body handling so ordinary dynamic routes can consume
-   bounded bodies without paying for a subprocess per request. Finish or
-   remove the currently advertised streaming handler path.
-3. Add optional app-facing modules for common tasks: typed route definitions,
-   query and body parsing, JSON responses, cookies, middleware, error handling,
-   and a handler test harness. Introduce persistence and session adapters only
-   when their interfaces are clear.
-4. Provide a small example application package using `@edvin` imports, with
-   GET and POST routes, static assets, and deployment behind a TLS reverse
-   proxy. Use it to verify the public API before expanding framework features.
+---
 
-This keeps the dependency direction simple: **Edva language and standard
-library → Edvin HTTP runtime → optional web helpers → application**.
+## 2. Application Lifecycle & Routing
+
+Create an `App` instance with `app(address, port)`, register routes, optionally configure a static file directory, and start the multi-worker server with `serve(app, num_workers)`:
+
+```dva
+#use str
+#use(import) @edvin
+
+a = app("0.0.0.0", 8080)
+
+get(a, "/", home_handler)
+get(a, "/users/:id", get_user)
+post(a, "/items", create_item)
+put(a, "/items/:id", update_item)
+delete(a, "/items/:id", delete_item)
+patch(a, "/items/:id", patch_item)
+
+// Optional: serve static files from ./public when no route matches
+static_dir(a, "./public")
+
+// Start 4 worker processes sharing port 8080 via SO_REUSEPORT
+serve(a, 4)
+```
+
+### Routing API
+
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `app` | `String, Int => App` | Creates an `App` bound to `address:port` with default server limits. |
+| `get` | `App, String, AppHandler => App` | Registers a fast `GET` route handler. |
+| `post` | `App, String, AppHandler => App` | Registers a fast `POST` route handler. |
+| `put` | `App, String, AppHandler => App` | Registers a fast `PUT` route handler. |
+| `delete` | `App, String, AppHandler => App` | Registers a fast `DELETE` route handler. |
+| `patch` | `App, String, AppHandler => App` | Registers a fast `PATCH` route handler. |
+| `get_blocking` | `App, String, BlockingHandler => App` | Registers an isolated subprocess `GET` handler for blocking I/O or heavy CPU work. |
+| `post_blocking` | `App, String, BlockingHandler => App` | Registers an isolated subprocess `POST` handler for blocking I/O or heavy CPU work. |
+| `static_dir` | `App, String => App` | Sets the sandboxed static asset directory (`openat2` + `RESOLVE_BENEATH`). |
+| `serve` | `App, Int => Int` | Verifies port availability and launches `n` supervised worker processes. |
+| `to_server` | `App, Int => < server::Server | String >` | Builds an in-process `server::Server` instance (useful for integration tests). |
+
+### Route Patterns
+- Static segments (`/users/profile`) take precedence over parameterized segments (`/users/:id`).
+- `:param` captures a path segment and automatically percent-decodes it (rejecting invalid `%XX` sequences or embedded `NUL` bytes).
+- Ambiguous route patterns with the same shape (e.g. `/users/:id` and `/users/:user_id` for the same HTTP method) are rejected.
+
+### Server Limits & Timeouts (`a.limits`)
+Any field on `a.limits` can be modified directly before calling `serve` or `to_server`:
+```dva
+a.limits.keep_alive_idle_timeout = 60
+a.limits.max_body_size = 0x2000000
+```
+- `max_req_line: Int` (default `8192`) — Maximum request line size in bytes.
+- `max_headers_size: Int` (default `32768`) — Maximum total HTTP headers size in bytes.
+- `max_headers_count: Int` (default `100`) — Maximum number of headers per request.
+- `max_body_size: Int` (default `16777216`) — Maximum request body size in bytes (`16 MB`).
+- `keep_alive_idle_timeout: Int` (default `30`) — Idle keep-alive timeout in seconds.
+- `time_to_complete_headers: Int` (default `10`) — Deadline to receive complete request headers in seconds.
+- `body_no_progress_timeout: Int` (default `30`) — Timeout when reading a request body makes no progress in seconds.
+- `blocking_handler_deadline: Int` (default `30`) — Timeout for `get_blocking` / `post_blocking` handlers in seconds.
+- `requests_per_connection: Int` (default `100000`) — Maximum keep-alive requests per TCP connection.
+
+---
+
+## 3. Handlers & Error Propagation (`--!`)
+
+An `AppHandler` has the signature:
+
+```dva
+RequestContext => < Response | HttpError >
+```
+
+All fallible request extractors return `< T | HttpError >`. Using Edva's postfix error propagation operator `--!`, any missing parameter, invalid integer, missing authentication token, or malformed JSON body automatically short-circuits the handler and returns the corresponding HTTP error response (`400`, `401`, `422`, etc.):
+
+```dva
+create_item: RequestContext => < Response | HttpError >
+create_item = ctx =>
+   tok   = bearer_token(ctx)--!
+   doc   = json_body(ctx)--!
+   title = json_str(doc, "title")--!
+   qty   = json_int(doc, "qty")--!
+   qty !> 0 | --| <- err_unprocessable("qty must be > 0") +>
+   out = "
+      {
+         \"created\": \"${title}\",
+         \"qty\": ${qty}
+      }
+      "
+   <+ created_json(out) ->
+```
+
+---
+
+## 4. Typed Request Extractors
+
+### Path Parameters
+- `param_opt: RequestContext, String => < String | >` — Optional path parameter.
+- `param: RequestContext, String => < String | HttpError >` — Required path parameter (`400 Bad Request` if missing).
+- `param_int: RequestContext, String => < Int | HttpError >` — Parses a signed decimal integer path parameter (`400 Bad Request` if missing or non-integer).
+
+### Query String Parameters
+Query strings (`?k1=v1&k2=v2`) are decoded with form-decoding (`+` to space and `%XX` percent-decoding):
+- `query_opt: RequestContext, String => < String | >` — Optional query parameter.
+- `query: RequestContext, String => < String | HttpError >` — Required query parameter (`400 Bad Request` if missing or malformed).
+- `query_int: RequestContext, String => < Int | HttpError >` — Signed integer query parameter (`400 Bad Request` if missing or non-integer).
+- `query_params: RequestContext => < RouteParams | HttpError >` — All parsed query key-value pairs.
+
+### Headers, Bearer Tokens & Cookies
+Header lookups are case-insensitive and zero-copy against the connection's ring buffer:
+- `header_opt: RequestContext, String => < String | >` — Optional request header.
+- `header: RequestContext, String => < String | HttpError >` — Required request header (`400 Bad Request` if missing).
+- `bearer_token: RequestContext => < String | HttpError >` — Extracts `<token>` from `Authorization: Bearer <token>` (`401 Unauthorized` if missing or invalid scheme).
+- `cookie_opt: RequestContext, String => < String | >` — Extracts a named cookie from the `Cookie` header.
+- `cookie: RequestContext, String => < String | HttpError >` — Required cookie (`401 Unauthorized` if missing).
+
+### Request Bodies (JSON & Form URL-Encoded)
+The bounded request body is available directly on `ctx.body: String` in fast handlers:
+- `json_body: RequestContext => < json::Value | HttpError >` — Parses `ctx.body` using `std/json` (`400 Bad Request` if empty or invalid JSON).
+- `json_field: json::Value, String => < json::Value | HttpError >` — Looks up a key on a JSON object (`422 Unprocessable Entity` if not an object or field is missing).
+- `json_str: json::Value, String => < String | HttpError >` — Extracts a string field (`422` on missing/wrong type).
+- `json_int: json::Value, String => < Int | HttpError >` — Extracts an exact integer field (`422` on missing/wrong type).
+- `json_num: json::Value, String => < Float | HttpError >` — Extracts a floating-point number field (`422` on missing/wrong type).
+- `json_bool: json::Value, String => < <> | HttpError >` — Extracts a boolean `Flag` field (`422` on missing/wrong type).
+- `form_body: RequestContext => < RouteParams | HttpError >` — Parses an `application/x-www-form-urlencoded` request body (`400 Bad Request` if malformed). Use `get_param(params, "field")` to read fields.
+
+---
+
+## 5. Responses, Cookies & Error Constructors
+
+### Response Constructors
+| Function | Signature | Status & Content-Type |
+| :--- | :--- | :--- |
+| `ok_text` | `String => Response` | `200 OK` (`text/plain; charset=utf-8`) |
+| `ok_html` | `String => Response` | `200 OK` (`text/html; charset=utf-8`) |
+| `ok_json` | `String => Response` | `200 OK` (`application/json`) |
+| `created_json` | `String => Response` | `201 Created` (`application/json`) |
+| `no_content` | `() => Response` | `204 No Content` (empty body) |
+| `redirect` | `Int, String => Response` | `301`/`302`/`303`/`307`/`308` with `Location` header |
+
+### Response Modifiers (Pipeable with `$>`)
+```dva
+res = ok_json("{\"ok\":true}")
+   $> with_status(201)
+   $> with_header("X-Request-Id", "req-01")
+   $> with_cookie("sid", "abc123", "Path=/; HttpOnly; SameSite=Lax")
+```
+- `with_status: Response, Int => Response`
+- `with_header: Response, String, String => Response`
+- `with_cookie: Response, String, String, String => Response`
+
+### Error Constructors (`HttpError`)
+- `err_bad_request: String => HttpError` (`400 Bad Request`)
+- `err_unauthorized: String => HttpError` (`401 Unauthorized`)
+- `err_forbidden: String => HttpError` (`403 Forbidden`)
+- `err_not_found: String => HttpError` (`404 Not Found`)
+- `err_unprocessable: String => HttpError` (`422 Unprocessable Entity`)
+- `err_internal: String => HttpError` (`500 Internal Server Error`)
+
+---
+
+## 6. Composable Middleware
+
+Route registration functions (`get`, `post`, `put`, `delete`, `patch`) accept either a bare `AppHandler` or a tuple record `(mw1, mw2, ..., handler)` chaining any number of `Middleware` functions (`AppHandler => AppHandler`) before the final handler:
+
+- `with_security_headers: Middleware` — Appends `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
+- `with_cors: String => Middleware` — Appends `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, and `Access-Control-Allow-Headers` to successful responses.
+- `with_bearer_auth: (String => <>) => Middleware` — Extracts and validates `Authorization: Bearer <token>` using the predicate before calling the inner handler, returning `401 Unauthorized` on failure.
+
+```dva
+check_token: String => <>
+check_token = tok => tok == "my_secret_token"
+
+get(a, "/", (with_security_headers, home_handler))
+get(a, "/users/:id", (with_security_headers, with_cors("*"), get_user))
+post(a, "/items", (with_bearer_auth(check_token), create_item))
+
+// Or using a trailing $ indented block:
+get(a, "/users/:id") $
+   with_security_headers
+   with_cors("*")
+   get_user
+```
+
+---
+
+## 7. Pug Templating & Safe HTML Rendering
+
+Edvin includes a built-in indentation-driven **Pug** template engine (`src/pug.dva`) alongside single-pass HTML escaping helpers.
+
+### Pug Template Functions
+
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `pug` | `String => String` | Renders a Pug template string into HTML. |
+| `ok_pug` | `String => Response` | Renders a Pug template and returns `200 OK` (`text/html; charset=utf-8`). |
+| `pug_with` | `String, json::Value => String` | Renders a Pug template with a `json::Value` data context (`#{var}`, `if`, `each`). |
+| `ok_pug_with` | `String, json::Value => Response` | Renders a Pug template with a `json::Value` context and returns `200 OK` HTML. |
+| `pug_json` | `String, String => < String | HttpError >` | Parses a JSON context string and renders a Pug template (`500` on invalid JSON). |
+| `ok_pug_json` | `String, String => < Response | HttpError >` | Parses a JSON context string and returns a `200 OK` HTML response. |
+| `escape_html` | `String => String` | Single-pass `Builder` entity escaping for `&`, `<`, `>`, `"`, and `'`. |
+| `html_page` | `String, String => String` | Wraps an escaped page `<title>` and an HTML body fragment in an HTML5 document shell. |
+
+### Supported Pug Syntax
+- **Doctype**: `doctype html` $\rightarrow$ `<!DOCTYPE html>`
+- **Tags & Shorthands**: Standard tags (`html`, `head`, `body`, `main`, `h1`, `p`, `ul`, `li`), implicit `div` (`#app`, `.card`), and chained `#id.class1.class2` selectors.
+- **Attributes**: `a(href="/docs", target="_blank")` and boolean attributes `input(type="checkbox", checked, disabled)`. `class="..."` attributes merge automatically with `.class` shorthands.
+- **Void & Self-Closing Elements**: Standard HTML5 void tags (`meta`, `img`, `input`, `br`, `hr`, `link`, etc.) and explicit `/` self-closing tags omit closing tags automatically.
+- **Buffered Escaped (`=`) & Unescaped (`!=`) Content**:
+  - `h1= Hello, ${raw_name}!` automatically HTML-escapes the buffered text after `=`.
+  - `div!= trusted_html` emits raw unescaped HTML.
+- **Inline Tag Chaining (`:`)**: `li: a(href="/") Home` $\rightarrow$ `<li><a href="/">Home</a></li>`.
+- **Piped Text (`|`) & Raw Text Blocks (`.`)**:
+  - `| Plain text line` appends text inside the parent block.
+  - `script.` or `style.` or `p.` treats the entire indented block as raw text while preserving relative indentation.
+- **Comments**: `//- unbuffered comment` (omitted from output) and `// buffered comment` (`<!-- buffered comment-->`).
+- **Context Interpolation & Control Flow** (with `pug_with` / `pug_json` / `ok_pug_json`):
+  - `#{user.name}` (HTML-escaped interpolation) and `!{user.bio_html}` (unescaped interpolation) with dotted path lookup.
+  - `if cond`, `unless cond`, `else if cond`, `else` (supports `!cond` negation and JSON truthiness).
+  - `each item in list` and `each item, idx in list` array iteration.
+
+### Example 1: Inline Pug with Native Edva String Interpolation (`ok_pug`)
+Use `=` on tags containing untrusted `${...}` values so Pug automatically HTML-escapes the output, and frame the template with `"""` so attributes don't need quote escaping:
+
+```dva
+home_handler: RequestContext => < Response | HttpError >
+home_handler = ctx =>
+   raw_name = query_opt(ctx, "name") |_| "World"
+   <+ ok_pug("""
+      doctype html
+      html(lang="en")
+         head
+            meta(charset="utf-8")
+            title Hello Web
+         body
+            main#app.container
+               h1= Hello, ${raw_name}!
+               p Powered by Edvin
+      """) ->
+```
+
+### Example 2: Context-Driven Pug with Loops & Conditionals (`ok_pug_json`)
+```dva
+profile_handler: RequestContext => < Response | HttpError >
+profile_handler = ctx =>
+   tpl = """
+      doctype html
+      html
+         body
+            section.profile
+               h1 #{user.name}
+               if user.admin
+                  span.badge Admin
+               else
+                  span.badge Member
+               ul.skills
+                  each skill, idx in skills
+                     li(data-idx=idx) #{idx}: #{skill}
+      """
+   data = """
+      {
+         "user": { "name": "Ada <Lovelace>", "admin": true },
+         "skills": ["Edva", "io_uring"]
+      }
+      """
+   ok_pug_json(tpl, data)
+```
+
+---
+
+## 8. Client-Side WebAssembly Frontend (`#use "@edvin/web"` & `wasm_script`)
+
+Edvin includes a built-in client-side WebAssembly bridge (`src/web.dva`, imported as `@edvin/web`) and a server-side loader helper (`wasm_script`) so you can write both your backend server and your interactive browser frontend in **Edva** with zero hand-written JavaScript glue.
+
+### How It Works
+1. **Write client code in Edva** (e.g. `src/client.dva`) importing `#use(import) "@edvin/web"`.
+2. **Compile to WebAssembly** using `edva -target wasm32-unknown-unknown`:
+   ```bash
+   mkdir -p public
+   edva -target wasm32-unknown-unknown src/client.dva -o public/client.wasm
+   ```
+   The full Edva runtime—including string interpolation (`"Count: ${n}"`), builders, records, choices, and mutable globals (`::=`)—compiles into a compact (~12 KB) `.wasm` module.
+3. **Serve & mount from Edvin** (`src/main.dva`):
+   - Call `static_dir(a, "./public")` so Edvin serves `/client.wasm` with `Content-Type: application/wasm`.
+   - Embed `div!= ${wasm_script("/client.wasm")}` in your Pug template (or append `wasm_script("/client.wasm")` to your HTML string).
+   - On page load, `wasm_script` fetches and instantiates `/client.wasm`, wires the `@edvin/web` host bridge, executes top-level initialization statements in `client.dva`, and dispatches DOM events (`on_event`) and animation frames (`on_frame`) back into WebAssembly, automatically reclaiming temporary arena allocations across frames.
+
+### Server-Side Loader Helper (`@edvin`)
+
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `wasm_script` | `String => String` | Returns a `<script>` tag that loads and instantiates `wasm_url` with the `@edvin/web` DOM, Event, 2D Canvas, and runtime host bridge. |
+
+### Client-Side API Reference (`#use(import) "@edvin/web"`)
+
+#### Console & DOM Manipulation
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `console_log` | `String => ()` | Logs a UTF-8 string to the browser developer console (`console.log`). |
+| `set_text` | `String, String => ()` | Sets `textContent` on all elements matching `selector`. |
+| `set_html` | `String, String => ()` | Sets `innerHTML` on all elements matching `selector`. |
+| `set_attr` | `String, String, String => ()` | Sets attribute `name` to `value` on all elements matching `selector`. |
+| `set_style` | `String, String, String => ()` | Sets inline style property `prop` to `value` on all elements matching `selector`. |
+| `add_class` | `String, String => ()` | Adds CSS class `cls` to all elements matching `selector`. |
+| `remove_class` | `String, String => ()` | Removes CSS class `cls` from all elements matching `selector`. |
+| `toggle_class` | `String, String => Int` | Toggles CSS class `cls` on the first element matching `selector` (`1` if present, `0` if removed). |
+| `get_value` | `String => String` | Reads the `.value` of the first `<input>`, `<textarea>`, or `<select>` matching `selector` into an Edva `String`. |
+| `set_value` | `String, String => ()` | Sets the `.value` of all form controls matching `selector`. |
+
+#### DOM Event Binding
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `on` | `String, String, Int => ()` | Listens for `event_name` (e.g. `"click"`, `"input"`, `"contextmenu"`) on `selector` and calls `#export` `on_event(id)`. |
+| `on_click` | `String, Int => ()` | Shorthand for `on(selector, "click", id)`. |
+| `on_input` | `String, Int => ()` | Shorthand for `on(selector, "input", id)`. |
+| `mouse_x` | `() => Float` | Element-relative X coordinate of the most recent mouse/pointer event (scaled to `<canvas>` pixel width if on a canvas). |
+| `mouse_y` | `() => Float` | Element-relative Y coordinate of the most recent mouse/pointer event (scaled to `<canvas>` pixel height if on a canvas). |
+| `mouse_button` | `() => Int` | Mouse button (`0` = left, `1` = middle, `2` = right) of the most recent mouse event. |
+
+#### 2D Canvas, Animation Loop & Math
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `canvas_clear` | `String, String => ()` | Clears a `<canvas>` matching `selector` with CSS color `color` (e.g. `"#0f172a"`). |
+| `canvas_rect` | `String, Float, Float, Float, Float, String => ()` | Draws a filled rectangle `(x, y, w, h)` on `selector` with CSS fill `color`. |
+| `canvas_circle` | `String, Float, Float, Float, String => ()` | Draws a filled circle `(x, y, radius)` on `selector` with CSS fill `color`. |
+| `canvas_line` | `String, Float, Float, Float, Float, Float, String => ()` | Draws a line `(x1, y1)` to `(x2, y2)` with `width` and CSS stroke `color`. |
+| `canvas_text` | `String, String, Float, Float, String, String => ()` | Draws `text` at `(x, y)` on `selector` with CSS `font` and `color`. |
+| `canvas_put_rgba` | `String, Addr, Int, Int => ()` | Blits a `w * h * 4` RGBA byte buffer (`rgba_ptr`, e.g. `&buf`) onto a `<canvas>` matching `selector` via `putImageData`. |
+| `request_frame` | `() => ()` | Schedules `requestAnimationFrame` to call `#export` `on_frame(time_ms: Float)`. |
+| `now_ms` | `() => Float` | Returns `performance.now()` in milliseconds. |
+| `sin` | `Float => Float` | Host `Math.sin(x)`. |
+| `cos` | `Float => Float` | Host `Math.cos(x)`. |
+| `sqrt` | `Float => Float` | Host `Math.sqrt(x)`. |
+| `log` | `Float => Float` | Host `Math.log(x)`. |
+
+### Writing Client Callbacks & Persistent State (`#export` and `::name`)
+
+- **Top-Level Initialization**: Any statements at the top level of `src/client.dva` execute automatically as soon as `client.wasm` finishes loading in the browser. Use top-level code to register `on_click` / `on_input` listeners, render initial DOM state, and start `request_frame!`.
+- **Mutable Module State (`::name`)**: Declare module-level mutable state with the `::` prefix (e.g. `::count = 3` at top level and `count = count + 1` inside callbacks) for state that persists across events and animation frames.
+- **Exported Callbacks (`#export`)**: Mark `on_event: Int => ()` and `on_frame: Float => ()` inside an `#export` block so the WebAssembly module exports them to the `@edvin/web` bridge.
+
+### End-to-End Example
+
+#### 1. Client WebAssembly Module (`src/client.dva`)
+```dva
+#use(import) "@edvin/web"
+
+::count = 3
+::speed = 1.0
+
+update_ui: () => ()
+update_ui = !=>
+   set_text("#wasm-count", "${count}")
+   set_text("#wasm-status", "Active particles: ${count} | Speed: ${speed}x")
+
+#export
+   on_event: Int => ()
+   on_event = id =>
+      id
+         [1]
+            count > 1 | count = count - 1
+            update_ui!
+         [2]
+            count < 24 | count = count + 1
+            update_ui!
+         [3]
+            count = 3
+            speed = 1.0
+            update_ui!
+         [4]
+            name = get_value("#wasm-input")
+            label = ?name > 0 | name | "Edva Explorer"
+            set_text("#wasm-greeting", "Hello from WebAssembly, ${label}!")
+
+   on_frame: Float => ()
+   on_frame = time_ms =>
+      t = (time_ms / 1000.0) * speed
+      canvas_clear("#wasm-canvas", "#0f172a")
+      cx = 210.0
+      cy = 110.0
+      canvas_circle("#wasm-canvas", cx, cy, 10.0, "#38bdf8")
+
+      n = count
+      n @ i =>
+         angle = t + (Float(i) * 6.2831853) / Float(n)
+         radius = 55.0 + 18.0 * sin(t * 1.5 + Float(i))
+         px = cx + cos(angle) * radius
+         py = cy + sin(angle) * radius
+         hue = (i * 360) / n
+         canvas_line("#wasm-canvas", cx, cy, px, py, 1.5, "rgba(148, 163, 184, 0.35)")
+         canvas_circle("#wasm-canvas", px, py, 8.0, "hsl(${hue}, 85%, 62%)")
+
+      request_frame!
+
+on_click("#btn-dec", 1)
+on_click("#btn-inc", 2)
+on_click("#btn-reset", 3)
+on_input("#wasm-input", 4)
+update_ui!
+request_frame!
+```
+
+#### 2. Server Entry (`src/main.dva`)
+```dva
+#use(import) @edvin
+
+home_handler: RequestContext => < Response | HttpError >
+home_handler = ctx =>
+   raw_name = query_opt(ctx, "name") |_| "World"
+   <+ ok_pug("""
+      doctype html
+      html(lang="en")
+         head
+            meta(charset="utf-8")
+            title Hello Web — Edva + Edvin + WebAssembly
+            link(rel="stylesheet", href="/style.css")
+         body
+            main#app.container
+               h1= Hello, ${raw_name}!
+               input#wasm-input(type="text", placeholder="Type your name...")
+               p#wasm-greeting Hello from WebAssembly, Edva Explorer!
+               .controls
+                  button#btn-dec -1
+                  span#wasm-count.badge 3
+                  button#btn-inc +1
+                  button#btn-reset Reset
+               p#wasm-status.muted Active particles: 3 | Speed: 1x
+               canvas#wasm-canvas(width="420", height="220")
+            div!= ${wasm_script("/client.wasm")}
+      """) ->
+
+a = app("0.0.0.0", 8080)
+get(a, "/", (with_security_headers, home_handler))
+static_dir(a, "./public")
+serve(a, 2)
+```
+
+#### 3. Configure `edva.ccl` Targets & Build
+Declare both your WebAssembly frontend and server binary targets in `edva.ccl`:
+```ccl
+name = hello_web
+version = 0.1.0
+edva = 1.4.2
+
+dependencies =
+  edvin =
+    path = ../edvin
+
+targets =
+  client =
+    src = src/client.dva
+    out = public/client.wasm
+    target = wasm32-unknown-unknown
+    opt = -O3
+    cflags =
+      = -msimd128
+  hello_web =
+    src = src/main.dva
+    out = hello_web
+    opt = -O3
+```
+
+Then build everything with a single command:
+```bash
+edva build
+./hello_web
+```
+
+---
+
+## 9. Multi-Worker Architecture Notes
+
+- **Share-Nothing Workers**: When `serve(a, n)` runs with `n > 1`, each worker runs in its own OS process with an independent `io_uring` ring and memory space. In-memory globals are private to each worker process; persist shared application state in an external store or database.
+- **Per-Request Arena Reset**: Each connection resets its request arena after sending a response, so strings, builders, and JSON values allocated inside a handler are reclaimed in $O(1)$ time with zero garbage collection pauses.
+- **Fast vs. Blocking Handlers**: Use standard fast routes (`get`, `post`, etc.) for all in-memory, JSON, HTML, and non-blocking handlers. Use `get_blocking` / `post_blocking` when a route must perform slow synchronous C FFI or blocking disk/subprocess work that would otherwise stall a worker's `io_uring` event loop.
+

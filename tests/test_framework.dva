@@ -1,0 +1,300 @@
+// tests/test_framework.dva - Comprehensive unit and end-to-end tests for the Edvin Web Framework API.
+
+#use libc
+#use io
+#use str
+#use json
+#use "src/ring_buf"
+#use "src/http"
+#use "src/parser"
+#use "src/handler"
+#use "src/middleware"
+#use "src/html"
+#use "src/net"
+#use "src/server"
+#use "src/edvin"
+
+assert: <>, String => ()
+assert = cond, msg =>
+   !cond
+      |
+         io::out $ "Assertion failed: " + msg
+         libc::exit(1)
+
+contains_sub: String, String => <>
+contains_sub = hay, needle =>
+   hlen = ?hay
+   nlen = ?needle
+   nlen == 0 |+>
+   hlen < nlen |->
+   limit = hlen - nlen + 1
+   found' = <->
+   limit @ i =>
+      hay(i..(i + nlen)) == needle
+         |
+            found' = <+>
+            -->
+   found'
+
+check_token: String => <>
+check_token = tok =>
+   tok == "secret123"
+
+get_user_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+get_user_handler = ctx =>
+   uid = edvin::param_int(ctx, "id")--!
+   lang = edvin::query_opt(ctx, "lang") | l => l | "en"
+   res = edvin::ok_json("{\"id\":" + str::from_int(uid) + ",\"lang\":\"" + lang + "\"}") $> edvin::with_cookie("visited", "1", "Path=/; HttpOnly")
+   <+ res ->
+
+create_item_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+create_item_handler = ctx =>
+   doc = edvin::json_body(ctx)--!
+   name = edvin::json_str(doc, "name")--!
+   qty = edvin::json_int(doc, "qty")--!
+   qty !> 0 | --| <- edvin::err_unprocessable("qty must be positive") +>
+   <+ edvin::created_json("{\"name\":\"" + name + "\",\"qty\":" + str::from_int(qty) + "}") ->
+
+html_greeting_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+html_greeting_handler = ctx =>
+   raw_name = edvin::query(ctx, "name")--!
+   safe_name = edvin::escape_html(raw_name)
+   doc = edvin::html_page("Welcome <User>", "<h1>Hello, " + safe_name + "!</h1>")
+   <+ edvin::ok_html(doc) ->
+
+pug_view_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+pug_view_handler = ctx =>
+   raw_user = edvin::query(ctx, "user")--!
+   <+ edvin::ok_pug("
+      doctype html
+      html(lang=\"en\")
+         head
+            meta(charset=\"utf-8\")
+            title Edvin Pug
+         body
+            main#app.container
+               h1= Hello, ${raw_user}!
+               ul.nav
+                  li: a(href=\"/\") Home
+   ") ->
+
+client_connect: Int => Int
+client_connect = port =>
+   fd = libc::socket(net::AF_INET, net::SOCK_STREAM, 0)
+   assert(fd !< 0, "client socket created")
+   ip_opt = net::parse_ipv4("127.0.0.1")
+   ip_addr = ip_opt | ip => ip | 0
+   addr = net::SockAddrIn((
+      sin_family = i16(net::AF_INET),
+      sin_port = i16(net::htons(port)),
+      sin_addr = i32(ip_addr),
+      sin_zero = 0
+   ))
+   rc = libc::connect(fd, &addr, 16)
+   assert(rc == 0, "client connected to server")
+   fd
+
+client_send_str: Int, String => ()
+client_send_str = fd, msg =>
+   sent = libc::send(fd, msg, ?msg, 0)
+   assert(sent == ?msg, "all request bytes sent")
+
+client_read_str: Int => String
+client_read_str = fd =>
+   b = {0x1000}
+   n = libc::recv(fd, &b, 0x1000, 0)
+   assert(n > 0, "bytes received from server")
+   ?b = n
+   +b
+
+pump_server: server::Server => ()
+pump_server = srv =>
+   10 @
+      server::server_wait(srv, 5)
+      server::server_poll(srv)
+
+main: () => Int
+main = !=>
+   // --- Part 1: Unit Tests for Extractors, Response Builders, Middleware, HTML, and Pug ---
+   p = parser::new_parser(parser::default_limits!)
+   rb = ring_buf::new(0x1000)
+   raw_req =
+      "POST /users/42?page=3&q=hello+world%21&neg=-15 HTTP/1.1\r\n" +
+      "Host: localhost:8080\r\n" +
+      "X-Custom: Val123\r\n" +
+      "Authorization: Bearer secret123\r\n" +
+      "Cookie: theme=dark; sid=abc_session; lang=en\r\n\r\n"
+   ring_buf::write_str(rb, raw_req)
+
+   step_res = parser::step(p, rb)
+   step_res
+      [HeadReady head]
+         params = http::RouteParams()
+         params += ("id", "42")
+         params += ("neg_id", "-7")
+         params += ("bad_id", "12abc")
+         body_json = "{\"title\":\"edva\",\"count\":10,\"ratio\":2.5,\"active\":true}"
+         ctx = (head = head, params = params, raw_buf = rb, body = body_json)
+
+         // Extractors
+         assert((edvin::param_int(ctx, "id") | v => v | 0) == 42, "param_int id == 42")
+         assert((edvin::param_int(ctx, "neg_id") | v => v | 0) == -7, "param_int neg_id == -7")
+         assert((edvin::query(ctx, "q") | s => s | "") == "hello world!", "query form_decode")
+         assert((edvin::query_int(ctx, "neg") | n => n | 0) == -15, "query_int neg")
+         assert((edvin::header(ctx, "x-custom") | s => s | "") == "Val123", "header extractor")
+         assert((edvin::bearer_token(ctx) | s => s | "") == "secret123", "bearer_token")
+         assert((edvin::cookie(ctx, "sid") | s => s | "") == "abc_session", "cookie sid")
+
+         // Form body
+         ctx_form = (head = head, params = params, raw_buf = rb, body = "user=alice+smith&role=admin%2Bops")
+         fps = edvin::form_body(ctx_form)!!
+         assert((edvin::get_param(fps, "user") | s => s | "") == "alice smith", "form_body user")
+         assert((edvin::get_param(fps, "role") | s => s | "") == "admin+ops", "form_body role")
+
+         // HTML escaping
+         escaped = edvin::escape_html("<script src=\"x\">a & 'b'</script>")
+         assert(escaped == "&lt;script src=&quot;x&quot;&gt;a &amp; &#39;b&#39;&lt;/script&gt;", "escape_html")
+
+         // Pug inline template test: doctype, #id.class, attrs, void tags, = escaped, != unescaped, | pipe, : chain, . block, comments
+         unsafe_tag = "<b>bold</b>"
+         pug_out = edvin::pug("
+            doctype html
+            //- unbuffered comment should be omitted
+               ignored child
+            // buffered comment
+            #main.box.highlight(data-id=\"9\", class=\"extra\", disabled)
+               input(type=\"text\", name=\"q\", required)
+               h2= Title ${unsafe_tag}
+               div!= ${unsafe_tag}
+               ul
+                  li: a(href=\"/docs\") Docs
+               p
+                  | Line 1
+                  |  Line 2
+               style.
+                  body {
+                    margin: 0;
+                  }
+         ")
+         expected_pug = "<!DOCTYPE html><!-- buffered comment--><div id=\"main\" class=\"box highlight extra\" data-id=\"9\" disabled>" +
+            "<input type=\"text\" name=\"q\" required>" +
+            "<h2>Title &lt;b&gt;bold&lt;/b&gt;</h2>" +
+            "<div><b>bold</b></div>" +
+            "<ul><li><a href=\"/docs\">Docs</a></li></ul>" +
+            "<p>Line 1 Line 2</p>" +
+            "<style>body {\n  margin: 0;\n}</style></div>"
+         assert(pug_out == expected_pug, "inline pug rendering")
+
+         // Pug context-driven template test: #{var}, !{var}, dotted paths, if/else, each item, idx in list
+         ctx_tpl = "
+            section.profile
+               h1 #{user.name}
+               div.bio !{user.bio_html}
+               if user.admin
+                  span.badge Admin
+               else
+                  span.badge Member
+               unless user.banned
+                  p Active account
+               ul.skills
+                  each skill, idx in skills
+                     li(data-idx=idx) #{idx}: #{skill}
+            "
+         ctx_json = "
+            {
+               \"user\": {
+                  \"name\": \"Ada <Lovelace>\",
+                  \"bio_html\": \"<em>Mathematician</em>\",
+                  \"admin\": true,
+                  \"banned\": false
+               },
+               \"skills\": [\"Edva\", \"C++ & LLVM\"]
+            }
+            "
+         ctx_pug = edvin::pug_json(ctx_tpl, ctx_json)!!
+         expected_ctx_pug = "<section class=\"profile\">" +
+            "<h1>Ada &lt;Lovelace&gt;</h1>" +
+            "<div class=\"bio\"><em>Mathematician</em></div>" +
+            "<span class=\"badge\">Admin</span>" +
+            "<p>Active account</p>" +
+            "<ul class=\"skills\">" +
+            "<li data-idx=\"0\">0: Edva</li>" +
+            "<li data-idx=\"1\">1: C++ &amp; LLVM</li>" +
+            "</ul></section>"
+         assert(ctx_pug == expected_ctx_pug, "context-driven pug_json rendering")
+
+         // Response constructors & modifiers
+         redir = edvin::redirect(303, "/login") $> edvin::with_header("X-Reason", "Auth")
+         assert(redir.status == 303, "redirect status 303")
+         assert(?redir.headers == 2, "redirect + with_header count")
+      | assert(<->, "expected HeadReady")
+
+   // --- Part 2: End-to-End Live Server Tests via edvin::app ---
+   port = 19098
+   my_app = edvin::app("127.0.0.1", port)
+   edvin::get(my_app, "/users/:id", (edvin::with_security_headers, edvin::with_cors("*"), get_user_handler))
+   edvin::post(my_app, "/items", (edvin::with_bearer_auth(check_token), create_item_handler))
+   edvin::get(my_app, "/html", html_greeting_handler)
+   edvin::get(my_app, "/pug", pug_view_handler)
+
+   srv = edvin::to_server(my_app, 1)!!
+
+   // 1. Valid GET /users/42?lang=fr with CORS, Security Headers, and Set-Cookie
+   c1 = client_connect(port)
+   client_send_str(c1, "GET /users/42?lang=fr HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   pump_server(srv)
+   resp1 = client_read_str(c1)
+   assert(contains_sub(resp1, "HTTP/1.1 200 OK"), "GET /users/42 status 200")
+   assert(contains_sub(resp1, "Access-Control-Allow-Origin: *"), "CORS header present")
+   assert(contains_sub(resp1, "X-Content-Type-Options: nosniff"), "Security header nosniff present")
+   assert(contains_sub(resp1, "Set-Cookie: visited=1; Path=/; HttpOnly"), "Set-Cookie header present")
+   assert(contains_sub(resp1, "{\"id\":42,\"lang\":\"fr\"}"), "JSON response body matches")
+
+   // 2. Invalid integer path param on same keep-alive connection -> automatic 400 Bad Request
+   client_send_str(c1, "GET /users/not_a_number HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   pump_server(srv)
+   resp2 = client_read_str(c1)
+   assert(contains_sub(resp2, "HTTP/1.1 400 Bad Request"), "Invalid param_int returns 400")
+   assert(contains_sub(resp2, "Invalid integer path parameter: id"), "Error message body")
+
+   // 3. Protected POST /items without valid Bearer token -> 401 Unauthorized
+   bad_body = "{\"name\":\"widget\",\"qty\":5}"
+   req3 = "POST /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong_token\r\nContent-Length: " +
+      str::from_int(?bad_body) + "\r\n\r\n" + bad_body
+   client_send_str(c1, req3)
+   pump_server(srv)
+   resp3 = client_read_str(c1)
+   assert(contains_sub(resp3, "HTTP/1.1 401 Unauthorized"), "with_bearer_auth rejects bad token with 401")
+
+   // 4. Protected POST /items with valid Bearer token and JSON body -> 201 Created
+   req4 = "POST /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nContent-Length: " +
+      str::from_int(?bad_body) + "\r\n\r\n" + bad_body
+   client_send_str(c1, req4)
+   pump_server(srv)
+   resp4 = client_read_str(c1)
+   assert(contains_sub(resp4, "HTTP/1.1 201 Created"), "POST /items returns 201 Created")
+   assert(contains_sub(resp4, "{\"name\":\"widget\",\"qty\":5}"), "POST /items JSON payload")
+
+   // 5. HTML view with XSS payload escaped
+   client_send_str(c1, "GET /html?name=%3Cscript%3Ealert(1)%3C%2Fscript%3E HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   pump_server(srv)
+   resp5 = client_read_str(c1)
+   assert(contains_sub(resp5, "HTTP/1.1 200 OK"), "GET /html returns 200 OK")
+   assert(contains_sub(resp5, "<title>Welcome &lt;User&gt;</title>"), "HTML title escaped")
+   assert(contains_sub(resp5, "<h1>Hello, &lt;script&gt;alert(1)&lt;/script&gt;!</h1>"), "HTML body escaped")
+
+   // 6. Pug view with XSS payload auto-escaped via `h1=`
+   client_send_str(c1, "GET /pug?user=%3Cimg%20onerror%3D1%3E HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   pump_server(srv)
+   resp6 = client_read_str(c1)
+   assert(contains_sub(resp6, "HTTP/1.1 200 OK"), "GET /pug returns 200 OK")
+   assert(contains_sub(resp6, "<main id=\"app\" class=\"container\">"), "Pug #id.class rendered")
+   assert(contains_sub(resp6, "<h1>Hello, &lt;img onerror=1&gt;!</h1>"), "Pug h1= auto-escaped")
+   assert(contains_sub(resp6, "<ul class=\"nav\"><li><a href=\"/\">Home</a></li></ul>"), "Pug li: a inline chain rendered")
+
+   libc::close(c1)
+   server::server_close(srv)
+   0
+
+main!
+

@@ -34,14 +34,16 @@ main = !=>
    assert(!<>(net::parse_ipv4("abc.def.ghi.jkl")), "non-numeric rejected")
    assert(!<>(net::parse_ipv4("")), "empty string rejected")
 
-   // 2. SO_REUSEPORT listener creation
+   // 2. SO_REUSEPORT listener creation & ensure_port_free detection
    // Port 18081 for testing
+   assert(<>(net::ensure_port_free("127.0.0.1", 18081)), "port 18081 initially free")
    l1_res = net::create_listener("127.0.0.1", 18081, 128)
    l1_res
       | lfd1 =>
          assert(lfd1 !< 0, "listener 1 created")
+         assert(!<>(net::ensure_port_free("127.0.0.1", 18081)), "ensure_port_free detects active SO_REUSEPORT listener")
 
-         // Second listener on same port succeeds due to SO_REUSEPORT
+         // Second worker listener on same port succeeds due to SO_REUSEPORT
          l2_res = net::create_listener("127.0.0.1", 18081, 128)
          l2_res
             | lfd2 =>
@@ -51,6 +53,7 @@ main = !=>
                assert(<->, "expected SO_REUSEPORT bind to succeed: " + err)
 
          net::close_socket(lfd1)
+         assert(<>(net::ensure_port_free("127.0.0.1", 18081)), "port 18081 free after closing listener")
       | err =>
          assert(<->, "create_listener failed: " + err)
 

@@ -342,7 +342,7 @@ dispatch_request = w, c, head =>
                h_opt = r.fast_cb | h => <+ h +> | handler::get_fast(w.registry, r.handler_name)
                h_opt
                   | h_fn =>
-                     ctx = (head = head, params = params)
+                     ctx = (head = head, params = params, raw_buf = c.in_buf, body = +c.request_body)
                      outc = h_fn(ctx)
                      outc
                         [Respond res]
@@ -595,7 +595,7 @@ handle_poll = w, cid, res =>
    c_opt = conn::table_complete(w.conns, cid)
    c_opt
       | c =>
-         (res < 0 || (res .&. 56 != 0))
+         (res < 0 || ((res .&. 56) != 0))
             |
                c.file_fd !< 0
                   |

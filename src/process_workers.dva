@@ -6,10 +6,10 @@
 #use sys
 #use "config"
 #use "handler"
+#use "net"
 #use "server"
 #use "worker"
 #use "conn"
-#use "edvin"
 
 #foreign "c"
    getpid : () => Int
@@ -37,7 +37,7 @@ install_signals = !=>
 
 announce: config::Config, Int => ()
 announce = cfg, count =>
-   io::outs $ "edvin " + edvin::version! + " listening on http://" +
+   io::outs $ "edvin 0.1.0 listening on http://" +
       cfg.listen.address + ":" + str::from_int(cfg.listen.port) +
       " (" + str::from_int(count) + " worker process" + (count == 1 | "" | "es") + ")"
 
@@ -152,7 +152,7 @@ run_child = cfg, reg, control, owner =>
    // The guard closes the race where the supervisor dies before prctl.
    prctl(1, 9, 0, 0, 0) != 0 || getppid! != owner | --| 1
    stopping | --| 0
-   created = server::server_new(cfg, reg, 1)
+   created = server::server_new_unchecked(cfg, reg, 1)
    created
       | srv =>
          ready = libc::send(control, "R", 1, 16384)
@@ -180,9 +180,18 @@ run: config::Config, handler::Registry, Int => Int
 run = cfg, reg, count =>
    stopping ::= <->
    install_signals!
+   port_err' = ++""
+   net::ensure_port_free(cfg.listen.address, cfg.listen.port)
+      | (port_err' = ++"")
+      | err => (port_err' = err)
+   ?port_err' > 0
+      |
+         io::errs $ "edvin: server initialization failed: " + port_err'
+         close_roots(cfg)
+         --| 1
    count == 1
       |
-         created = server::server_new(cfg, reg, 1)
+         created = server::server_new_unchecked(cfg, reg, 1)
          created
             | srv =>
                announce(cfg, 1)

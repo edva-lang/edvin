@@ -63,7 +63,7 @@ main: () => Int
 main = !=>
    test_port = 19095
 
-   cfg_text = """
+   cfg_text = "
       listen =
         address = 127.0.0.1
         port = 19095
@@ -86,7 +86,7 @@ main = !=>
               path = /plaintext
               handler = bench::plaintext
               mode = fast
-      """
+      "
 
    cfg_res = config::parse_config(cfg_text, "cli_test.ccl")
    cfg = cfg_res!!

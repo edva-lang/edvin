@@ -48,38 +48,7 @@ router_new = !=> Router((Routes()))
 // Percent-decodes a string. Rejects invalid escapes or embedded NUL bytes.
 percent_decode: String => < String | >
 percent_decode = s =>
-   slen = ?s
-   out = {slen}
-   i' = 0
-   0.. @
-      i' !< slen | -->
-      c = s(i')
-      c == 37
-         |
-            // Found '%'
-            i' + 2 !< slen |-->
-            h1 = s(i' + 1)
-            h2 = s(i' + 2)
-            !str::is_hex(h1) || !str::is_hex(h2) |-->
-            v1 = hex_val(h1)
-            v2 = hex_val(h2)
-            byte_val = (v1 .<. 4) + v2
-            // Reject embedded NUL byte
-            byte_val == 0 |-->
-            out += byte_val
-            i' = i' + 3
-         |
-            out += c
-            i' = i' + 1
-   <+ +out +>
-
-hex_val: Int => Int
-hex_val = c =>
-   str::is_digit(c)
-      | c - '0'
-      | c !< 'A' && c !> 'F'
-         | c - 'A' + 10
-         | c - 'a' + 10
+   http::percent_decode(s)
 
 // Splits a path string into segment strings by '/' delimiter.
 split_path: String => (String){}
@@ -237,11 +206,4 @@ match_route = router, method, path =>
 
 get_param: RouteParams, String => < String | >
 get_param = params, name =>
-   hit' = <-->
-   ?params @ i =>
-      p = params(i)!!
-      p.name == name
-         |
-            hit' = <+ p.value +>
-            -->
-   hit'
+   http::get_param(params, name)

@@ -6,6 +6,7 @@
 #use "http"
 #use "config"
 #use "handler"
+#use "net"
 #use "worker"
 #use "conn"
 
@@ -27,6 +28,12 @@
 // io_uring ring and SO_REUSEPORT listener.
 server_new: config::Config, handler::Registry, Int => < Server | String >
 server_new = cfg, reg, num_workers =>
+   net::ensure_port_free(cfg.listen.address, cfg.listen.port)
+      | server_new_unchecked(cfg, reg, num_workers)
+      | err => <- err +>
+
+server_new_unchecked: config::Config, handler::Registry, Int => < Server | String >
+server_new_unchecked = cfg, reg, num_workers =>
    n = num_workers < 1 | 1 | num_workers
    w_list = Workers()
    err' = ++""
