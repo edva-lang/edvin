@@ -62,7 +62,7 @@ app = address, port =>
 
 add_app_route: App, http::Method, String, (handler::RequestContext => < http::Response | http::HttpError >) => App
 add_app_route = a, method, pattern, h =>
-   idx = ?a.router.routes
+   idx = ?a.router
    rname = "route_" + str::from_int(idx)
    hname = "app::" + rname
    handler::register_app(a.registry, hname, h)
@@ -104,7 +104,7 @@ patch = a, pattern, spec =>
 
 add_blocking_route: App, http::Method, String, (handler::OwnedRequest => http::Response) => App
 add_blocking_route = a, method, pattern, h =>
-   idx = ?a.router.routes
+   idx = ?a.router
    rname = "route_" + str::from_int(idx)
    hname = "blocking::" + rname
    handler::register_blocking(a.registry, hname, h)

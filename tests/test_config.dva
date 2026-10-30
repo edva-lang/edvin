@@ -64,7 +64,7 @@ main = !=>
          site = cfg.sites(0)!!
          assert(site.host == "example.test", "site host")
          assert(site.root == "public", "site root")
-         assert(?site.router.routes == 2, "2 routes registered")
+         assert(?site.router == 2, "2 routes registered")
 
          // 2. Cross-validation with HandlerRegistry
          reg = handler::registry_new!

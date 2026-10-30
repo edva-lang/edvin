@@ -41,8 +41,7 @@ OP_POLL_TAG = 4
 OP_JOB_TAG = 5
 MAX_BLOCKING_RESPONSE = 16777216
 
-#type Job (pid: Int)
-#type Jobs (Job){}
+#type Jobs Int{}
 
 POLLOUT = 4
 POLLERR = 8
@@ -103,7 +102,7 @@ worker_new = wid, cpuid, cfg, reg =>
                   router::bind_handlers(s.router, reg)
                tbl = conn::table_new(10000)
                jobs = Jobs()
-               32 @ jobs += Job(0)
+               32 @ jobs += 0
                w = (
                   worker_id = wid,
                   cpu_id = cpuid,
@@ -554,8 +553,8 @@ transmit_file_chunk = w, c =>
       c.file_remaining !> 0 | -->
       bytes_sent' !< 262144 | -->
       to_send = c.file_remaining > 262144 | 262144 | c.file_remaining
-      c.off_box.val = c.file_offset
-      sent = sendfile(c.fd, c.file_fd, &c.off_box, to_send)
+      off' = c.file_offset
+      sent = sendfile(c.fd, c.file_fd, &off', to_send)
       sent !> 0
          |
             sent == 0
@@ -573,7 +572,7 @@ transmit_file_chunk = w, c =>
                               err' = <+>
                               -->
          |
-            c.file_offset = c.off_box.val
+            c.file_offset = off'
             c.file_remaining = c.file_remaining - sent
             c.last_active_ts = conn::monotonic_sec!
             bytes_sent' = bytes_sent' + sent
@@ -782,12 +781,12 @@ worker_close = w =>
    // Children never own the parent's descriptors or arenas. Reap all killed
    // jobs on teardown; ordinary event-loop reaping is strictly nonblocking.
    ?w.jobs @ i =>
-      job = w.jobs(i)!!
-      job.pid > 0
+      jpid = w.jobs(i)!!
+      jpid > 0
          |
-            kill(job.pid, 9)
-            libc::waitpid(job.pid, sys::addr_null, 0)
-            job.pid = 0
+            kill(jpid, 9)
+            libc::waitpid(jpid, sys::addr_null, 0)
+            w.jobs(i) = 0 !| _
    w.job_count = 0
    ?w.conns.conns @ i => conn::conn_destroy(w.conns.conns(i)!!)
    fs::meta_cache_close(w.metadata_cache)
@@ -803,16 +802,16 @@ reap_jobs: Worker => ()
 reap_jobs = w =>
    w.job_count == 0 | --|
    ?w.jobs @ i =>
-      job = w.jobs(i)!!
-      job.pid > 0
+      jpid = w.jobs(i)!!
+      jpid > 0
          |
-            rc = cabi::c_int(libc::waitpid(job.pid, sys::addr_null, 1))
-            rc == job.pid || rc < 0 && @[libc::__errno_location! i32] != EINTR
+            rc = cabi::c_int(libc::waitpid(jpid, sys::addr_null, 1))
+            rc == jpid || rc < 0 && @[libc::__errno_location! i32] != EINTR
                |
                   ?w.conns.conns @ j =>
                      c = w.conns.conns(j)!!
-                     c.job_pid == job.pid | c.job_pid = 0
-                  job.pid = 0
+                     c.job_pid == jpid | c.job_pid = 0
+                  w.jobs(i) = 0 !| _
                   w.job_count = w.job_count - 1
 
 job_error: Worker, conn::Connection, Int => ()
@@ -847,7 +846,7 @@ start_blocking = w, c, callback, req =>
    reap_jobs(w)
    slot' = -1
    ?w.jobs @ i =>
-      w.jobs(i)!!.pid == 0 | (slot' = i; -->)
+      w.jobs(i)!! == 0 | (slot' = i; -->)
    slot' < 0
       |
          job_error(w, c, 503)
@@ -902,8 +901,7 @@ start_blocking = w, c, callback, req =>
          --|
    libc::close(child_fd)
    net::set_nonblocking(parent_fd, 1)
-   job = w.jobs(slot')!!
-   job.pid = pid
+   w.jobs(slot') = pid !| _
    w.job_count = w.job_count + 1
    c.job_pid = pid
    c.job_fd = parent_fd

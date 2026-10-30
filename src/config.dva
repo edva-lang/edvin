@@ -34,7 +34,7 @@
    root_fd: Int
 )
 
-#type Sites (SiteConfig){}
+#type Sites SiteConfig{}
 
 #type Config: (
    listen: ListenConfig,
@@ -144,8 +144,8 @@ parse_config = src, filename =>
          sites_sec
             | sdoc =>
                err' = ++""
-               ?sdoc.entries @ i =>
-                  se = sdoc.entries(i)!!
+               ?sdoc @ i =>
+                  se = sdoc(i)!!
                   site_host = se.key
                   se.val
                      [Block site_doc]
@@ -155,8 +155,8 @@ parse_config = src, filename =>
                         routes_sec = ccl::get_section(site_doc, "routes")
                         routes_sec
                            | rsec =>
-                              ?rsec.entries @ j =>
-                                 re = rsec.entries(j)!!
+                              ?rsec @ j =>
+                                 re = rsec(j)!!
                                  rname = re.key
                                  re.val
                                     [Block rdoc]
@@ -228,8 +228,8 @@ validate_with_registry = cfg, reg =>
    err' = ++""
    ?cfg.sites @ i =>
       site = cfg.sites(i)!!
-      ?site.router.routes @ j =>
-         r = site.router.routes(j)!!
+      ?site.router @ j =>
+         r = site.router(j)!!
          r.mode
             [Fast]
                !handler::has_fast(reg, r.handler_name)

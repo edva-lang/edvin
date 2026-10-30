@@ -13,7 +13,7 @@
    Param(String)
 >
 
-#type Segments (Segment){}
+#type Segments Segment{}
 
 #type HandlerMode <
    Fast,
@@ -31,11 +31,9 @@
    blocking_cb: < (handler::OwnedRequest => http::Response) | >
 )
 
-#type Routes (Route){}
+#type Routes Route{}
 
-#type Router: (
-   routes: Routes
-)
+#type Router Route{}
 
 #type RouteMatch: (
    route: Route,
@@ -43,7 +41,7 @@
 )
 
 router_new: () => Router
-router_new = !=> Router((Routes()))
+router_new = !=> Router()
 
 // Percent-decodes a string. Rejects invalid escapes or embedded NUL bytes.
 percent_decode: String => < String | >
@@ -51,9 +49,9 @@ percent_decode = s =>
    http::percent_decode(s)
 
 // Splits a path string into segment strings by '/' delimiter.
-split_path: String => (String){}
+split_path: String => String{}
 split_path = path =>
-   out: (String){}
+   out: String{}
    plen = ?path
    plen == 0 | --| out
    cur = {plen}
@@ -125,8 +123,8 @@ add_route = router, name, method, pattern, handler_name, mode =>
    segs_res
       | segs =>
          ambig_err' = ++""
-         ?router.routes @ i =>
-            existing = router.routes(i)!!
+         ?router @ i =>
+            existing = router(i)!!
             method_eq(existing.method, method)
                |
                   is_shape_ambiguous(existing.segments, segs)
@@ -138,17 +136,16 @@ add_route = router, name, method, pattern, handler_name, mode =>
          ?ambig_err' > 0
             | <- ambig_err' ->
             |
-               r = (name, method, pattern, segs, handler_name, mode, <-->, <-->)
-               router.routes += r
+               r = Route(name, method, pattern, segs, handler_name, mode, <-->, <-->)
+               router += r
                <++>
       | err => <- err ->
 
 // Binds handler callbacks to routes from a handler registry at configuration/startup time.
 bind_handlers: Router, handler::Registry => ()
 bind_handlers = router, reg =>
-   new_routes = Routes()
-   ?router.routes @ i =>
-      r = router.routes(i)!!
+   ?router @ i =>
+      r = router(i)!!
       fcb' = r.fast_cb
       bcb' = r.blocking_cb
       r.mode
@@ -158,8 +155,7 @@ bind_handlers = router, reg =>
          [Blocking]
             b_opt = handler::get_blocking(reg, r.handler_name)
             b_opt | b => (bcb' = <+ b +>)
-      new_routes += (r.name, r.method, r.pattern, r.segments, r.handler_name, r.mode, fcb', bcb')
-   router.routes = new_routes
+      router(i) = Route(r.name, r.method, r.pattern, r.segments, r.handler_name, r.mode, fcb', bcb') !| _
 
 // Matches a method and path against registered routes.
 // Literal segments take precedence over parameters.
@@ -171,8 +167,8 @@ match_route = router, method, path =>
    best_params' = RouteParams()
    best_score' = -1
 
-   ?router.routes @ i =>
-      r = router.routes(i)!!
+   ?router @ i =>
+      r = router(i)!!
       method_eq(r.method, method) && ?r.segments == num_segs
          |
             matched' = <+>

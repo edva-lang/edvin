@@ -59,7 +59,7 @@ parse_ipv4: String => < Int | >
 parse_ipv4 = s =>
    slen = ?s
    slen == 0 |-->
-   parts = (Int){}
+   parts = Int{}
    cur' = 0
    has_digit' = <->
    slen @ i =>
@@ -98,12 +98,12 @@ probe_ipv4 = ip_addr, port =>
    one = {4}
    @[&one] = 1i32
    libc::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &one, 4)
-   addr = SockAddrIn((
+   addr = SockAddrIn(
       sin_family = i16(AF_INET),
       sin_port = i16(htons(port)),
       sin_addr = i32(ip_addr),
       sin_zero = 0
-   ))
+   )
    rc = cabi::c_int(libc::bind(sock, &addr, 16))
    libc::close(sock)
    rc == 0
@@ -163,12 +163,12 @@ create_listener = ip_str, port, backlog =>
          libc::setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &one, 4)
          libc::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, 4)
 
-         addr = SockAddrIn((
+         addr = SockAddrIn(
             sin_family = i16(AF_INET),
             sin_port = i16(htons(port)),
             sin_addr = i32(ip_addr),
             sin_zero = 0
-         ))
+         )
 
          bind_res = cabi::c_int(libc::bind(sock, &addr, 16))
          bind_res < 0

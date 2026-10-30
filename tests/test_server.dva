@@ -33,12 +33,12 @@ client_connect = port =>
    assert(fd !< 0, "client socket created")
    ip_opt = net::parse_ipv4("127.0.0.1")
    ip_addr = ip_opt | ip => ip | 0
-   addr = net::SockAddrIn((
+   addr = net::SockAddrIn(
       sin_family = i16(net::AF_INET),
       sin_port = i16(net::htons(port)),
       sin_addr = i32(ip_addr),
       sin_zero = 0
-   ))
+   )
    rc = libc::connect(fd, &addr, 16)
    assert(rc == 0, "client connected to server")
    fd

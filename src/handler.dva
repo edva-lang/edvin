@@ -41,14 +41,14 @@
    handler: FastHandler
 )
 
-#type FastEntries (FastEntry){}
+#type FastEntries FastEntry{}
 
 #type BlockingEntry: (
    name: String,
    handler: BlockingHandler
 )
 
-#type BlockingEntries (BlockingEntry){}
+#type BlockingEntries BlockingEntry{}
 
 #type Registry: (
    fast: FastEntries,

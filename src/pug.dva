@@ -24,14 +24,14 @@
    is_blank: <>
 )
 
-#type PugLines (PugLine){}
+#type PugLines PugLine{}
 
 #type PugBinding: (
    name: String,
    val: json::Value
 )
 
-#type PugBindings (PugBinding){}
+#type PugBindings PugBinding{}
 
 #type PugEnv: (
    root: json::Value,
@@ -44,7 +44,7 @@
    is_bool: <>
 )
 
-#type AttrPairs (AttrPair){}
+#type AttrPairs AttrPair{}
 
 // --- String & Character Helpers ---
 

@@ -394,7 +394,7 @@ parse_http_date = value =>
    ?value @ i =>
       value(i) == 0 | (has_nul' = <+>; -->)
    has_nul' | --| <-->
-   formats: (String){}
+   formats: String{}
    formats += "%a, %d %b %Y %H:%M:%S GMT"
    formats += "%A, %d-%b-%y %H:%M:%S GMT"
    formats += "%a %b %e %H:%M:%S %Y"

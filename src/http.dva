@@ -29,7 +29,7 @@
    val_len: Int
 )
 
-#type HeaderSpans (HeaderSpan){}
+#type HeaderSpans HeaderSpan{}
 
 #type RequestHead: (
    method: Method,
@@ -48,14 +48,14 @@
    value: String
 )
 
-#type Headers (Header){}
+#type Headers Header{}
 
 #type Param: (
    name: String,
    value: String
 )
 
-#type RouteParams (Param){}
+#type RouteParams Param{}
 
 #type FilePayload: (
    path: String,

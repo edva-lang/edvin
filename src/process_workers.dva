@@ -60,7 +60,7 @@ run_loop = srv =>
    server::server_close(srv)
 
 #type Child (pid: Int, control: Int, ready: <>)
-#type Children (Child){}
+#type Children Child{}
 
 // Reap only owned children; a worker exit is a pool failure, not silent loss of capacity.
 reap_children: Children => <>

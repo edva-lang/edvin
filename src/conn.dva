@@ -33,10 +33,6 @@ state_closed = ConnState(Closed)
    dva_arena_restore : (arena: Addr, mark: Int) => ()
    dva_arena_destroy : (arena: Addr) => ()
 
-#type OffBox (
-   val: Int
-)
-
 #type TimeSpec (
    sec: Int,
    nsec: Int
@@ -62,7 +58,6 @@ state_closed = ConnState(Closed)
    file_fd: Int,
    file_offset: Int,
    file_remaining: Int,
-   off_box: OffBox,
    job_pid: Int,
    job_fd: Int,
    job_started_ts: Int,
@@ -70,7 +65,7 @@ state_closed = ConnState(Closed)
    req_arena: Addr
 )
 
-#type Connections (Connection){}
+#type Connections Connection{}
 
 #type ConnTable: (
    conns: Connections,
@@ -134,7 +129,6 @@ conn_new = fd, cid, in_cap, limits =>
       file_fd = -1,
       file_offset = 0,
       file_remaining = 0,
-      off_box = OffBox(0),
       job_pid = 0,
       job_fd = -1,
       job_started_ts = 0,
@@ -176,7 +170,6 @@ conn_reset_for_next = c =>
          c.file_fd = -1
    c.file_offset = 0
    c.file_remaining = 0
-   c.off_box.val = 0
    --|
 
 // Closes socket and marks connection as Closed.
@@ -194,7 +187,6 @@ conn_close = c =>
          c.file_fd = -1
    c.file_offset = 0
    c.file_remaining = 0
-   c.off_box.val = 0
    dva_arena_restore(c.req_arena, 0)
    --|
 
@@ -253,7 +245,6 @@ table_add = tbl, fd, in_cap, limits =>
                c.file_fd = -1
          c.file_offset = 0
          c.file_remaining = 0
-         c.off_box.val = 0
          tbl.active_count = tbl.active_count + 1
          <+ c ->
       |
