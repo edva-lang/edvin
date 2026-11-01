@@ -96,17 +96,16 @@
 >
 
 method_to_str: Method => String
-method_to_str = m =>
-   m
-      [Get] "GET"
-      [Head] "HEAD"
-      [Post] "POST"
-      [Put] "PUT"
-      [Delete] "DELETE"
-      [Options] "OPTIONS"
-      [Patch] "PATCH"
-      [Custom s] s
-      | "UNKNOWN"
+method_to_str =
+   [Get] "GET"
+   [Head] "HEAD"
+   [Post] "POST"
+   [Put] "PUT"
+   [Delete] "DELETE"
+   [Options] "OPTIONS"
+   [Patch] "PATCH"
+   [Custom s] s
+   | "UNKNOWN"
 
 str_to_method: String => Method
 str_to_method = s =>
@@ -121,44 +120,42 @@ str_to_method = s =>
       | Method(Custom, s)
 
 version_to_str: Version => String
-version_to_str = v =>
-   v
-      [Http11] "HTTP/1.1"
-      [Http10] "HTTP/1.0"
-      | "HTTP/1.1"
+version_to_str =
+   [Http11] "HTTP/1.1"
+   [Http10] "HTTP/1.0"
+   | "HTTP/1.1"
 
 status_reason: Int => String
-status_reason = code =>
-   code
-      [200] "OK"
-      [201] "Created"
-      [204] "No Content"
-      [206] "Partial Content"
-      [301] "Moved Permanently"
-      [302] "Found"
-      [303] "See Other"
-      [304] "Not Modified"
-      [307] "Temporary Redirect"
-      [308] "Permanent Redirect"
-      [400] "Bad Request"
-      [401] "Unauthorized"
-      [403] "Forbidden"
-      [404] "Not Found"
-      [405] "Method Not Allowed"
-      [408] "Request Timeout"
-      [411] "Length Required"
-      [413] "Payload Too Large"
-      [414] "URI Too Long"
-      [416] "Range Not Satisfiable"
-      [422] "Unprocessable Entity"
-      [431] "Request Header Fields Too Large"
-      [500] "Internal Server Error"
-      [501] "Not Implemented"
-      [502] "Bad Gateway"
-      [503] "Service Unavailable"
-      [504] "Gateway Timeout"
-      [505] "HTTP Version Not Supported"
-      | "Unknown"
+status_reason =
+   [200] "OK"
+   [201] "Created"
+   [204] "No Content"
+   [206] "Partial Content"
+   [301] "Moved Permanently"
+   [302] "Found"
+   [303] "See Other"
+   [304] "Not Modified"
+   [307] "Temporary Redirect"
+   [308] "Permanent Redirect"
+   [400] "Bad Request"
+   [401] "Unauthorized"
+   [403] "Forbidden"
+   [404] "Not Found"
+   [405] "Method Not Allowed"
+   [408] "Request Timeout"
+   [411] "Length Required"
+   [413] "Payload Too Large"
+   [414] "URI Too Long"
+   [416] "Range Not Satisfiable"
+   [422] "Unprocessable Entity"
+   [431] "Request Header Fields Too Large"
+   [500] "Internal Server Error"
+   [501] "Not Implemented"
+   [502] "Bad Gateway"
+   [503] "Service Unavailable"
+   [504] "Gateway Timeout"
+   [505] "HTTP Version Not Supported"
+   | "Unknown"
 
 // Case-insensitive header value lookup from HeaderSpans against RingBuf.
 get_header: ring_buf::RingBuf, HeaderSpans, String => < String | >

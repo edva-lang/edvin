@@ -110,8 +110,11 @@ require Linux with glibc and a C compiler (`cc`) to build their fault injector.
 ### Run Server
 
 ```bash
-# Start server with default config (edvin.ccl)
+# Zero-config static web server (serves current directory '.' on 127.0.0.1:8080 if no edvin.ccl exists)
 ./edvin
+
+# Serve a specific directory on port 3000 without any config file
+./edvin -p 3000 ./public
 
 # Start with custom config and 4 parallel worker processes
 ./edvin -c edvin.ccl -w 4
@@ -121,11 +124,14 @@ require Linux with glibc and a C compiler (`cc`) to build their fault injector.
 
 ```
 Usage:
-  edvin [options] [config_path]
+  edvin [options] [root_dir | config.ccl]
 
 Options:
-  -c, --config <path>   Path to configuration file (default: edvin.ccl)
-  -w, --workers <count> Number of worker processes (1–256; default: 1)
+  -r, --root <dir>      Static document root directory (default: .)
+  -p, --port <port>     TCP port to listen on (1-65535; default: 8080)
+  -b, --bind <addr>     IPv4 bind address (default: 127.0.0.1)
+  -w, --workers <count> Number of worker processes (1-256; default: 1)
+  -c, --config <path>   Path to configuration file (optional)
   -v, --version         Display version and exit
   -h, --help            Display this help and exit
 ```

@@ -62,6 +62,43 @@ default_config = !=> (
    Sites()
 )
 
+// Builds a zero-configuration static file server Config for a single wildcard site.
+static_config: String, Int, String => Config
+static_config = addr, port, root =>
+   cfg' = default_config!
+   cfg'.listen = (addr, port)
+   site_router = router::router_new!
+   rfd' = -1
+   root != ""
+      |
+         opened = cabi::c_int(libc::open(root, 0x10000 .|. 0x80000))
+         opened !< 0 | rfd' = opened
+   cfg'.sites += ("*", root, site_router, rfd')
+   cfg'
+
+// Overrides the wildcard site's document root (or adds a wildcard site if none exists).
+set_wildcard_root: Config, String => ()
+set_wildcard_root = cfg, root =>
+   rfd' = -1
+   root != ""
+      |
+         opened = cabi::c_int(libc::open(root, 0x10000 .|. 0x80000))
+         opened !< 0 | rfd' = opened
+   found' = <->
+   ?cfg.sites @ i =>
+      site = cfg.sites(i)!!
+      site.host == "*"
+         |
+            site.root_fd !< 0 | libc::close(site.root_fd)
+            cfg.sites(i) = ("*", root, site.router, rfd') !| _
+            found' = <+>
+            -->
+   !found'
+      |
+         site_router = router::router_new!
+         cfg.sites += ("*", root, site_router, rfd')
+   --|
+
 parse_pos_int: String => < Int | >
 parse_pos_int = s =>
    slen = ?s
@@ -76,23 +113,21 @@ parse_pos_int = s =>
    <+ val' +>
 
 parse_method: String => < http::Method | >
-parse_method = s =>
-   s
-      ["GET"] <+ http::Method(Get) +>
-      ["HEAD"] <+ http::Method(Head) +>
-      ["POST"] <+ http::Method(Post) +>
-      ["PUT"] <+ http::Method(Put) +>
-      ["DELETE"] <+ http::Method(Delete) +>
-      ["OPTIONS"] <+ http::Method(Options) +>
-      ["PATCH"] <+ http::Method(Patch) +>
-      | <-->
+parse_method =
+   ["GET"] <+ http::Method(Get) +>
+   ["HEAD"] <+ http::Method(Head) +>
+   ["POST"] <+ http::Method(Post) +>
+   ["PUT"] <+ http::Method(Put) +>
+   ["DELETE"] <+ http::Method(Delete) +>
+   ["OPTIONS"] <+ http::Method(Options) +>
+   ["PATCH"] <+ http::Method(Patch) +>
+   | <-->
 
 parse_handler_mode: String => < router::HandlerMode | >
-parse_handler_mode = s =>
-   s
-      ["fast"] <+ router::HandlerMode(Fast) +>
-      ["blocking"] <+ router::HandlerMode(Blocking) +>
-      | <-->
+parse_handler_mode =
+   ["fast"] <+ router::HandlerMode(Fast) +>
+   ["blocking"] <+ router::HandlerMode(Blocking) +>
+   | <-->
 
 // Parses edvin.ccl source text and returns validated Config or error message.
 parse_config: String, String => < Config | String >

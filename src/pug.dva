@@ -80,9 +80,7 @@ starts_with = s, prefix =>
    s(0..plen) == prefix
 
 is_void_tag: String => <>
-is_void_tag = tag =>
-   tag
-      ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
+is_void_tag = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
 
 // Splits source template into lines with measured leading indentation.
 split_pug_lines: String => PugLines
@@ -192,24 +190,22 @@ lookup_path = env, path =>
          cur_opt'
 
 val_to_str: json::Value => String
-val_to_str = val =>
-   val
-      [String s] s
-      [Number n]
-         iv = Int(n)
-         Float(iv) == n | str::from_int(iv) | str::from_float(n)
-      [Boolean b] (b | "true" | "false")
-      | ""
+val_to_str =
+   [String s] s
+   [Number n]
+      iv = Int(n)
+      Float(iv) == n | str::from_int(iv) | str::from_float(n)
+   [Boolean b] (b | "true" | "false")
+   | ""
 
 is_truthy: json::Value => <>
-is_truthy = val =>
-   val
-      [Boolean b] b
-      [String s] ?s > 0
-      [Number n] n != 0.0
-      [Array xs] ?xs > 0
-      [Object ps] ?ps > 0
-      | <->
+is_truthy =
+   [Boolean b] b
+   [String s] ?s > 0
+   [Number n] n != 0.0
+   [Array xs] ?xs > 0
+   [Object ps] ?ps > 0
+   | <->
 
 eval_cond: String, PugEnv, <> => <>
 eval_cond = raw_cond, env, has_env =>

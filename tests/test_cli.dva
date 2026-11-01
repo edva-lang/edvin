@@ -141,6 +141,25 @@ main = !=>
 
    server::server_close(srv)
    assert(!srv.is_running, "server cleanly stopped")
+
+   // 5. Test zero-config static server via config::static_config
+   static_port = 19096
+   scfg = config::static_config("127.0.0.1", static_port, "public")
+   sreg = handler::registry_new!
+   ssrv = server::server_new(scfg, sreg, 1)!!
+   assert(ssrv.is_running, "static server is running")
+
+   c4 = client_connect(static_port)
+   0..5 @ server::server_poll(ssrv)
+   client_send(c4, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   0..5 @ server::server_poll(ssrv)
+   res5 = client_recv(c4)
+   assert(str_starts_with(res5, "HTTP/1.1 200 OK\r\n"), "c4 zero-config root 200 OK")
+   assert(str_contains(res5, "Welcome to Edvin"), "c4 zero-config index.html content")
+   libc::close(c4)
+
+   server::server_close(ssrv)
+   assert(!ssrv.is_running, "static server cleanly stopped")
    0
 
 str_starts_with: String, String => <>

@@ -2,6 +2,7 @@
 
 #use libc
 #use "cabi"
+#use path
 #use str
 #use sys
 #use "http"
@@ -58,13 +59,7 @@ validate_path = path =>
          has_nul'
             | <- "Embedded NUL byte rejected" +>
             |
-               has_traversal' = <->
-               path == ".." | has_traversal' = <+>
-               ?path !< 3 && path(0..3) == "../" | has_traversal' = <+>
-               ?path !< 3 && path(?path - 3..) == "/.." | has_traversal' = <+>
-               has_mid = ?path !< 4 && str_contains(path, "/../")
-               has_traversal' = has_traversal' || has_mid
-               has_traversal'
+               path::has_traversal(path)
                   | <- "Path traversal sequence rejected" +>
                   |
                      dec_opt = router::percent_decode(path)
@@ -77,18 +72,12 @@ validate_path = path =>
                            d_nul'
                               | <- "Decoded NUL byte rejected" +>
                               |
-                                 d_trav' = <->
-                                 dec == ".." | d_trav' = <+>
-                                 ?dec !< 3 && dec(0..3) == "../" | d_trav' = <+>
-                                 ?dec !< 3 && dec(?dec - 3..) == "/.." | d_trav' = <+>
-                                 d_mid = ?dec !< 4 && str_contains(dec, "/../")
-                                 d_trav' = d_trav' || d_mid
-                                 d_trav'
+                                 path::has_traversal(dec)
                                     | <- "Decoded path traversal rejected" +>
                                     |
                                        start' = 0
                                        0.. @
-                                          start' < dlen && dec(start') == '/'
+                                          start' < dlen && path::is_sep(dec(start'))
                                              | start' = start' + 1
                                              | -->
                                        start' !< dlen | <+ "." -> | <+ dec(start'..) ->
@@ -175,6 +164,22 @@ read_file_range = fd, offset, length =>
                         ?out_b = total'
                         <+ +out_b ->
 
+read_text_file: String => < String | String >
+read_text_file = path =>
+   fd = libc::open(path, O_RDONLY)
+   fd < 0
+      | <- "Failed to open file: " + path +>
+      |
+         stat_res = fstat_file(fd)
+         stat_res
+            | meta =>
+               res = read_file_range(fd, 0, meta.size)
+               libc::close(fd)
+               res
+            | err =>
+               libc::close(fd)
+               <- err +>
+
 // Fixed native slots own their bytes independently of request arenas. Every
 // lookup uses freshly obtained fstat metadata; no stale size or descriptor is reused.
 // Layout: key length, root fd, seven stat fields (72 bytes), path (4096),
@@ -256,14 +261,8 @@ response_meta_cached = cache, root_fd, path, meta =>
    result
 
 mime_type: String => String
-mime_type = path =>
-   dot' = -1
-   plen = ?path
-   plen @ i =>
-      path(i) == '.' | dot' = i
-   dot' < 0 | --| "application/octet-stream"
-   ext = path(dot'..)
-   ext
+mime_type = p =>
+   path::ext(p)
       [".html", ".htm"] "text/html; charset=utf-8"
       [".css"] "text/css; charset=utf-8"
       [".js", ".mjs"] "application/javascript"
@@ -329,31 +328,29 @@ normalize_etag = etag =>
    slen !< 2 && s'(0) == '"' && s'(slen - 1) == '"' | s'(1..slen - 1) | s'
 
 get_weekday_name: Int => String
-get_weekday_name = w =>
-   w
-      [0] "Sun"
-      [1] "Mon"
-      [2] "Tue"
-      [3] "Wed"
-      [4] "Thu"
-      [5] "Fri"
-      | "Sat"
+get_weekday_name =
+   [0] "Sun"
+   [1] "Mon"
+   [2] "Tue"
+   [3] "Wed"
+   [4] "Thu"
+   [5] "Fri"
+   | "Sat"
 
 get_month_name: Int => String
-get_month_name = m =>
-   m
-      [0] "Jan"
-      [1] "Feb"
-      [2] "Mar"
-      [3] "Apr"
-      [4] "May"
-      [5] "Jun"
-      [6] "Jul"
-      [7] "Aug"
-      [8] "Sep"
-      [9] "Oct"
-      [10] "Nov"
-      | "Dec"
+get_month_name =
+   [0] "Jan"
+   [1] "Feb"
+   [2] "Mar"
+   [3] "Apr"
+   [4] "May"
+   [5] "Jun"
+   [6] "Jul"
+   [7] "Aug"
+   [8] "Sep"
+   [9] "Oct"
+   [10] "Nov"
+   | "Dec"
 
 get_month_days: Int, <> => Int
 get_month_days = m, is_leap =>

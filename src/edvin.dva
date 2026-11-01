@@ -300,6 +300,39 @@ ok_pug_json = src, json_ctx =>
    rendered = pug::render_json(src, json_ctx)--!
    <+ http::ok_html(rendered) ->
 
+pug_file: String => < String | http::HttpError >
+pug_file = path =>
+   fs::read_text_file(path)
+      | src => <+ pug::render(src) ->
+      | err => <- http::err_internal(err) +>
+
+ok_pug_file: String => < http::Response | http::HttpError >
+ok_pug_file = path =>
+   rendered = pug_file(path)--!
+   <+ http::ok_html(rendered) ->
+
+pug_file_with: String, json::Value => < String | http::HttpError >
+pug_file_with = path, ctx =>
+   fs::read_text_file(path)
+      | src => <+ pug::render_with(src, ctx) ->
+      | err => <- http::err_internal(err) +>
+
+ok_pug_file_with: String, json::Value => < http::Response | http::HttpError >
+ok_pug_file_with = path, ctx =>
+   rendered = pug_file_with(path, ctx)--!
+   <+ http::ok_html(rendered) ->
+
+pug_file_json: String, String => < String | http::HttpError >
+pug_file_json = path, json_ctx =>
+   fs::read_text_file(path)
+      | src => pug::render_json(src, json_ctx)
+      | err => <- http::err_internal(err) +>
+
+ok_pug_file_json: String, String => < http::Response | http::HttpError >
+ok_pug_file_json = path, json_ctx =>
+   rendered = pug_file_json(path, json_ctx)--!
+   <+ http::ok_html(rendered) ->
+
 wasm_script: String => String
 wasm_script = wasm_url => html::wasm_script(wasm_url)
 
