@@ -2,6 +2,7 @@
 
 #use libc
 #use "cabi"
+#use log
 #use str
 #use sys
 #use uring
@@ -58,13 +59,13 @@ ENOTCONN = 107
 make_user_data: Int, Int => Int
 // [63..48] operation, [47..16] generation, [15..0] slot + 1.
 make_user_data = op_tag, cid =>
-   (op_tag .<. 48) .|. (cid .&. 281474976710655)
+   (op_tag .<. 48) .|. (cid .&. 0xFFFFFFFFFFFF)
 
 get_op_tag: Int => Int
-get_op_tag = ud => (ud .>. 48) .&. 65535
+get_op_tag = ud => (ud .>. 48) .&. 0xFFFF
 
 get_conn_id: Int => Int
-get_conn_id = ud => ud .&. 281474976710655
+get_conn_id = ud => ud .&. 0xFFFFFFFFFFFF
 
 #type Worker: (
    worker_id: Int,
@@ -89,6 +90,8 @@ get_conn_id = ud => ud .&. 281474976710655
 
 worker_new: Int, Int, config::Config, handler::Registry => < Worker | String >
 worker_new = wid, cpuid, cfg, reg =>
+   log_res = config::init_logging(cfg)
+   log_res !| lerr => --| <- lerr +>
    cqe_mem = libc::malloc(cqe_capacity! * 16)
    cqe_mem == sys::addr_null | --| <- "Failed to allocate completion buffer" +>
    ring_res = uring::new(1024)
@@ -221,7 +224,7 @@ submit_after_error = w, wait_nr, budget, err =>
 
 transient_retry: Worker, Int, Int, Int => Int
 transient_retry = w, wait_nr, budget, err =>
-   retryable = (err == EAGAIN || err == EBUSY) && budget > 0
+   retryable = err [EAGAIN, EBUSY] && budget > 0
    retryable | retry_after_pressure(w, wait_nr, budget) | -1
 
 retry_after_pressure: Worker, Int, Int => Int
@@ -296,7 +299,7 @@ submit_send = w, c =>
    ud = make_user_data(OP_SEND_TAG, c.conn_id)
    buf_addr = &c.out_buf + c.out_pos
    // MSG_NOSIGNAL also protects shutdown of a not-yet-submitted send.
-   queued = uring::prep_send(w.ring, c.fd, buf_addr, rem, 16384, ud)
+   queued = uring::prep_send(w.ring, c.fd, buf_addr, rem, 0x4000, ud)
    queued
       | conn::table_begin_io(w.conns, c)
       | conn::table_remove(w.conns, c.conn_id)
@@ -323,6 +326,33 @@ find_site = w, c, head =>
             -->
    match_site'
 
+// Emits a structured access log entry via std/log.
+log_access: http::Method, String, String, String, Int => ()
+log_access = method, path, site_host, route_name, status =>
+   msg = http::method_to_str(method) + " " + path
+   fields = log::Fields(
+      log::field("status", status),
+      log::field("site", site_host),
+      log::field("route", route_name)
+   )
+   status !< 500
+      | log::error_kv(msg, fields)
+      |
+         status !< 400
+            | log::warn_kv(msg, fields)
+            | log::info_kv(msg, fields)
+
+// Extracts the 3-digit HTTP status code from a serialized HTTP/1.1 response buffer.
+extract_serialized_status: Builder => Int
+extract_serialized_status = out =>
+   ?out < 12 | --| 200
+   d0 = Int(@[&out + 9 u8]) - 48
+   d1 = Int(@[&out + 10 u8]) - 48
+   d2 = Int(@[&out + 11 u8]) - 48
+   (d0 !< 0 && d0 !> 9 && d1 !< 0 && d1 !> 9 && d2 !< 0 && d2 !> 9)
+      | d0 * 100 + d1 * 10 + d2
+      | 200
+
 // Dispatches a parsed request head through the router and handler registry.
 dispatch_request: Worker, conn::Connection, http::RequestHead => ()
 dispatch_request = w, c, head =>
@@ -345,15 +375,18 @@ dispatch_request = w, c, head =>
                      outc = h_fn(ctx)
                      outc
                         [Respond res]
+                           log_access(head.method, head.path, site.host, r.name, res.status)
                            serializer::serialize_into(res, <+ head +>, c.out_buf)
                            c.state = conn::state_writing_response
                            submit_send(w, c)
                         |
+                           log_access(head.method, head.path, site.host, r.name, 501)
                            res_unsupp = http::response_error(501, "Streaming not yet supported")
                            serializer::serialize_into(res_unsupp, <+ head +>, c.out_buf)
                            c.state = conn::state_writing_response
                            submit_send(w, c)
                   |
+                     log_access(head.method, head.path, site.host, r.name, 500)
                      res_missing = http::response_error(500, "Handler missing: " + r.handler_name)
                      serializer::serialize_into(res_missing, <+ head +>, c.out_buf)
                      c.state = conn::state_writing_response
@@ -366,6 +399,7 @@ dispatch_request = w, c, head =>
                      req = (head = head, params = params, body = body_str)
                      start_blocking(w, c, b_fn, req)
                   |
+                     log_access(head.method, head.path, site.host, r.name, 500)
                      res_missing = http::response_error(500, "Handler missing: " + r.handler_name)
                      serializer::serialize_into(res_missing, <+ head +>, c.out_buf)
                      c.state = conn::state_writing_response
@@ -384,10 +418,12 @@ dispatch_request = w, c, head =>
                   |
                      c.file_fd = -1
                      c.file_remaining = 0
+               log_access(head.method, head.path, site.host, "static", res_static.status)
                serializer::serialize_into(res_static, <+ head +>, c.out_buf)
                c.state = conn::state_writing_response
                submit_send(w, c)
             |
+               log_access(head.method, head.path, site.host, "-", 404)
                res404 = http::response_error(404, "Not Found")
                serializer::serialize_into(res404, <+ head +>, c.out_buf)
                c.state = conn::state_writing_response
@@ -435,6 +471,10 @@ step_connection = w, c =>
             dispatch_request(w, c, c.parser.head)
             -->
          [Error ep]
+            log::warn_kv("BAD_REQUEST", log::Fields(
+               log::field("status", ep.status),
+               log::field("reason", ep.msg)
+            ))
             res_err = http::response_error(ep.status, ep.msg)
             serializer::serialize_into(res_err, <-->, c.out_buf)
             c.is_keep_alive = <->
@@ -451,7 +491,7 @@ handle_accept = w, client_fd =>
          --|
    // CQE errors are negative errno values, unlike libc syscall's -1 + errno.
    // ENOMEM, ENFILE, EMFILE, ENOBUFS: let resource pressure subside before retrying.
-   client_fd == -12 || client_fd == -23 || client_fd == -24 || client_fd == -105
+   client_fd [-12, -23, -24, -105]
       |
          w.accept_retry_at = conn::monotonic_sec! + 1
          --|
@@ -824,6 +864,8 @@ job_error = w, c, status =>
    ?out = 0
    c.is_keep_alive = <->
    c.parser.head.is_keep_alive = <->
+   site = find_site(w, c, c.parser.head)
+   log_access(c.parser.head.method, c.parser.head.path, site.host, "blocking", status)
    res = http::response_error(status, "Blocking handler failed or unavailable")
    serializer::serialize_into(res, <+ c.parser.head +>, out)
    c.state = conn::state_writing_response
@@ -852,7 +894,7 @@ start_blocking = w, c, callback, req =>
          job_error(w, c, 503)
          --|
    fds = {8}
-   socketpair(1, 1 .|. 524288, 0, &fds) != 0
+   socketpair(1, 1 .|. 0o2000000, 0, &fds) != 0
       |
          job_error(w, c, 503)
          --|
@@ -872,7 +914,7 @@ start_blocking = w, c, callback, req =>
          prctl(1, 9, 0, 0, 0) != 0 || getppid! != owner | _exit(1)
          // Keep stdio and IPC only; don't retain any listener/client/ring fd.
          cabi::c_int(dup2(child_fd, 3)) < 0 | _exit(1)
-         rc = libc::syscall(436, Addr(4), Addr(4294967295), Addr(0), Addr(0), Addr(0), Addr(0))
+         rc = libc::syscall(436, Addr(4), Addr(0xFFFFFFFF), Addr(0), Addr(0), Addr(0), Addr(0))
          rc < 0 | _exit(1)
          libc::signal(2, Addr(0))
          libc::signal(15, Addr(0))
@@ -894,7 +936,7 @@ start_blocking = w, c, callback, req =>
          0.. @
             pos' !< ?frame_str | -->
             part = frame_str(pos'..)
-            n = libc::send(3, part, ?part, 16384)
+            n = libc::send(3, part, ?part, 0x4000)
             n !> 0 | _exit(1)
             pos' = pos' + n
          _exit(0)
@@ -926,7 +968,7 @@ handle_job = w, cid, n =>
             out += bytes
             c.job_expected < 0 && ?out !< 8
                | c.job_expected = @[&out Int]
-            c.job_expected < -1 || c.job_expected > MAX_BLOCKING_RESPONSE || ?out > MAX_BLOCKING_RESPONSE + 8
+            c.job_expected ![-1...MAX_BLOCKING_RESPONSE] || ?out > MAX_BLOCKING_RESPONSE + 8
                | job_error(w, c, 500)
                |
                   c.job_expected !< 0 && ?out !< c.job_expected + 8
@@ -937,6 +979,9 @@ handle_job = w, cid, n =>
                         libc::close(c.job_fd)
                         c.job_fd = -1
                         c.job_pid = 0
+                        site = find_site(w, c, c.parser.head)
+                        st = extract_serialized_status(out)
+                        log_access(c.parser.head.method, c.parser.head.path, site.host, "blocking", st)
                         c.state = conn::state_writing_response
                         c.last_active_ts = conn::monotonic_sec!
                         submit_send(w, c)

@@ -1,34 +1,20 @@
 // tests/test_serializer.dva - Unit tests for HTTP response serializer.
 
-#use libc
-#use io
 #use str
-#use "src/http"
-#use "src/serializer"
+#use test
+#use "../src/http"
+#use "../src/serializer"
 
 assert: <>, String => ()
 assert = cond, msg =>
-   !cond
-      |
-         io::out $ "Assertion failed: " + msg
-         libc::exit(1)
+   test::check(cond, msg)
 
 contains_str: String, String => <>
-contains_str = hay, needle =>
-   nlen = ?needle
-   hlen = ?hay
-   hlen < nlen |->
-   limit = hlen - nlen + 1
-   found' = <->
-   limit @ i =>
-      hay(i..(i + nlen)) == needle
-         |
-            found' = <+>
-            -->
-   found'
+contains_str = hay, needle => str::contains(hay, needle)
 
-main: () => Int
+main: () => ()
 main = !=>
+   test::suite("edvin::serializer")
    // 1. Basic 200 OK with body
    res1 = http::response_bytes(200, "text/plain", "Hello, world!")
    s1 = serializer::serialize_response(res1, <-->)
@@ -81,6 +67,6 @@ main = !=>
    assert(contains_str(s_custom, "Server: Custom/1.0\r\n"), "custom server header")
    assert(!contains_str(s_custom, "Server: Edvin"), "no duplicate default server")
 
-   0
+   test::finish!
 
 main!

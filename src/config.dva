@@ -1,9 +1,11 @@
 // src/config.dva - Configuration model, edvin.ccl parsing, and validation.
 
+#use const
 #use libc
 #use "cabi"
 #use str
 #use ccl
+#use log
 #use "http"
 #use "router"
 #use "handler"
@@ -39,7 +41,8 @@
 #type Config: (
    listen: ListenConfig,
    limits: ServerLimits,
-   sites: Sites
+   sites: Sites,
+   log_file: String
 )
 
 default_limits: () => ServerLimits
@@ -59,8 +62,25 @@ default_config: () => Config
 default_config = !=> (
    ("127.0.0.1", 8080),
    default_limits!,
-   Sites()
+   Sites(),
+   ""
 )
+
+// Configures std/log for this server instance: routes to cfg.log_file if set,
+// otherwise outputs to stdout (fd 1).
+init_logging: Config => < | String >
+init_logging = cfg =>
+   log::set_prefix("edvin")
+   log::set_utc(<+>)
+   log::set_basic_iso(<+>)
+   ?cfg.log_file == 0
+      |
+         log::set_fd(1)
+         <++>
+      |
+         log::set_file(cfg.log_file)
+            | <++>
+            | <- "Failed to open log file: " + cfg.log_file ->
 
 // Builds a zero-configuration static file server Config for a single wildcard site.
 static_config: String, Int, String => Config
@@ -108,7 +128,7 @@ parse_pos_int = s =>
       c = s(i)
       !str::is_digit(c) | --| <-->
       digit = c - '0'
-      val' > (9223372036854775807 - digit) / 10 | --| <-->
+      val' > (const::max_i64 - digit) / 10 | --| <-->
       val' = val' * 10 + digit
    <+ val' +>
 
@@ -141,15 +161,32 @@ parse_config = src, filename =>
          listen_sec = ccl::get_section(doc, "listen")
          listen_sec
             | ldoc =>
-               addr = ccl::get(ldoc, "address") | a => a | "127.0.0.1"
-               port_str = ccl::get(ldoc, "port") | p => p | "8080"
+               addr = ccl::get(ldoc, "address") | _ | "127.0.0.1"
+               port_str = ccl::get(ldoc, "port") | _ | "8080"
                port_opt = parse_pos_int(port_str)
                port_opt
                   | port_val =>
-                     (port_val < 1 || port_val > 65535)
+                     port_val ![1...65535]
                         | --| <- "Invalid listen port in config: " + port_str +>
                      cfg'.listen = (addr, port_val)
                   | --| <- "Invalid non-integer port in config: " + port_str +>
+
+         // 1b. Optional log configuration (scalar `log = path` / `log_file = path`
+         // or block `log =\n  file = path`)
+         ccl::get(doc, "log")
+            | lpath => cfg'.log_file = lpath
+         ccl::get(doc, "log_file")
+            | lpath => cfg'.log_file = lpath
+         ccl::get_section(doc, "log")
+            | log_doc =>
+               ccl::get(log_doc, "file")
+                  | fpath => cfg'.log_file = fpath
+               ccl::get(log_doc, "path")
+                  | ppath => cfg'.log_file = ppath
+               ccl::get(log_doc, "level")
+                  | lvl_str =>
+                     log::parse_level(lvl_str)
+                        | lvl => log::set_level(lvl)
 
          // 2. Limits section
          limits_sec = ccl::get_section(doc, "limits")
@@ -184,7 +221,7 @@ parse_config = src, filename =>
                   site_host = se.key
                   se.val
                      [Block site_doc]
-                        root = ccl::get(site_doc, "root") | r => r | ""
+                        root = ccl::get(site_doc, "root") | _ | ""
                         site_router = router::router_new!
 
                         routes_sec = ccl::get_section(site_doc, "routes")
@@ -195,18 +232,18 @@ parse_config = src, filename =>
                                  rname = re.key
                                  re.val
                                     [Block rdoc]
-                                       m_str = ccl::get(rdoc, "method") | s => s | ""
+                                       m_str = ccl::get(rdoc, "method") | _ | ""
                                        m_opt = parse_method(m_str)
                                        m_opt
                                           | meth =>
-                                             p_str = ccl::get(rdoc, "path") | s => s | ""
-                                             h_str = ccl::get(rdoc, "handler") | s => s | ""
+                                             p_str = ccl::get(rdoc, "path") | _ | ""
+                                             h_str = ccl::get(rdoc, "handler") | _ | ""
                                              ?h_str == 0
                                                 |
                                                    err' = "Route '" + rname +
                                                       "' is missing 'handler'"
                                                    -->
-                                             mod_str = ccl::get(rdoc, "mode") | s => s | "fast"
+                                             mod_str = ccl::get(rdoc, "mode") | _ | "fast"
                                              mod_opt = parse_handler_mode(mod_str)
                                              mod_opt
                                                 | mode =>
@@ -231,7 +268,7 @@ parse_config = src, filename =>
                         rfd' = -1
                         root != ""
                            |
-                              opened = cabi::c_int(libc::open(root, 65536 .|. 524288))
+                              opened = cabi::c_int(libc::open(root, 0x10000 .|. 0x80000))
                               opened !< 0 | rfd' = opened
                         ?err' == 0 | cfg'.sites += (site_host, root, site_router, rfd')
                      |
@@ -241,7 +278,9 @@ parse_config = src, filename =>
                ?err' > 0 | --| <- err' +>
             | --| <- "Missing 'sites' section in configuration" +>
 
-         cfg'.limits.max_body_size > 2305843009213677567 || cfg'.limits.max_req_line > 1152921504606846976 || cfg'.limits.max_headers_size > 1152921504606846976
+         cfg'.limits.max_body_size > const::max_i64 / 4 ||
+            cfg'.limits.max_req_line > (1 .<. 60) ||
+            cfg'.limits.max_headers_size > (1 .<. 60)
             | --| <- "Configured request limits exceed supported size" +>
          ?cfg'.sites == 0 | --| <- "Configuration must define at least one site" +>
          <+ cfg' ->
@@ -253,7 +292,7 @@ get_limit = doc, key, default_val =>
    val_opt
       | v_str =>
          n_opt = parse_pos_int(v_str)
-         n_opt | n => n | default_val
+         n_opt | _ | default_val
       | default_val
 
 // Validates that every route in the configuration references a handler that is

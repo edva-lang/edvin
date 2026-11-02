@@ -2,20 +2,19 @@
 #use libc
 #use io
 #use sys
-#use "src/ring_buf"
-#use "src/http"
-#use "src/parser"
-#use "src/conn"
+#use test
+#use "../src/ring_buf"
+#use "../src/http"
+#use "../src/parser"
+#use "../src/conn"
 
 assert: <>, String => ()
 assert = condition, message =>
-   !condition
-      |
-         io::outs $ "Assertion failed: " + message
-         libc::exit(1)
+   test::check(condition, message)
 
 main: () => Int
 main = !=>
+   test::suite("edvin::conn")
    clock_buf = {16}
    rc = libc::syscall(228, Addr(1), &clock_buf, Addr(0), Addr(0), Addr(0), Addr(0))
    assert(rc == 0, "reference monotonic clock read succeeds")
@@ -33,7 +32,7 @@ main = !=>
    assert(!<>(conn::table_find_by_id(tbl, 0)), "zero ID rejected")
    assert(!<>(conn::table_find_by_id(tbl, -1)), "negative ID rejected")
    assert(!<>(conn::table_find_by_id(tbl, 3)), "absent slot rejected")
-   assert(!<>(conn::table_find_by_id(tbl, 65536)), "zero slot rejected")
+   assert(!<>(conn::table_find_by_id(tbl, 0x10000)), "zero slot rejected")
 
    // An already closed socket still has exactly one table registration.
    conn::conn_close(first)
@@ -42,8 +41,8 @@ main = !=>
    assert(tbl.active_count == 1, "close/remove counted once")
    reused = conn::table_add(tbl, -1, 128, limits)!!
    reused_id = reused.conn_id
-   assert((reused_id .&. 65535) == 1, "free slot reused")
-   assert(reused_id == first_id + 65536, "generation advanced")
+   assert((reused_id .&. 0xFFFF) == 1, "free slot reused")
+   assert(reused_id == first_id + 0x10000, "generation advanced")
    assert(?tbl.conns == 2, "table did not grow")
    assert(!<>(conn::table_find_by_id(tbl, first_id)), "stale ID rejected")
    conn::table_remove(tbl, first_id)
@@ -93,7 +92,7 @@ main = !=>
    // Exhausted generations are retired permanently, never wrapped.
    exhausted = conn::table_new(1)
    last = conn::table_add(exhausted, -1, 128, limits)!!
-   exhausted_id = (4294967295 .<. 16) .|. 1
+   exhausted_id = (0xFFFFFFFF .<. 16) .|. 1
    last.conn_id = exhausted_id
    conn::table_remove(exhausted, last.conn_id)
    assert(!<>(conn::table_add(exhausted, -1, 128, limits)), "generation never wraps")
@@ -103,6 +102,7 @@ main = !=>
    ?tbl.conns @ i => conn::conn_destroy(tbl.conns(i)!!)
    ?tbl.conns @ i =>
       assert(tbl.conns(i)!!.req_arena == sys::addr_null, "all reusable arenas destroyed")
+   test::finish!
    0
 
 main!

@@ -1,18 +1,17 @@
 // tests/test_parser.dva - Unit tests for incremental HTTP/1.1 parser.
 
+#use const
 #use libc
 #use io
 #use str
-#use "src/ring_buf"
-#use "src/http"
-#use "src/parser"
+#use test
+#use "../src/ring_buf"
+#use "../src/http"
+#use "../src/parser"
 
 assert: <>, String => ()
 assert = cond, msg =>
-   !cond
-      |
-         io::out $ "Assertion failed: " + msg
-         libc::exit(1)
+   test::check(cond, msg)
 
 feed_str: ring_buf::RingBuf, String => ()
 feed_str = rb, s =>
@@ -134,7 +133,7 @@ main = !=>
    assert(!<>(parser::parse_positive_int("9223372036854775808")), "signed overflow rejected")
    assert(!<>(parser::parse_hex_chunk_size("10000000000000000")), "hex overflow rejected")
    assert(!<>(parser::parse_hex_chunk_size("8000000000000000")), "signed hex overflow rejected")
-   assert(parser::parse_positive_int("9223372036854775807")!! == 9223372036854775807, "largest signed length")
+   assert(parser::parse_positive_int("9223372036854775807")!! == const::max_i64, "largest signed length")
    bad_headers: String{}
    bad_headers += "Content-Length: 0\r\nContent-Length: 5\r\n"
    bad_headers += "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n"
@@ -198,6 +197,7 @@ main = !=>
    e7_2 = parser::step(p7, rb7)
    assert(e7_2 [EndOfBody], "end of /second")
 
+   test::finish!
    0
 
 main!

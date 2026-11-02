@@ -4,37 +4,23 @@
 #use io
 #use str
 #use json
-#use "src/ring_buf"
-#use "src/http"
-#use "src/parser"
-#use "src/handler"
-#use "src/middleware"
-#use "src/html"
-#use "src/net"
-#use "src/server"
-#use "src/edvin"
+#use test
+#use "../src/ring_buf"
+#use "../src/http"
+#use "../src/parser"
+#use "../src/handler"
+#use "../src/middleware"
+#use "../src/html"
+#use "../src/net"
+#use "../src/server"
+#use "../src/edvin"
 
 assert: <>, String => ()
 assert = cond, msg =>
-   !cond
-      |
-         io::out $ "Assertion failed: " + msg
-         libc::exit(1)
+   test::check(cond, msg)
 
 contains_sub: String, String => <>
-contains_sub = hay, needle =>
-   hlen = ?hay
-   nlen = ?needle
-   nlen == 0 |+>
-   hlen < nlen |->
-   limit = hlen - nlen + 1
-   found' = <->
-   limit @ i =>
-      hay(i..(i + nlen)) == needle
-         |
-            found' = <+>
-            -->
-   found'
+contains_sub = hay, needle => str::contains(hay, needle)
 
 check_token: String => <>
 check_token = tok =>
@@ -47,13 +33,21 @@ get_user_handler = ctx =>
    res = edvin::ok_json("{\"id\":" + str::from_int(uid) + ",\"lang\":\"" + lang + "\"}") $> edvin::with_cookie("visited", "1", "Path=/; HttpOnly")
    <+ res ->
 
+#type CreateItemReq (
+   name: String,
+   qty: Int = 1
+)
+
+#type PugPageCtx (
+   heading: String,
+   author: String
+)
+
 create_item_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
 create_item_handler = ctx =>
-   doc = edvin::json_body(ctx)--!
-   name = edvin::json_str(doc, "name")--!
-   qty = edvin::json_int(doc, "qty")--!
-   qty !> 0 | --| <- edvin::err_unprocessable("qty must be positive") +>
-   <+ edvin::created_json("{\"name\":\"" + name + "\",\"qty\":" + str::from_int(qty) + "}") ->
+   item = edvin::decode_json(CreateItemReq, ctx)--!
+   item.qty !> 0 | --| <- edvin::err_unprocessable("qty must be positive") +>
+   <+ edvin::created_json_val(item) ->
 
 html_greeting_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
 html_greeting_handler = ctx =>
@@ -154,6 +148,10 @@ main = !=>
          // HTML escaping
          escaped = edvin::escape_html("<script src=\"x\">a & 'b'</script>")
          assert(escaped == "&lt;script src=&quot;x&quot;&gt;a &amp; &#39;b&#39;&lt;/script&gt;", "escape_html")
+
+         // Typed record pug_with
+         rec_pug = edvin::pug_with("h1 #{heading} by #{author}", PugPageCtx("Edvin", "Leandra"))
+         assert(rec_pug == "<h1>Edvin by Leandra</h1>", "pug_with typed record")
 
          // Pug inline template test: doctype, #id.class, attrs, void tags, = escaped, != unescaped, | pipe, : chain, . block, comments
          unsafe_tag = "<b>bold</b>"
@@ -294,6 +292,7 @@ main = !=>
 
    libc::close(c1)
    server::server_close(srv)
+   test::finish!
    0
 
 main!

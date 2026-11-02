@@ -1,5 +1,6 @@
 // src/parser.dva - Incremental HTTP/1.1 request head, body, and trailer parser.
 
+#use const
 #use libc
 #use str
 #use "ring_buf"
@@ -267,10 +268,8 @@ parse_header_line = p, rb, start_pos, end_pos =>
    invalid_name' = <->
    name_len @ i =>
       ch = Int(@[raw + (rb.r_head + start_pos + i) % rb.cap u8])
-      alpha = (ch !< 65 && ch !> 90) || (ch !< 97 && ch !> 122)
-      digit = ch !< 48 && ch !> 57
-      punctuation = ch [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
-      !alpha && !digit && !punctuation | (invalid_name' = <+>; -->)
+      ch ![48...57, 65...90, 97...122, 33, 35...39, 42, 43, 45, 46, 94...96, 124, 126]
+         | (invalid_name' = <+>; -->)
    invalid_name' | --| 400
    invalid_value' = <->
    (val_end' - colon_pos - 1) @ i =>
@@ -305,8 +304,8 @@ str_eq_ci = s, target =>
    ?target @ i =>
       c1 = s(i)
       c2 = target(i)
-      b1 = c1 !< 'A' && c1 !> 'Z' | c1 + 32 | c1
-      b2 = c2 !< 'A' && c2 !> 'Z' | c2 + 32 | c2
+      b1 = c1 ['A'...'Z'] | c1 + 32 | c1
+      b2 = c2 ['A'...'Z'] | c2 + 32 | c2
       b1 != b2 | (diff' = <+>; -->)
    !diff'
 
@@ -402,7 +401,7 @@ parse_positive_int = s =>
       c = s(i)
       !str::is_digit(c) | --| <-->
       digit = c - '0'
-      val' > (9223372036854775807 - digit) / 10 | --| <-->
+      val' > (const::max_i64 - digit) / 10 | --| <-->
       val' = val' * 10 + digit
    <+ val' +>
 
@@ -490,12 +489,11 @@ parse_hex_chunk_size = s =>
    slen @ i =>
       c = s(i)
       !str::is_hex(c) |-->
-      d = str::is_digit(c)
-         | c - '0'
-         | c !< 'A' && c !> 'F'
-            | c - 'A' + 10
-            | c - 'a' + 10
-      val' > (9223372036854775807 - d) / 16 | --| <-->
+      d = c
+         ['0'...'9'] c - '0'
+         ['A'...'F'] c - 'A' + 10
+         |           c - 'a' + 10
+      val' > (const::max_i64 - d) / 16 | --| <-->
       val' = (val' .<. 4) + d
    <+ val' +>
 

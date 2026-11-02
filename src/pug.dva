@@ -49,12 +49,10 @@
 // --- String & Character Helpers ---
 
 is_ident_char: Int => <>
-is_ident_char = c =>
-   str::is_alnum(c) || c == '_' || c == '-'
+is_ident_char = ['a'...'z', 'A'...'Z', '0'...'9', '_', '-']
 
 is_var_path_char: Int => <>
-is_var_path_char = c =>
-   str::is_alnum(c) || c == '_' || c == '.'
+is_var_path_char = ['a'...'z', 'A'...'Z', '0'...'9', '_', '.']
 
 trim_spaces: String => String
 trim_spaces = s =>
@@ -64,13 +62,13 @@ trim_spaces = s =>
    0.. @
       start' !< slen | -->
       c = s(start')
-      (c == ' ' || c == '\t' || c == '\r') | (start' = start' + 1) | -->
+      c [' ', '\t', '\r'] | (start' = start' + 1) | -->
    start' !< slen | --| ""
    end' = slen
    0.. @
       end' !> start' | -->
       c = s(end' - 1)
-      (c == ' ' || c == '\t' || c == '\r') | (end' = end' - 1) | -->
+      c [' ', '\t', '\r'] | (end' = end' - 1) | -->
    s(start'..end')
 
 starts_with: String, String => <>
@@ -232,7 +230,7 @@ interpolate_text = text, env, has_env =>
    0.. @
       i' !< tlen | -->
       ch = text(i')
-      (ch == '#' || ch == '!') && (i' + 1 < tlen && text(i' + 1) == '{')
+      ch ['#', '!'] && (i' + 1 < tlen && text(i' + 1) == '{')
          |
             is_escaped = ch == '#'
             close_idx' = -1
@@ -261,7 +259,7 @@ interpolate_text = text, env, has_env =>
 is_all_var_path: String => <>
 is_all_var_path = s =>
    ?s == 0 |->
-   str::is_digit(s(0)) || s(0) == '.' |->
+   s(0) ['0'...'9', '.'] |->
    ?s @ i =>
       !is_var_path_char(s(i)) |->
    <+>
@@ -311,7 +309,7 @@ parse_attributes = line, open_idx, env, has_env =>
       0.. @
          i' !< llen | -->
          c = line(i')
-         (c == ' ' || c == '\t' || c == ',') | (i' = i' + 1) | -->
+         c [' ', '\t', ','] | (i' = i' + 1) | -->
       i' !< llen | -->
       line(i') == ')'
          |
@@ -322,22 +320,22 @@ parse_attributes = line, open_idx, env, has_env =>
       0.. @
          i' !< llen | -->
          c = line(i')
-         (c == '=' || c == ' ' || c == '\t' || c == ',' || c == ')') | -->
+         c ['=', ' ', '\t', ',', ')'] | -->
          i' = i' + 1
       attr_name = line(nstart..i')
       // Skip spaces before potential '='
       0.. @
          i' !< llen | -->
          c = line(i')
-         (c == ' ' || c == '\t') | (i' = i' + 1) | -->
+         c [' ', '\t'] | (i' = i' + 1) | -->
       (i' < llen && line(i') == '=')
          |
             i' = i' + 1
             0.. @
                i' !< llen | -->
                c = line(i')
-               (c == ' ' || c == '\t') | (i' = i' + 1) | -->
-            i' < llen && (line(i') == '"' || line(i') == '\'')
+               c [' ', '\t'] | (i' = i' + 1) | -->
+            i' < llen && line(i') ['"', '\'']
                |
                   quote_ch = line(i')
                   i' = i' + 1
@@ -355,7 +353,7 @@ parse_attributes = line, open_idx, env, has_env =>
                   0.. @
                      i' !< llen | -->
                      c = line(i')
-                     (c == ' ' || c == '\t' || c == ',' || c == ')') | -->
+                     c [' ', '\t', ',', ')'] | -->
                      i' = i' + 1
                   raw_v = line(vstart..i')
                   has_env && is_all_var_path(raw_v)
@@ -376,7 +374,7 @@ render_tag_line = line_text, lines, line_idx, cur_indent, env, has_env, out =>
 
    // 1. Parse tag name (defaults to "div" if starting with '#' or '.')
    tag_name' = ++"div"
-   (llen > 0 && line_text(0) != '#' && line_text(0) != '.')
+   llen > 0 && line_text(0) !['#', '.']
       |
          0.. @
             i' !< llen | -->
@@ -390,7 +388,7 @@ render_tag_line = line_text, lines, line_idx, cur_indent, env, has_env, out =>
    0.. @
       i' !< llen | -->
       ch = line_text(i')
-      ((ch == '#' || ch == '.') && i' + 1 < llen && is_ident_char(line_text(i' + 1)))
+      ch ['#', '.'] && i' + 1 < llen && is_ident_char(line_text(i' + 1))
          |
             is_id = ch == '#'
             i' = i' + 1
@@ -478,7 +476,7 @@ render_tag_line = line_text, lines, line_idx, cur_indent, env, has_env, out =>
          out += cls_str
          out += '"'
    extra_attrs' @ a =>
-      (a.name != "id" && a.name != "class")
+      a.name !["id", "class"]
          |
             out += ' '
             out += a.name

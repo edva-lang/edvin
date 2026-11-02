@@ -5,50 +5,31 @@
 #use io
 #use str
 #use sys
+#use test
 #use uring
-#use "src/http"
-#use "src/router"
-#use "src/handler"
-#use "src/config"
-#use "src/net"
-#use "src/conn"
-#use "src/worker"
+#use "../src/http"
+#use "../src/router"
+#use "../src/handler"
+#use "../src/config"
+#use "../src/net"
+#use "../src/conn"
+#use "../src/worker"
 
 #foreign "c"
    sleep : (seconds: Int) => Int
 
 assert: <>, String => ()
 assert = cond, msg =>
-   !cond
-      |
-         io::out $ "Assertion failed: " + msg
-         libc::exit(1)
+   test::check(cond, msg)
 
 str_starts_with: String, String => <>
-str_starts_with = s, prefix =>
-   plen = ?prefix
-   ?s < plen | --| <->
-   s(0..plen) == prefix
+str_starts_with = s, prefix => str::starts_with(s, prefix)
 
 str_contains: String, String => <>
-str_contains = s, sub =>
-   slen = ?s
-   sublen = ?sub
-   slen < sublen | --| <->
-   found' = <->
-   (slen - sublen + 1) @ i =>
-      s(i..i + sublen) == sub
-         |
-            found' = <+>
-            -->
-   found'
+str_contains = s, sub => str::contains(s, sub)
 
 str_ends_with: String, String => <>
-str_ends_with = s, suffix =>
-   slen = ?s
-   sublen = ?suffix
-   slen < sublen | --| <->
-   s((slen - sublen)..) == suffix
+str_ends_with = s, suffix => str::ends_with(s, suffix)
 
 hello_fast_handler: handler::RequestContext => handler::FastOutcome
 hello_fast_handler = ctx =>
@@ -191,7 +172,7 @@ main = !=>
    overflow_nops @ i =>
       slot = w.cqe_buf + ((w.cqe_head + i) % worker::cqe_capacity!) * 16
       id = @[slot Int]
-      assert(id > 0 && id !> overflow_nops, "completion ID in range")
+      assert(0 < id !> overflow_nops, "completion ID in range")
       assert(@[&seen + id - 1 u8] == 0u8, "completion ID occurs once")
       @[&seen + id - 1] = 1u8
       assert(@[slot + 8 Int] == 0, "buffered NOP result preserved")
@@ -388,7 +369,7 @@ main = !=>
    worker::worker_close(w)
    assert(w.listen_fd == -1, "repeated teardown cannot close reused descriptors")
    libc::close(shutdown_client)
-
+   test::finish!
    0
 
 main!

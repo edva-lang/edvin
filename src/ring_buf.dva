@@ -84,7 +84,7 @@ write_str = rb, s =>
 // Peek byte at logical offset from read head (0 <= offset < count).
 peek: RingBuf, Int => < Int | >
 peek = rb, offset =>
-   offset < 0 || offset !< rb.count | --| <-->
+   offset ![0..rb.count] |-->
    pos = (rb.r_head + offset) % rb.cap
    raw = &rb.buf
    b = Int(@[raw + pos u8])
@@ -112,7 +112,7 @@ advance = rb, n =>
 // Returns <+ pos +> or <-->.
 find_byte: RingBuf, Int, Int => < Int | >
 find_byte = rb, from, target_byte =>
-   from < 0 || from !< rb.count | --| <-->
+   from ![0..rb.count] |-->
    start = (rb.r_head + from) % rb.cap
    raw = &rb.buf
    rem = rb.count - from
@@ -168,16 +168,16 @@ match_case_insensitive = rb, logical_offset, target =>
          tlen @ i =>
             b = Int(@[raw + start + i u8])
             tb = target(i)
-            c1 = b !< 'A' && b !> 'Z' | b + 32 | b
-            c2 = tb !< 'A' && tb !> 'Z' | tb + 32 | tb
+            c1 = b ['A'...'Z'] | b + 32 | b
+            c2 = tb ['A'...'Z'] | tb + 32 | tb
             c1 != c2 | (diff' = <+>; -->)
       |
          tlen @ i =>
             pos = (start + i) % rb.cap
             b = Int(@[raw + pos u8])
             tb = target(i)
-            c1 = b !< 'A' && b !> 'Z' | b + 32 | b
-            c2 = tb !< 'A' && tb !> 'Z' | tb + 32 | tb
+            c1 = b ['A'...'Z'] | b + 32 | b
+            c2 = tb ['A'...'Z'] | tb + 32 | tb
             c1 != c2 | (diff' = <+>; -->)
    !diff'
 

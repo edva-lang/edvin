@@ -18,8 +18,8 @@ str_eq_ci = s, target =>
    ?target @ i =>
       c1 = s(i)
       c2 = target(i)
-      b1 = c1 !< 'A' && c1 !> 'Z' | c1 + 32 | c1
-      b2 = c2 !< 'A' && c2 !> 'Z' | c2 + 32 | c2
+      b1 = c1 ['A'...'Z'] | c1 + 32 | c1
+      b2 = c2 ['A'...'Z'] | c2 + 32 | c2
       b1 != b2 | (diff' = <+>; -->)
    !diff'
 

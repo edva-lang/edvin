@@ -1,13 +1,15 @@
 // tests/test_fs.dva - Unit tests for openat2 static file resolution, traversal rejection,
 // MIME mapping, Range 206/416, and conditional 304 responses.
 
+#use const
 #use libc
 #use io
 #use str
 #use sys
-#use "src/http"
-#use "src/ring_buf"
-#use "src/fs"
+#use test
+#use "../src/http"
+#use "../src/ring_buf"
+#use "../src/fs"
 
 #foreign "c"
    calloc : (count: Int, size: Int) => Addr
@@ -17,10 +19,7 @@
 
 assert: <>, String => ()
 assert = cond, msg =>
-   !cond
-      |
-         io::out $ "Assertion failed: " + msg
-         libc::exit(1)
+   test::check(cond, msg)
 
 main: () => Int
 main = !=>
@@ -41,7 +40,7 @@ main = !=>
    assert(fs::format_http_date(951782400) == "Tue, 29 Feb 2000 00:00:00 GMT", "2000 leap day")
    assert(fs::parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT")!! == -1, "minus one is a valid date")
    assert(fs::parse_http_date("Thu, 01 Mar 1900 00:00:00 GMT")!! == -2203891200, "pre-epoch parsed")
-   assert(fs::format_http_date(9223372036854775807) == "", "out-of-range dates omitted in bounded time")
+   assert(fs::format_http_date(const::max_i64) == "", "out-of-range dates omitted in bounded time")
    malformed: String{}
    malformed += "bytes=0-4junk"
    malformed += "bytes=0junk-4"
@@ -167,7 +166,7 @@ main = !=>
    libc::system("ln -s hello.txt " + test_dir + "/sym_inroot")
    libc::system("ln -s /etc/passwd " + test_dir + "/sym_escape")
 
-   dir_fd = libc::open(test_dir, 65536 .|. 524288)
+   dir_fd = libc::open(test_dir, 0o200000 .|. 0o2000000)
    assert(dir_fd !< 0, "opened test directory")
 
    // Normal file resolution
@@ -280,12 +279,10 @@ main = !=>
    fs::meta_cache_close(live_cache)
    libc::close(dir_fd)
    libc::system("rm -rf " + test_dir)
+   test::finish!
    0
 
 str_starts_with: String, String => <>
-str_starts_with = s, prefix =>
-   plen = ?prefix
-   ?s < plen | --| <->
-   s(0..plen) == prefix
+str_starts_with = s, prefix => str::starts_with(s, prefix)
 
 main!

@@ -5,20 +5,18 @@
 #use io
 #use str
 #use sys
-#use "src/http"
-#use "src/router"
-#use "src/handler"
-#use "src/config"
-#use "src/net"
-#use "src/conn"
-#use "src/server"
+#use test
+#use "../src/http"
+#use "../src/router"
+#use "../src/handler"
+#use "../src/config"
+#use "../src/net"
+#use "../src/conn"
+#use "../src/server"
 
 assert: <>, String => ()
 assert = cond, msg =>
-   !cond
-      |
-         io::out $ "Assertion failed: " + msg
-         libc::exit(1)
+   test::check(cond, msg)
 
 hello_handler: handler::RequestContext => handler::FastOutcome
 hello_handler = ctx =>
@@ -126,19 +124,13 @@ main = !=>
    // 4. Graceful shutdown
    server::server_close(srv)
    assert(!srv.is_running, "server stopped after close")
-
+   test::finish!
    0
 
 str_starts_with: String, String => <>
-str_starts_with = s, prefix =>
-   plen = ?prefix
-   ?s < plen | --| <->
-   s(0..plen) == prefix
+str_starts_with = s, prefix => str::starts_with(s, prefix)
 
 str_ends_with: String, String => <>
-str_ends_with = s, suffix =>
-   slen = ?suffix
-   ?s < slen | --| <->
-   s((?s - slen)..) == suffix
+str_ends_with = s, suffix => str::ends_with(s, suffix)
 
 main!

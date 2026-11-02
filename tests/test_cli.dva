@@ -2,21 +2,20 @@
 
 #use libc
 #use io
+#use log
 #use str
-#use "src/edvin"
-#use "src/http"
-#use "src/router"
-#use "src/handler"
-#use "src/config"
-#use "src/net"
-#use "src/server"
+#use test
+#use "../src/edvin"
+#use "../src/http"
+#use "../src/router"
+#use "../src/handler"
+#use "../src/config"
+#use "../src/net"
+#use "../src/server"
 
 assert: <>, String => ()
 assert = cond, msg =>
-   !cond
-      |
-         io::out $ "Assertion failed: " + msg
-         libc::exit(1)
+   test::check(cond, msg)
 
 hello_handler: handler::RequestContext => handler::FastOutcome
 hello_handler = ctx =>
@@ -141,12 +140,16 @@ main = !=>
 
    server::server_close(srv)
    assert(!srv.is_running, "server cleanly stopped")
+   assert(log::get_fd! == 1, "default log output is stdout (fd 1)")
 
-   // 5. Test zero-config static server via config::static_config
+   // 5. Test zero-config static server via config::static_config + log file output
+   log_tmp = "/tmp/edvin_test_access.log"
+   libc::unlink(log_tmp)
    static_port = 19096
-   scfg = config::static_config("127.0.0.1", static_port, "public")
+   scfg' = config::static_config("127.0.0.1", static_port, "public")
+   scfg'.log_file = log_tmp
    sreg = handler::registry_new!
-   ssrv = server::server_new(scfg, sreg, 1)!!
+   ssrv = server::server_new(scfg', sreg, 1)!!
    assert(ssrv.is_running, "static server is running")
 
    c4 = client_connect(static_port)
@@ -160,27 +163,19 @@ main = !=>
 
    server::server_close(ssrv)
    assert(!ssrv.is_running, "static server cleanly stopped")
+   log::close_file!
+   lfd = libc::open(log_tmp, 0)
+   log_contents = lfd !< 0 | (io::read_all(io::reader(lfd), 65536) | s => s | "") | ""
+   lfd !< 0 | libc::close(lfd)
+   assert(str_contains(log_contents, "[edvin] GET / status=200 site=* route=static"), "access log written to file")
+   libc::unlink(log_tmp)
+   test::finish!
    0
 
 str_starts_with: String, String => <>
-str_starts_with = s, prefix =>
-   plen = ?prefix
-   ?s < plen | --| <->
-   s(0..plen) == prefix
+str_starts_with = s, prefix => str::starts_with(s, prefix)
 
 str_contains: String, String => <>
-str_contains = s, sub =>
-   sub_len = ?sub
-   sub_len == 0 | --| <+>
-   s_len = ?s
-   s_len < sub_len | --| <->
-   limit = s_len - sub_len + 1
-   found' = <->
-   limit @ i =>
-      s(i..i + sub_len) == sub
-         |
-            found' = <+>
-            -->
-   found'
+str_contains = s, sub => str::contains(s, sub)
 
 main!

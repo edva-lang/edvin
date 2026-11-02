@@ -1,5 +1,6 @@
 // src/conn.dva - Connection lifecycle, buffers, state machine, and connection table.
 
+#use const
 #use libc
 #use sys
 #use "ring_buf"
@@ -25,7 +26,7 @@ state_waiting_handler = ConnState(WaitingHandler)
 state_closed = ConnState(Closed)
 
 #foreign "c"
-   clock_gettime     : (clock_id: Int, value: Addr) => Int
+   clock_gettime     : (clock_id: i32, value: Addr) => i32
    kill              : (pid: Int, sig: Int) => Int
    calloc            : (num: Int, sz: Int) => Addr
    dva_arena_init    : (arena: Addr, cap: Int) => ()
@@ -78,7 +79,7 @@ state_closed = ConnState(Closed)
 table_new: Int => ConnTable
 table_new = max_c =>
    nonnegative = max_c < 0 | 0 | max_c
-   capacity = nonnegative > 65535 | 65535 | nonnegative
+   capacity = nonnegative > 0xffff | 0xffff | nonnegative
    (
       conns = Connections(),
       max_conns = capacity,
@@ -97,7 +98,7 @@ monotonic_sec = !=>
       | ts_buf' ::= calloc(1, 16)
    ts_buf' == sys::addr_null | libc::exit(1)
    // libc can use the vDSO; never mix wall-clock timestamps into deadlines.
-   clock_gettime(1, ts_buf') != 0 | libc::exit(1)
+   clock_gettime(1i32, ts_buf') != 0i32 | libc::exit(1)
    Int(@[ts_buf' Int])
 
 conn_new: Int, Int, Int, parser::ParserLimits => < Connection | String >
@@ -107,7 +108,7 @@ conn_new = fd, cid, in_cap, limits =>
    // The runtime rejects individual allocations larger than a chunk. Reserve
    // a lazy virtual chunk large enough for bounded body/response builders.
    arena_cap = limits.max_body_size * 4 + 65536
-   arena_cap < 67108864 | arena_cap = 67108864
+   arena_cap < (1 .<. 26) | arena_cap = 1 .<. 26
    dva_arena_init(arena_mem, arena_cap)
    <+ (
       fd = fd,
@@ -219,7 +220,7 @@ table_add = tbl, fd, in_cap, limits =>
          tbl.free_head = c.free_next
          // Low 16 bits: slot + 1. Next 32 bits: generation.
          // Reuse buffers only after every old operation has completed.
-         c.conn_id = c.conn_id + 65536
+         c.conn_id = c.conn_id + (1 .<. 16)
          c.fd = fd
          c.state = state_reading_head
          c.registered = <+>
@@ -257,7 +258,7 @@ table_add = tbl, fd, in_cap, limits =>
                tbl.conns += c
                tbl.active_count = tbl.active_count + 1
                <+ c ->
-            | err => <- err +>
+            | <- _ +>
 
 is_closed: Connection => <>
 is_closed = c => c.state [Closed]
@@ -266,11 +267,11 @@ is_closed = c => c.state [Closed]
 // IDs occupy 48 bits, leaving the high 16 bits for the operation tag.
 table_lookup: ConnTable, Int => < Connection | >
 table_lookup = tbl, cid =>
-   cid !> 0 || cid > 281474976710655 | --| <-->
-   slot = (cid .&. 65535) - 1
-   slot < 0 || slot !< ?tbl.conns | --| <-->
+   cid ![1...(1 .<. 48) - 1] |-->
+   slot = (cid .&. 0xffff) - 1
+   slot ![0..?tbl.conns] |-->
    c = tbl.conns(slot)!!
-   c.conn_id != cid | --| <-->
+   c.conn_id != cid |-->
    <+ c +>
 
 // Finds an active connection in constant time, rejecting stale generations.
@@ -287,9 +288,9 @@ table_release: ConnTable, Connection => ()
 table_release = tbl, c =>
    conn_close(c)
    // Never wrap a generation and accidentally validate an ancient CQE.
-   (c.conn_id .>. 16) == 4294967295 | --|
+   (c.conn_id .>. 16) == const::max_u32 | --|
    c.free_next = tbl.free_head
-   tbl.free_head = (c.conn_id .&. 65535) - 1
+   tbl.free_head = (c.conn_id .&. 0xffff) - 1
 
 // Count queued operations too: their SQEs already reference socket buffers.
 table_begin_io: ConnTable, Connection => ()
@@ -301,12 +302,12 @@ table_begin_io = tbl, c =>
 // A closed slot is released only when the kernel no longer owns its buffers.
 table_complete: ConnTable, Int => < Connection | >
 table_complete = tbl, cid =>
-   cid !> 0 || cid > 281474976710655 | --| <-->
-   slot = (cid .&. 65535) - 1
-   slot < 0 || slot !< ?tbl.conns | --| <-->
+   cid ![1...(1 .<. 48) - 1] |-->
+   slot = (cid .&. 0xffff) - 1
+   slot ![0..?tbl.conns] |-->
    c = tbl.conns(slot)!!
-   c.conn_id != cid | --| <-->
-   c.pending_ops !> 0 | --| <-->
+   c.conn_id != cid |-->
+   c.pending_ops !> 0 |-->
    c.pending_ops = c.pending_ops - 1
    tbl.pending_count = tbl.pending_count - 1
    !c.registered

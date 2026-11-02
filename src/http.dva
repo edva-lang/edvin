@@ -181,11 +181,10 @@ has_header = rb, spans, name =>
 
 hex_val: Int => Int
 hex_val = c =>
-   str::is_digit(c)
-      | c - '0'
-      | c !< 'A' && c !> 'F'
-         | c - 'A' + 10
-         | c - 'a' + 10
+   c
+      ['0'...'9'] c - '0'
+      ['A'...'F'] c - 'A' + 10
+      |           c - 'a' + 10
 
 // Percent-decodes a string. Rejects invalid escapes or embedded NUL bytes.
 percent_decode: String => < String | >
@@ -302,7 +301,7 @@ parse_cookie = cookie_hdr, target =>
       0.. @
          i' !< clen | -->
          ch = cookie_hdr(i')
-         (ch == ' ' || ch == '\t' || ch == ';') | (i' = i' + 1) | -->
+         ch [' ', '\t', ';'] | (i' = i' + 1) | -->
       i' !< clen | -->
       semi' = clen
       eq' = -1

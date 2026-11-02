@@ -1,27 +1,28 @@
 // src/fs.dva - Static file resolution via openat2, MIME mapping, range & conditional responses.
 
+#use const
 #use libc
 #use "cabi"
 #use path
 #use str
 #use sys
+#use time
 #use "http"
 #use "router"
 #use "ring_buf"
 
 #foreign "c"
    calloc : (count: Int, size: Int) => Addr
-   gmtime_r : (seconds: Addr, tm: Addr) => Addr
    strptime : (value: String, format: String, tm: Addr) => Addr
-   timegm : (tm: Addr) => Int
 
 #public
 
 RESOLVE_NO_MAGICLINKS = 2
 RESOLVE_BENEATH = 8
 O_RDONLY = 0
-O_DIRECTORY = 65536
-O_CLOEXEC = 524288
+O_NONBLOCK = 0o4000
+O_DIRECTORY = 0o200000
+O_CLOEXEC = 0o2000000
 SYS_OPENAT2 = 437
 
 #type FileMeta: (
@@ -95,7 +96,7 @@ open_beneath = dir_fd, rel_path =>
 
          how = {24}
          hraw = &how
-         flags = O_RDONLY .|. O_CLOEXEC .|. 2048
+         flags = O_RDONLY .|. O_CLOEXEC .|. O_NONBLOCK
          resolve = RESOLVE_BENEATH .|. RESOLVE_NO_MAGICLINKS
          @[hraw + 0] = flags
          @[hraw + 8] = 0
@@ -121,10 +122,10 @@ fstat_file = fd =>
                mode = Int(@[raw + 24 u32])
                size = @[raw + 48 Int]
                mtime = @[raw + 88 Int]
-               kind = mode .&. 61440
-               kind != 32768 && kind != 16384
+               kind = mode .&. 0o170000
+               kind ![0o100000, 0o040000]
                   | --| <- "Not a regular file or directory" +>
-               is_dir = kind == 16384
+               is_dir = kind == 0o040000
                <+ (size = size, mtime = mtime, is_dir = is_dir,
                   mtime_nsec = @[raw + 96 Int], ctime = @[raw + 104 Int],
                   ctime_nsec = @[raw + 112 Int], inode = @[raw + 8 Int],
@@ -176,9 +177,9 @@ read_text_file = path =>
                res = read_file_range(fd, 0, meta.size)
                libc::close(fd)
                res
-            | err =>
+            |
                libc::close(fd)
-               <- err +>
+               <- _ +>
 
 // Fixed native slots own their bytes independently of request arenas. Every
 // lookup uses freshly obtained fstat metadata; no stale size or descriptor is reused.
@@ -225,8 +226,8 @@ response_meta_cached: MetaCache, Int, String, FileMeta => ResponseMeta
 response_meta_cached = cache, root_fd, path, meta =>
    cache.capacity == 0 || cache.slots == sys::addr_null || ?path > 4096
       | --| response_meta_new(path, meta)
-   hash' = root_fd .&. 2147483647
-   ?path @ i => hash' = (hash' * 31 + Int(path(i))) .&. 2147483647
+   hash' = root_fd .&. const::max_i32
+   ?path @ i => hash' = (hash' * 31 + Int(path(i))) .&. const::max_i32
    slot = cache.slots + (hash' % cache.capacity) * CACHE_SLOT_SIZE
    same' = @[slot Int] == ?path + 1 && @[slot + 8 Int] == root_fd &&
       @[slot + 16 Int] == meta.size && @[slot + 24 Int] == meta.mtime &&
@@ -286,9 +287,9 @@ range_decimal = value =>
    valid' = <+>
    ?value @ i =>
       digit = Int(value(i)) - 48
-      digit < 0 || digit > 9 | (valid' = <->; -->)
-      result' > (9223372036854775807 - digit) / 10
-         | result' = 9223372036854775807
+      digit ![0...9] | (valid' = <->; -->)
+      result' > (const::max_i64 - digit) / 10
+         | result' = const::max_i64
          | result' = result' * 10 + digit
    valid' | result' | -1
 
@@ -313,7 +314,7 @@ parse_byte_range = range_hdr, total_size =>
          start = range_decimal(spec(0..dash'))
          start < 0 | --| RangeOutcome(None)
          open_end = dash' + 1 == ?spec
-         end = open_end | 9223372036854775807 | range_decimal(spec(dash' + 1..))
+         end = open_end | const::max_i64 | range_decimal(spec(dash' + 1..))
          end < 0 || end < start | --| RangeOutcome(None)
          start !< total_size | --| RangeOutcome(Unsatisfiable)
          last = end < total_size | end | total_size - 1
@@ -327,61 +328,12 @@ normalize_etag = etag =>
    slen = ?s'
    slen !< 2 && s'(0) == '"' && s'(slen - 1) == '"' | s'(1..slen - 1) | s'
 
-get_weekday_name: Int => String
-get_weekday_name =
-   [0] "Sun"
-   [1] "Mon"
-   [2] "Tue"
-   [3] "Wed"
-   [4] "Thu"
-   [5] "Fri"
-   | "Sat"
-
-get_month_name: Int => String
-get_month_name =
-   [0] "Jan"
-   [1] "Feb"
-   [2] "Mar"
-   [3] "Apr"
-   [4] "May"
-   [5] "Jun"
-   [6] "Jul"
-   [7] "Aug"
-   [8] "Sep"
-   [9] "Oct"
-   [10] "Nov"
-   | "Dec"
-
-get_month_days: Int, <> => Int
-get_month_days = m, is_leap =>
-   m == 1
-      | is_leap | 29 | 28
-      |
-         m
-            [3, 5, 8, 10] 30
-            | 31
-
-// libc handles negative epochs and Gregorian leap years in bounded time.
 // Unrepresentable four-digit years omit Last-Modified instead of inventing a date.
 format_http_date: Int => String
 format_http_date = ts =>
-   ts < -62167219200 || ts > 253402300799 | --| ""
-   seconds = {8}
-   @[&seconds] = ts
-   tm = {56}
-   raw = &tm
-   gmtime_r(&seconds, raw) == sys::addr_null | --| ""
-   year = Int(@[raw + 20 i32]) + 1900
-   pad2: Int => String
-   pad2 = n => n < 10 | "0" + str::from_int(n) | str::from_int(n)
-   year_str' = str::from_int(year)
-   0.. @
-      ?year_str' !< 4 | -->
-      year_str' = "0" + year_str'
-   get_weekday_name(Int(@[raw + 24 i32])) + ", " + pad2(Int(@[raw + 12 i32])) + " " +
-      get_month_name(Int(@[raw + 16 i32])) + " " + year_str' + " " +
-      pad2(Int(@[raw + 8 i32])) + ":" + pad2(Int(@[raw + 4 i32])) + ":" +
-      pad2(Int(@[raw i32])) + " GMT"
+   dt = time::utc(ts)
+   dt.year ![0...9999] | --| ""
+   time::utc_format("%a, %d %b %Y %H:%M:%S GMT", dt)
 
 // Parse HTTP dates in the preferred form and the two legacy wire formats.
 // Invalid dates are ignored, never normalized into a different calendar date.
@@ -398,28 +350,26 @@ parse_http_date = value =>
    result' = 0
    found' = <->
    ?formats @ i =>
-      tm = {56}
-      raw = &tm
-      libc::memset(raw, 0, 56)
-      end = strptime(value, formats(i)!!, raw)
+      tm' = time::TmRaw(0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i64, sys::addr_null)
+      end = strptime(value, formats(i)!!, &tm')
       end == sys::addr_null | --^
       // FFI creates a NUL-terminated copy, so inspect its returned cursor.
       @[end u8] != 0 | --^
-      year' = Int(@[raw + 20 i32]) + 1900
+      year' = Int(tm'.year) + 1900
       i == 1
          |
-            today = format_http_date(libc::time(sys::addr_null))
-            current_year = str::to_int(today(12..16))!!.0
+            now_dt = time::utc!
+            current_year = now_dt.year
             year' = (current_year / 100) * 100 + year' % 100
             year' > current_year + 50 | year' = year' - 100
-            @[raw + 20] = i32(year' - 1900)
-      month = Int(@[raw + 16 i32])
-      day = Int(@[raw + 12 i32])
-      year' < 0 || year' > 9999 || month < 0 || month > 11 | --^
-      leap = (year' % 4 == 0 && year' % 100 != 0) || year' % 400 == 0
-      day < 1 || day > get_month_days(month, leap) | --^
-      Int(@[raw i32]) > 59 | --^
-      result' = timegm(raw)
+      month = Int(tm'.mon) + 1
+      day = Int(tm'.mday)
+      year' ![0...9999] || month ![1...12] | --^
+      day ![1...time::days_in_month(year', month)] | --^
+      sec = Int(tm'.sec)
+      sec > 59 | --^
+      dt = time::datetime_utc(year', month, day, Int(tm'.hour), Int(tm'.min), sec)
+      result' = time::epoch(dt)
       found' = <+>
       -->
    found' | <+ result' +> | <-->
@@ -461,7 +411,7 @@ if_range_matches: String, String, Int => <>
 if_range_matches = value, etag, mtime =>
    value == etag | --| <+>
    parsed = parse_http_date(value)
-   parsed | date => date == mtime | <->
+   parsed | _ == mtime | <->
 
 // Resolves and serves a static file for an HTTP request under site's document root.
 serve_static_file: Int, String, http::RequestHead, ring_buf::RingBuf => http::Response
@@ -491,17 +441,17 @@ serve_static_file_cached = cache, root_fd, req_path, head, in_buf =>
                                     | sub_meta =>
                                        serve_opened_file_cached(cache, root_fd, sub_fd, target_path' + "/index.html",
                                           sub_meta, head, in_buf)
-                                    | err =>
+                                    |
                                        libc::close(sub_fd)
-                                       http::response_error(500, err)
+                                       http::response_error(500, _)
                               | http::response_error(404, "Not Found")
                         |
                            serve_opened_file_cached(cache, root_fd, fd, target_path', meta, head, in_buf)
-                  | err =>
+                  |
                      libc::close(fd)
-                     http::response_error(500, err)
+                     http::response_error(500, _)
             | http::response_error(404, "Not Found")
-      | err => http::response_error(400, "Bad Request: " + err)
+      | http::response_error(400, "Bad Request: " + _)
 
 serve_opened_file: Int, String, FileMeta, http::RequestHead, ring_buf::RingBuf => http::Response
 serve_opened_file = fd, file_path, meta, head, in_buf =>
@@ -520,10 +470,8 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
 
    // 1. Check If-None-Match
    inm_opt = http::get_header(in_buf, head.headers, "if-none-match")
-   matched_etag' = <->
-   inm_opt | client_etag =>
-      matched_etag' = etag_list_matches(client_etag, etag_val)
-   matched_etag'
+   matched_etag = inm_opt | etag_list_matches(_, etag_val) | <->
+   matched_etag
       |
          libc::close(fd)
          hdrs = http::Headers()
@@ -538,7 +486,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
       |
          ims_opt | client_date =>
             parsed = parse_http_date(client_date)
-            parsed | date => matched_ims' = meta.mtime !> date
+            matched_ims' = parsed | meta.mtime !> _ | <->
    matched_ims'
       |
          libc::close(fd)
@@ -550,9 +498,9 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
    // 3. Check Range request
    range_opt = http::get_header(in_buf, head.headers, "range")
    if_range = http::get_header(in_buf, head.headers, "if-range")
-   allow_range = if_range | v => if_range_matches(v, etag_val, meta.mtime) | <+>
+   allow_range = if_range | if_range_matches(_, etag_val, meta.mtime) | <+>
    range_res = allow_range
-      | range_opt | r => parse_byte_range(r, meta.size) | RangeOutcome(None)
+      | range_opt | parse_byte_range(_, meta.size) | RangeOutcome(None)
       | RangeOutcome(None)
 
    range_res
@@ -606,7 +554,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                            hdrs206 += http::new_header("ETag", etag_val)
                            ?mtime_str > 0 | hdrs206 += http::new_header("Last-Modified", mtime_str)
                            (status = 206, headers = hdrs206, body = http::ResponseBody(Bytes, body_chunk))
-                        | err => http::response_error(500, err)
+                        | http::response_error(500, _)
       |
          // Normal 200 OK
          is_head = head.method [Head]
@@ -643,7 +591,7 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                            hdrs200 += http::new_header("ETag", etag_val)
                            ?mtime_str > 0 | hdrs200 += http::new_header("Last-Modified", mtime_str)
                            (status = 200, headers = hdrs200, body = http::ResponseBody(Bytes, file_bytes))
-                        | err => http::response_error(500, err)
+                        | http::response_error(500, _)
 
 str_contains: String, String => <>
 str_contains = s, sub =>

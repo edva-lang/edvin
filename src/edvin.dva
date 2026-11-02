@@ -40,6 +40,7 @@
    port: Int,
    limits: config::ServerLimits,
    root: String,
+   log_file: String,
    router: router::Router,
    registry: handler::Registry
 )
@@ -56,6 +57,7 @@ app = address, port =>
       port = port,
       limits = config::default_limits!,
       root = "",
+      log_file = "",
       router = router::router_new!,
       registry = handler::registry_new!
    )
@@ -71,6 +73,9 @@ add_app_route = a, method, pattern, h =>
 
 add_app_route_spec: #! T: Type, App, Method, String, T => App
 add_app_route_spec = a, method, pattern, spec =>
+   idx = ?a.router
+   rname = "route_" + str::from_int(idx)
+   hname = "app::" + rname
    T
       [type::is_record]
          mw' = middleware::identity
@@ -79,8 +84,13 @@ add_app_route_spec = a, method, pattern, spec =>
             i + 1 < ?T
                | mw' = middleware::compose(mw', spec.(i))
                | h' = mw'(spec.(i))
-         add_app_route(a, method, pattern, h')
-      | add_app_route(a, method, pattern, spec)
+         handler::register_app(a.registry, hname, h')
+         router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Fast))
+         a
+      |
+         handler::register_app(a.registry, hname, spec)
+         router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Fast))
+         a
 
 get: #! T: Type, App, String, T => App
 get = a, pattern, spec =>
@@ -124,6 +134,11 @@ static_dir = a, dir =>
    a.root = dir
    a
 
+log_file: App, String => App
+log_file = a, path =>
+   a.log_file = path
+   a
+
 build_config: App => config::Config
 build_config = a =>
    router::bind_handlers(a.router, a.registry)
@@ -137,7 +152,8 @@ build_config = a =>
    (
       listen = (a.address, a.port),
       limits = a.limits,
-      sites = sites
+      sites = sites,
+      log_file = a.log_file
    )
 
 to_server: App, Int => < server::Server | String >
@@ -211,6 +227,9 @@ json_bool = val, key => handler::json_bool(val, key)
 form_body: handler::RequestContext => < http::RouteParams | http::HttpError >
 form_body = ctx => handler::form_body(ctx)
 
+decode_json: #! T: Type, handler::RequestContext => < T | http::HttpError >
+decode_json = ctx => handler::decode_json(T, ctx)
+
 get_param: http::RouteParams, String => < String | >
 get_param = params, name => http::get_param(params, name)
 
@@ -225,8 +244,14 @@ ok_html = body => http::ok_html(body)
 ok_json: String => http::Response
 ok_json = body => http::ok_json(body)
 
+ok_json_val: #! T: Type, T => http::Response
+ok_json_val = val => http::ok_json(json::encode(val))
+
 created_json: String => http::Response
 created_json = body => http::created_json(body)
+
+created_json_val: #! T: Type, T => http::Response
+created_json_val = val => http::created_json(json::encode(val))
 
 no_content: () => http::Response
 no_content = !=> http::no_content!
@@ -286,11 +311,11 @@ pug = src => pug::render(src)
 ok_pug: String => http::Response
 ok_pug = src => http::ok_html(pug::render(src))
 
-pug_with: String, json::Value => String
-pug_with = src, ctx => pug::render_with(src, ctx)
+pug_with: #! T: Type, String, T => String
+pug_with = src, ctx => pug::render_with(src, json::to_value(ctx))
 
-ok_pug_with: String, json::Value => http::Response
-ok_pug_with = src, ctx => http::ok_html(pug::render_with(src, ctx))
+ok_pug_with: #! T: Type, String, T => http::Response
+ok_pug_with = src, ctx => http::ok_html(pug::render_with(src, json::to_value(ctx)))
 
 pug_json: String, String => < String | http::HttpError >
 pug_json = src, json_ctx => pug::render_json(src, json_ctx)
@@ -311,13 +336,13 @@ ok_pug_file = path =>
    rendered = pug_file(path)--!
    <+ http::ok_html(rendered) ->
 
-pug_file_with: String, json::Value => < String | http::HttpError >
+pug_file_with: #! T: Type, String, T => < String | http::HttpError >
 pug_file_with = path, ctx =>
    fs::read_text_file(path)
-      | src => <+ pug::render_with(src, ctx) ->
+      | src => <+ pug::render_with(src, json::to_value(ctx)) ->
       | err => <- http::err_internal(err) +>
 
-ok_pug_file_with: String, json::Value => < http::Response | http::HttpError >
+ok_pug_file_with: #! T: Type, String, T => < http::Response | http::HttpError >
 ok_pug_file_with = path, ctx =>
    rendered = pug_file_with(path, ctx)--!
    <+ http::ok_html(rendered) ->

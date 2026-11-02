@@ -4,6 +4,7 @@
 #use "cabi"
 #use cli
 #use io
+#use log
 #use str
 #use "edvin"
 #use "http"
@@ -28,25 +29,6 @@ json_handler: handler::RequestContext => handler::FastOutcome
 json_handler = ctx =>
    res = http::response_bytes(200, "application/json", "{\"message\":\"Hello, World!\"}\n")
    handler::FastOutcome(Respond, res)
-
-print_help: () => ()
-print_help = !=>
-   help = "
-      edvin - High-performance asynchronous HTTP/1.1 web server in Dva
-
-      Usage:
-        edvin [options] [root_dir | config.ccl]
-
-      Options:
-        -r, --root <dir>      Static document root directory (default: .)
-        -p, --port <port>     TCP port to listen on (1-65535; default: 8080)
-        -b, --bind <addr>     IPv4 bind address (default: 127.0.0.1)
-        -w, --workers <count> Number of worker processes (1-256; default: 1)
-        -c, --config <path>   Path to configuration file (optional)
-        -v, --version         Display version and exit
-        -h, --help            Display this help and exit
-      "
-   io::outs $ help
 
 raise_nofile_limit: () => ()
 raise_nofile_limit = !=>
@@ -82,73 +64,47 @@ read_file_all = path =>
       | content => <+ content ->
       | <- "Failed to read file or file is empty: " + path +>
 
-check_missing_opt: String, String, < String | > => <>
-check_missing_opt = long_flag, short_flag, val_opt =>
-   cli::has_flag(long_flag, short_flag) && !<>(val_opt)
-      |
-         io::errs $ "edvin: option requires argument: " + long_flag
-         <+>
-      | <->
-
 main: () => Int
 main = !=>
-   cli::has_flag("--version", "-v")
+   log::set_prefix("edvin")
+   log::set_utc(<+>)
+   log::set_basic_iso(<+>)
+   opts = cli::Opts(
+      cli::opt("r:root", ".", "Static document root directory"),
+      cli::opt("p:port", 8080, "TCP port to listen on (1-65535)",
+         p => p ![1...65535] | <- "port must be an integer from 1 to 65535" ->),
+      cli::opt("b:bind", "127.0.0.1", "IPv4 bind address"),
+      cli::opt("w:workers", 1, "Number of worker processes (1-256)",
+         w => w ![1...256] | <- "workers must be an integer from 1 to 256" ->),
+      cli::opt("c:config", "", "Path to configuration file (optional)"),
+      cli::opt("l:log", "", "Path to log file (default: stdout)")
+   )
+   p = cli::parse(opts, "High-performance asynchronous HTTP/1.1 web server in Dva", edvin::version!)
+
+   workers = cli::int(p, "workers")
+   port = cli::int(p, "port")
+   cfg_path' = ++cli::str(p, "config")
+   root_dir' = ++cli::str(p, "root")
+   log_path = cli::str(p, "log")
+   has_cfg' = cli::has(p, "config")
+   has_root' = cli::has(p, "root")
+   has_port = cli::has(p, "port")
+   has_bind = cli::has(p, "bind")
+   has_log = cli::has(p, "log")
+   bind_addr = cli::str(p, "bind")
+
+   ?p.args > 0
       |
-         io::outs $ "edvin " + edvin::version!
-         --| 0
-
-   cli::has_flag("--help", "-h")
-      |
-         print_help!
-         --| 0
-
-   cfg_opt' = cli::opt("--config", "-c")
-   w_opt = cli::opt("--workers", "-w")
-   p_opt = cli::opt("--port", "-p")
-   b_opt = cli::opt("--bind", "-b")
-   r_opt' = cli::opt("--root", "-r")
-
-   check_missing_opt("--config", "-c", cfg_opt') | --| 1
-   check_missing_opt("--workers", "-w", w_opt) | --| 1
-   check_missing_opt("--port", "-p", p_opt) | --| 1
-   check_missing_opt("--bind", "-b", b_opt) | --| 1
-   check_missing_opt("--root", "-r", r_opt') | --| 1
-
-   workers' = 1
-   w_opt
-      | w_str =>
-         w_val = config::parse_pos_int(w_str) | n => n | 0
-         w_val < 1 || w_val > 256
+         pos0 = p.args(0)!!
+         str::ends_with(pos0, ".ccl") && !has_cfg'
             |
-               io::errs $ "edvin: workers must be an integer from 1 to 256"
-               --| 1
-         workers' = w_val
-
-   port_override' = <-->
-   p_opt
-      | p_str =>
-         p_val = config::parse_pos_int(p_str) | n => n | 0
-         p_val < 1 || p_val > 65535
+               cfg_path' = ++pos0
+               has_cfg' = <+>
             |
-               io::errs $ "edvin: port must be an integer from 1 to 65535"
-               --| 1
-         port_override' = <+ p_val +>
-
-   skip_flags = String{10}
-   skip_flags += "--config"; skip_flags += "-c"
-   skip_flags += "--workers"; skip_flags += "-w"
-   skip_flags += "--port"; skip_flags += "-p"
-   skip_flags += "--bind"; skip_flags += "-b"
-   skip_flags += "--root"; skip_flags += "-r"
-   pos = cli::positionals(skip_flags)
-   ?pos > 0
-      |
-         pos0 = pos(0)!!
-         str::ends_with(pos0, ".ccl") && !<>(cfg_opt')
-            | cfg_opt' = <+ pos0 +>
-            |
-               !<>(r_opt')
-                  | r_opt' = <+ pos0 +>
+               !has_root'
+                  |
+                     root_dir' = ++pos0
+                     has_root' = <+>
 
    raise_nofile_limit!
 
@@ -157,35 +113,33 @@ main = !=>
    handler::register_fast(reg, "bench::plaintext", plaintext_handler)
    handler::register_fast(reg, "bench::json", json_handler)
 
-   has_static_cli = <>(r_opt') || <>(p_opt) || <>(b_opt)
-   use_config_file = <>(cfg_opt') || (!has_static_cli && file_exists("edvin.ccl"))
+   has_static_cli = has_root' || has_port || has_bind
+   use_config_file = has_cfg' || (!has_static_cli && file_exists("edvin.ccl"))
 
    use_config_file
       |
-         cfg_path = cfg_opt' | p => p | "edvin.ccl"
-         file_res = read_file_all(cfg_path)
+         cpath = has_cfg' | cfg_path' | "edvin.ccl"
+         file_res = read_file_all(cpath)
          file_res
             | cfg_text =>
-               cfg_res = config::parse_config(cfg_text, cfg_path)
+               cfg_res = config::parse_config(cfg_text, cpath)
                cfg_res
                   | cfg_parsed =>
                      cfg' = cfg_parsed
-                     b_opt | addr => cfg'.listen = (addr, cfg'.listen.port)
-                     port_override' | prt => cfg'.listen = (cfg'.listen.address, prt)
-                     r_opt' | rdir => config::set_wildcard_root(cfg', rdir)
-                     process_workers::run(cfg', reg, workers')
+                     has_bind | cfg'.listen = (bind_addr, cfg'.listen.port)
+                     has_port | cfg'.listen = (cfg'.listen.address, port)
+                     has_root' | config::set_wildcard_root(cfg', root_dir')
+                     has_log | cfg'.log_file = log_path
+                     process_workers::run(cfg', reg, workers)
                   | e =>
-                     io::errs $ "edvin: configuration error in " + cfg_path + ":"
-                     io::errs $ "  " + e
+                     log::error("configuration error in " + cpath + ": " + e)
                      1
             | e =>
-               io::errs $ "edvin: " + e
+               log::error(e)
                1
       |
-         addr = b_opt | a => a | "127.0.0.1"
-         port = port_override' | p => p | 8080
-         root = r_opt' | r => r | "."
-         cfg = config::static_config(addr, port, root)
-         process_workers::run(cfg, reg, workers')
+         cfg' = config::static_config(bind_addr, port, root_dir')
+         has_log | cfg'.log_file = log_path
+         process_workers::run(cfg', reg, workers)
 
 libc::exit(main!)

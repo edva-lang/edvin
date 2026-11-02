@@ -1,7 +1,7 @@
 // Standalone process supervisor. Each child owns one independent server/ring.
 #use libc
 #use "cabi"
-#use io
+#use log
 #use str
 #use sys
 #use "config"
@@ -37,7 +37,7 @@ install_signals = !=>
 
 announce: config::Config, Int => ()
 announce = cfg, count =>
-   io::outs $ "edvin 0.1.0 listening on http://" +
+   log::info $ "edvin 0.1.0 listening on http://" +
       cfg.listen.address + ":" + str::from_int(cfg.listen.port) +
       " (" + str::from_int(count) + " worker process" + (count == 1 | "" | "es") + ")"
 
@@ -139,7 +139,7 @@ await_ready = children =>
                   |
                      n == 0 | --| <->
                      err = Int(@[libc::__errno_location! i32])
-                     err != 11 && err != 4 | --| <->
+                     err ![11, 4] | --| <->
                      all_ready' = <->
       all_ready' | --| <+>
       conn::monotonic_sec! !< deadline | --| <->
@@ -155,7 +155,7 @@ run_child = cfg, reg, control, owner =>
    created = server::server_new_unchecked(cfg, reg, 1)
    created
       | srv =>
-         ready = libc::send(control, "R", 1, 16384)
+         ready = libc::send(control, "R", 1, 0x4000)
          byte = {1}
          go' = 0
          ready == 1
@@ -171,13 +171,18 @@ run_child = cfg, reg, control, owner =>
          run_loop(srv)
          0
       | err =>
-         io::errs $ "edvin: worker initialization failed: " + err
+         log::error("worker initialization failed: " + err)
          libc::close(control)
          1
 
 #public
 run: config::Config, handler::Registry, Int => Int
 run = cfg, reg, count =>
+   log_res = config::init_logging(cfg)
+   log_res !| lerr =>
+      log::error(lerr)
+      close_roots(cfg)
+      --| 1
    stopping ::= <->
    install_signals!
    port_err' = ++""
@@ -186,7 +191,7 @@ run = cfg, reg, count =>
       | err => (port_err' = err)
    ?port_err' > 0
       |
-         io::errs $ "edvin: server initialization failed: " + port_err'
+         log::error("server initialization failed: " + port_err')
          close_roots(cfg)
          --| 1
    count == 1
@@ -198,7 +203,7 @@ run = cfg, reg, count =>
                run_loop(srv)
                --| 0
             | err =>
-               io::errs $ "edvin: server initialization failed: " + err
+               log::error("server initialization failed: " + err)
                close_roots(cfg)
                --| 1
    children = Children()
@@ -207,7 +212,7 @@ run = cfg, reg, count =>
    count @
       stopping | (failed' = <+>; -->)
       fds = {8}
-      worker::socketpair(1, 1 .|. 524288, 0, &fds) != 0 | (failed' = <+>; -->)
+      worker::socketpair(1, 1 .|. 0o2000000, 0, &fds) != 0 | (failed' = <+>; -->)
       parent_fd = Int(@[&fds i32])
       child_fd = Int(@[&fds + 4 i32])
       pid = cabi::c_int(worker::fork!)
@@ -229,7 +234,7 @@ run = cfg, reg, count =>
       |
          ?children @ i =>
             child = children(i)!!
-            libc::send(child.control, "G", 1, 16384) != 1 | failed' = <+>
+            libc::send(child.control, "G", 1, 0x4000) != 1 | failed' = <+>
          !failed' | announce(cfg, count)
    !failed'
       |
@@ -237,7 +242,7 @@ run = cfg, reg, count =>
             stopping | -->
             reap_children(children) | (failed' = <+>; -->)
             libc::poll(sys::addr_null, 0, 1000)
-   failed' && !stopping | io::errs $ "edvin: worker pool failed; stopping all workers"
+   failed' && !stopping | log::error("worker pool failed; stopping all workers")
    stop_children(children)
    close_roots(cfg)
    failed' && !stopping | 1 | 0

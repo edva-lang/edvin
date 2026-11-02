@@ -1,19 +1,15 @@
 // tests/test_ring_buf.dva - Unit tests for circular ring buffer.
 
-#use libc
-#use io
-#use str
-#use "src/ring_buf"
+#use test
+#use "../src/ring_buf"
 
 assert: <>, String => ()
 assert = cond, msg =>
-   !cond
-      |
-         io::out $ "Assertion failed: " + msg
-         libc::exit(1)
+   test::check(cond, msg)
 
-main: () => Int
+main: () => ()
 main = !=>
+   test::suite("edvin::ring_buf")
    // 1. Basic capacity and initial state
    rb = ring_buf::new(32)
    assert(ring_buf::cap(rb) == 32, "cap == 32")
@@ -64,6 +60,6 @@ main = !=>
       assert(<>(b), "read byte ok")
 
    assert(ring_buf::is_empty(rb), "empty after reading all")
-   0
+   test::finish!
 
 main!

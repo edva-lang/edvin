@@ -1,19 +1,15 @@
 // tests/test_config.dva - Unit tests for configuration parsing and registry validation.
 
-#use libc
-#use io
-#use str
-#use "src/http"
-#use "src/router"
-#use "src/handler"
-#use "src/config"
+#use log
+#use test
+#use "../src/http"
+#use "../src/router"
+#use "../src/handler"
+#use "../src/config"
 
 assert: <>, String => ()
 assert = cond, msg =>
-   !cond
-      |
-         io::out $ "Assertion failed: " + msg
-         libc::exit(1)
+   test::check(cond, msg)
 
 dummy_fast_handler: handler::RequestContext => handler::FastOutcome
 dummy_fast_handler = ctx =>
@@ -23,8 +19,9 @@ dummy_blocking_handler: handler::OwnedRequest => http::Response
 dummy_blocking_handler = req =>
    http::response_empty(200)
 
-main: () => Int
+main: () => ()
 main = !=>
+   test::suite("edvin::config")
    // 1. Parse valid configuration
    cfg_text = "
       listen =
@@ -79,7 +76,7 @@ main = !=>
          v_ok = config::validate_with_registry(cfg, reg)
          assert(<>(v_ok), "validation succeeds when all handlers are registered")
       | err =>
-         io::out $ "Config parse failed: " + err
+         log::error("Config parse failed: " + err)
          assert(<->, "expected successful config parse")
 
    // 3. Rejection of invalid port
@@ -101,6 +98,6 @@ main = !=>
    res_no_sites = config::parse_config(no_sites_text, "no_sites.ccl")
    assert(!<>(res_no_sites), "config without sites rejected")
 
-   0
+   test::finish!
 
 main!
