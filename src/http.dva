@@ -432,3 +432,80 @@ err_unprocessable = msg => (422, msg)
 err_internal: String => HttpError
 err_internal = msg => (500, msg)
 
+// --- Server-Sent Events (SSE, text/event-stream) ---
+
+#type SseEvent: (
+   id: String,
+   event: String,
+   data: String,
+   retry_ms: Int
+)
+
+#type SseEvents SseEvent{}
+
+sse_event: String, String => SseEvent
+sse_event = event, data => ("", event, data, 0)
+
+sse_data: String => SseEvent
+sse_data = data => ("", "", data, 0)
+
+sse_event_id: String, String, String => SseEvent
+sse_event_id = id, event, data => (id, event, data, 0)
+
+sse_encode_into: SseEvent, Builder => ()
+sse_encode_into = ev, out =>
+   ?ev.id > 0
+      |
+         out += "id: "
+         out += ev.id
+         out += "\n"
+   ?ev.event > 0
+      |
+         out += "event: "
+         out += ev.event
+         out += "\n"
+   ev.retry_ms > 0
+      |
+         out += "retry: "
+         out += str::from_int(ev.retry_ms)
+         out += "\n"
+   lines = str::split(ev.data, "\n")
+   ?lines == 0
+      | out += "data: \n"
+      |
+         ?lines @ i =>
+            out += "data: "
+            out += lines(i)!!
+            out += "\n"
+   out += "\n"
+
+sse_encode_event: SseEvent => String
+sse_encode_event = ev =>
+   out = {?ev.data + 64}
+   sse_encode_into(ev, out)
+   +out
+
+sse_encode_events: SseEvents => String
+sse_encode_events = evs =>
+   out = {256}
+   ?evs @ i =>
+      sse_encode_into(evs(i)!!, out)
+   +out
+
+sse_comment: String => String
+sse_comment = comment =>
+   ": " + comment + "\n\n"
+
+ok_sse: String => Response
+ok_sse = stream_body =>
+   hdrs = Headers()
+   hdrs += ("Content-Type", "text/event-stream; charset=utf-8")
+   hdrs += ("Cache-Control", "no-cache")
+   hdrs += ("X-Accel-Buffering", "no")
+   (200, hdrs, ResponseBody(Bytes, stream_body))
+
+ok_sse_events: SseEvents => Response
+ok_sse_events = evs =>
+   ok_sse(sse_encode_events(evs))
+
+

@@ -97,6 +97,13 @@ vault_read_handler = ctx =>
    secret = edvin::encrypted_cookie(ctx, aead_key, "vault")--!
    <+ edvin::ok_text(role + ":" + secret) ->
 
+sse_stream_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+sse_stream_handler = ctx =>
+   evts = edvin::SseEvents()
+   evts += edvin::sse_event_id("1", "tick", "first\nline")
+   evts += edvin::sse_data("done")
+   <+ edvin::ok_sse_events(evts) ->
+
 client_connect: Int => Int
 client_connect = port =>
    fd = net::tcp_connect("127.0.0.1", port) | s => s | -1
@@ -246,6 +253,14 @@ main = !=>
          assert(png_res.status == 200, "ok_png status 200")
          assert(qoi_res.status == 200, "ok_qoi status 200")
 
+         // SSE response constructors & formatters
+         sse_single = edvin::sse_encode_event(edvin::sse_event_id("9", "update", "line1\nline2"))
+         assert(sse_single == "id: 9\nevent: update\ndata: line1\ndata: line2\n\n", "sse_encode_event formatting")
+         assert(edvin::sse_comment("heartbeat") == ": heartbeat\n\n", "sse_comment formatting")
+         sse_res = edvin::ok_sse("hello")
+         assert(sse_res.status == 200, "ok_sse status 200")
+         assert(?sse_res.headers == 3, "ok_sse headers count")
+
          // Signed & Encrypted Cookie unit tests
          signed_val = http::sign_cookie_val("my_secret", "session", "user_99")
          assert((http::verify_cookie_val("my_secret", "session", signed_val) | v => v | "") == "user_99", "verify_cookie_val valid")
@@ -273,6 +288,7 @@ main = !=>
    edvin::get(my_app, "/vault/read", vault_read_handler)
    edvin::get(my_app, "/html", html_greeting_handler)
    edvin::get(my_app, "/pug", pug_view_handler)
+   edvin::get(my_app, "/events", sse_stream_handler)
 
    srv = edvin::to_server(my_app, 1)!!
 
@@ -370,6 +386,15 @@ main = !=>
    pump_server(srv)
    resp8_tamper = client_read_str(c1)
    assert(contains_sub(resp8_tamper, "HTTP/1.1 401 Unauthorized"), "tampered signed cookie returns 401")
+
+   // 8b. Server-Sent Events (SSE) stream response
+   client_send_str(c1, "GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   pump_server(srv)
+   resp8_sse = client_read_str(c1)
+   assert(contains_sub(resp8_sse, "HTTP/1.1 200 OK"), "GET /events returns 200 OK")
+   assert(contains_sub(resp8_sse, "Content-Type: text/event-stream; charset=utf-8"), "GET /events SSE Content-Type")
+   assert(contains_sub(resp8_sse, "Cache-Control: no-cache"), "GET /events SSE Cache-Control")
+   assert(contains_sub(resp8_sse, "id: 1\nevent: tick\ndata: first\ndata: line\n\ndata: done\n\n"), "GET /events SSE body formatted")
 
    // 9. RFC 6455 WebSocket Upgrade Handshake
    req9_ws = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"

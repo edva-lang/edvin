@@ -38,6 +38,8 @@
 #type BlockingHandler: handler::BlockingHandler
 #type WsHandler: handler::WsHandler
 #type WsFrame: ws::DecodedFrame
+#type SseEvent: http::SseEvent
+#type SseEvents: http::SseEvents
 
 #type App: (
    address: String,
@@ -430,5 +432,37 @@ ok_pug_file_json = path, json_ctx =>
 
 wasm_script: String => String
 wasm_script = wasm_url => html::wasm_script(wasm_url)
+
+// --- Server-Sent Events (SSE) Helpers ---
+
+sse_event: String, String => http::SseEvent
+sse_event = event, data => http::sse_event(event, data)
+
+sse_data: String => http::SseEvent
+sse_data = data => http::sse_data(data)
+
+sse_event_id: String, String, String => http::SseEvent
+sse_event_id = id, event, data => http::sse_event_id(id, event, data)
+
+sse_encode_event: http::SseEvent => String
+sse_encode_event = ev => http::sse_encode_event(ev)
+
+sse_encode_events: http::SseEvents => String
+sse_encode_events = evs => http::sse_encode_events(evs)
+
+sse_comment: String => String
+sse_comment = comment => http::sse_comment(comment)
+
+ok_sse: String => http::Response
+ok_sse = stream_body => http::ok_sse(stream_body)
+
+ok_sse_events: http::SseEvents => http::Response
+ok_sse_events = evs => http::ok_sse_events(evs)
+
+ok_sse_json: #! T: Type, String, T => http::Response
+ok_sse_json = event, val =>
+   ev = http::sse_event(event, json::encode(val))
+   http::ok_sse(http::sse_encode_event(ev))
+
 
 
