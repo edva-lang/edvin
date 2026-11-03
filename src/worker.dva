@@ -21,20 +21,41 @@
 #public
 
 #foreign "c"
-   getpid               : () => Int
-   getppid              : () => Int
-   prctl                : (option: Int, arg2: Int, arg3: Int, arg4: Int, arg5: Int) => Int
-   fork                 : () => Int
-   socketpair           : (domain: Int, kind: Int, protocol: Int, fds: Addr) => Int
-   dup2                 : (old_fd: Int, new_fd: Int) => Int
-   kill                 : (pid: Int, sig: Int) => Int
-   _exit                : (status: Int) => ()
+   c_getpid  = getpid    : () => i32
+   c_getppid = getppid   : () => i32
+   prctl                 : (option: Int, arg2: Int, arg3: Int, arg4: Int, arg5: Int) => Int
+   c_fork    = fork      : () => i32
+   socketpair            : (domain: Int, kind: Int, protocol: Int, fds: Addr) => Int
+   c_dup2    = dup2      : (old_fd: i32, new_fd: i32) => i32
+   c_kill    = kill      : (pid: i32, sig: i32) => i32
+   c_exit    = _exit     : (status: i32) => ()
    dva_arena_current     : () => Addr
    dva_arena_set_current : (arena: Addr) => Addr
    dva_arena_save        : (arena: Addr) => Int
    dva_arena_restore     : (arena: Addr, mark: Int) => ()
    sendfile              : (out_fd: Int, in_fd: Int, offset_ptr: Addr, count: Int) => Int
-   nanosleep             : (req: Addr, rem: Addr) => Int
+   c_nanosleep = nanosleep : (req: Addr, rem: Addr) => i32
+
+getpid: () => Int
+getpid = !=> Int(c_getpid!)
+
+getppid: () => Int
+getppid = !=> Int(c_getppid!)
+
+fork: () => Int
+fork = !=> Int(c_fork!)
+
+dup2: Int, Int => Int
+dup2 = old_fd, new_fd => Int(c_dup2(i32(old_fd), i32(new_fd)))
+
+kill: Int, Int => Int
+kill = pid, sig => Int(c_kill(i32(pid), i32(sig)))
+
+_exit: Int => ()
+_exit = status => c_exit(i32(status))
+
+nanosleep: Addr, Addr => Int
+nanosleep = req, rem => Int(c_nanosleep(req, rem))
 
 OP_ACCEPT_TAG = 1
 OP_RECV_TAG = 2

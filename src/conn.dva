@@ -32,12 +32,15 @@ noop_ws_cb = msg => <-->
 
 #foreign "c"
    clock_gettime     : (clock_id: i32, value: Addr) => i32
-   kill              : (pid: Int, sig: Int) => Int
+   c_kill = kill     : (pid: i32, sig: i32) => i32
    calloc            : (num: Int, sz: Int) => Addr
    dva_arena_init    : (arena: Addr, cap: Int) => ()
    dva_arena_set_current : (arena: Addr) => Addr
    dva_arena_restore : (arena: Addr, mark: Int) => ()
    dva_arena_destroy : (arena: Addr) => ()
+
+kill: Int, Int => Int
+kill = pid, sig => Int(c_kill(i32(pid), i32(sig)))
 
 #type TimeSpec (
    sec: Int,
