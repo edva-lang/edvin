@@ -41,7 +41,6 @@ raise_nofile_limit = !=>
                new_cur = rlim.max < 65536 | rlim.max | 65536
                new_rlim = (cur = new_cur, max = rlim.max)
                libc::setrlimit(7, &new_rlim)
-   --|
 
 file_exists: String => <>
 file_exists = path =>

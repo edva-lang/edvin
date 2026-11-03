@@ -1,5 +1,7 @@
 // src/middleware.dva - Composable higher-order AppHandler middleware transformers.
 
+#use str
+#use crypto
 #use "http"
 #use "handler"
 
@@ -43,3 +45,24 @@ with_bearer_auth = validate => next => ctx =>
    validate(tok)
       | next(ctx)
       | <- http::err_unauthorized("Invalid bearer token") +>
+
+// Enforces constant-time Authorization: Bearer <expected_token> validation via `crypto::ct_eq`.
+with_bearer_token: String => Middleware
+with_bearer_token = expected_token => next => ctx =>
+   tok = handler::bearer_token(ctx)--!
+   crypto::ct_eq(tok, expected_token)
+      | next(ctx)
+      | <- http::err_unauthorized("Invalid bearer token") +>
+
+// Verifies an HMAC-SHA256 webhook signature header (e.g. `X-Hub-Signature-256: sha256=<hex>` or raw hex) over `ctx.body` in constant time.
+with_hmac_sha256: String, String => Middleware
+with_hmac_sha256 = secret, header_name => next => ctx =>
+   raw_sig = handler::header_opt(ctx, header_name) | s => str::trim(s) | ""
+   ?raw_sig == 0 | --| <- http::err_unauthorized("Missing webhook signature: " + header_name) +>
+   sig_hex = str::starts_with(raw_sig, "sha256=") || str::starts_with(raw_sig, "SHA256=")
+      | raw_sig(7..)
+      | raw_sig
+   expected_hex = crypto::hmac_sha256(secret, ctx.body)
+   crypto::ct_eq(str::lower(sig_hex), expected_hex)
+      | next(ctx)
+      | <- http::err_unauthorized("Invalid webhook signature") +>

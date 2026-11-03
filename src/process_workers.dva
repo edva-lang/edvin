@@ -6,7 +6,7 @@
 #use sys
 #use "config"
 #use "handler"
-#use "net"
+#use net
 #use "server"
 #use "worker"
 #use "conn"
@@ -23,7 +23,7 @@ stop_signal: Int => ()
 stop_signal = sig => stopping ::= <+>
 
 child_signal: Int => ()
-child_signal = sig => --|
+child_signal = sig => unused = sig
 
 install_signals: () => ()
 install_signals = !=>
@@ -33,7 +33,6 @@ install_signals = !=>
    libc::signal(15, stop_ptr)
    child_ptr = @[&child_signal Addr]
    libc::signal(17, child_ptr)
-   --|
 
 announce: config::Config, Int => ()
 announce = cfg, count =>
@@ -120,10 +119,16 @@ close_roots = cfg =>
       site.root_fd !< 0 | libc::close(site.root_fd)
       site.root_fd = -1
 
+#type SockPairFds #packed (
+   parent: i32,
+   child: i32
+)
+
 await_ready: Children => <>
 await_ready = children =>
    deadline = conn::monotonic_sec! + 10
    byte = {1}
+   ?byte = 1
    0.. @
       stopping || reap_children(children) | --| <->
       all_ready' = <+>
@@ -134,7 +139,7 @@ await_ready = children =>
                n = libc::recv(child.control, &byte, 1, 64)
                n == 1
                   |
-                     @[&byte u8] != 82 | --| <->
+                     byte(0) != 82 | --| <->
                      child.ready = <+>
                   |
                      n == 0 | --| <->
@@ -157,6 +162,7 @@ run_child = cfg, reg, control, owner =>
       | srv =>
          ready = libc::send(control, "R", 1, 0x4000)
          byte = {1}
+         ?byte = 1
          go' = 0
          ready == 1
             |
@@ -164,7 +170,7 @@ run_child = cfg, reg, control, owner =>
                   go' = libc::recv(control, &byte, 1, 0)
                   go' !< 0 || @[libc::__errno_location! i32] != 4 || stopping | -->
          libc::close(control)
-         go' != 1 || @[&byte u8] != 71 || stopping
+         go' != 1 || byte(0) != 71 || stopping
             |
                server::server_close(srv)
                --| 1
@@ -211,10 +217,10 @@ run = cfg, reg, count =>
    failed' = <->
    count @
       stopping | (failed' = <+>; -->)
-      fds = {8}
+      fds = SockPairFds(0i32, 0i32)
       worker::socketpair(1, 1 .|. 0o2000000, 0, &fds) != 0 | (failed' = <+>; -->)
-      parent_fd = Int(@[&fds i32])
-      child_fd = Int(@[&fds + 4 i32])
+      parent_fd = Int(fds.parent)
+      child_fd = Int(fds.child)
       pid = cabi::c_int(worker::fork!)
       pid == 0
          |

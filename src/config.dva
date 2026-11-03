@@ -117,7 +117,6 @@ set_wildcard_root = cfg, root =>
       |
          site_router = router::router_new!
          cfg.sites += ("*", root, site_router, rfd')
-   --|
 
 parse_pos_int: String => < Int | >
 parse_pos_int = s =>

@@ -6,7 +6,7 @@
 #use "http"
 #use "config"
 #use "handler"
-#use "net"
+#use net
 #use "worker"
 #use "conn"
 
@@ -81,7 +81,6 @@ server_wait = srv, timeout_ms =>
    n = ?srv.workers
    n == 0 | --|
    libc::poll(srv.poll_buf, n, timeout_ms)
-   --|
 
 // Non-blocking poll across all workers: submits pending SQEs and reaps ready completions.
 server_poll: Server => Int
@@ -159,5 +158,4 @@ server_close = srv =>
          |
             libc::close(s.root_fd)
             s.root_fd = -1
-   --|
 

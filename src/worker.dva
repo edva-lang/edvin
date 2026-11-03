@@ -12,9 +12,10 @@
 #use "router"
 #use "handler"
 #use "config"
-#use "net"
+#use net
 #use "conn"
 #use "ring_buf"
+#use "ws"
 #use "fs"
 
 #public
@@ -43,6 +44,11 @@ OP_JOB_TAG = 5
 MAX_BLOCKING_RESPONSE = 16777216
 
 #type Jobs Int{}
+
+#type SockPairFds #packed (
+   parent: i32,
+   child: i32
+)
 
 POLLOUT = 4
 POLLERR = 8
@@ -173,7 +179,6 @@ buffer_ready_completions = w =>
       @[slot + 8] = Int(@[cqe_ptr + 8 i32])
       @[ring.cq_ptr + ring.cq_head_off] = u32(head + 1)
       w.cqe_tail = w.cqe_tail + 1
-   --|
 
 // Moves completions that the kernel parked in overflow back into the CQ ring.
 // Deliberately does not reap: reaping dispatches handlers that may submit again.
@@ -181,19 +186,12 @@ flush_completion_overflow: Worker => ()
 flush_completion_overflow = w =>
    libc::syscall(uring::SYS_IO_URING_ENTER, Addr(w.ring.fd), Addr(0), Addr(0),
       Addr(uring::IORING_ENTER_GETEVENTS), sys::addr_null, sys::addr_null)
-   --|
 
-// Sleeps about one millisecond. Uses malloc storage: this runs only under pressure,
-// and a worker-arena allocation here would never be reclaimed.
+// Sleeps about one millisecond.
 pause_briefly: () => ()
 pause_briefly = !=>
-   ts = libc::malloc(16)
-   ts == sys::addr_null | --|
-   @[ts] = 0
-   @[ts + 8] = 1000000
-   nanosleep(ts, sys::addr_null)
-   libc::free(ts)
-   --|
+   ts = conn::TimeSpec(0, 1000000)
+   nanosleep(&ts, sys::addr_null)
 
 // Bounded EAGAIN/EBUSY retries (about 2 s with the 1 ms pause).
 submit_budget: () => Int
@@ -250,7 +248,6 @@ submit_accept = w =>
    ud = make_user_data(OP_ACCEPT_TAG, 0)
    w.accept_pending = uring::prep_accept(w.ring, w.listen_fd,
       sys::addr_null, sys::addr_null, 2048, ud)
-   --|
 
 // Submits a recv operation on a connection into its receive buffer.
 submit_recv: Worker, conn::Connection => ()
@@ -283,7 +280,6 @@ submit_recv = w, c =>
    queued
       | conn::table_begin_io(w.conns, c)
       | conn::table_remove(w.conns, c.conn_id)
-   --|
 
 // Submits a send operation on a connection for its serialized response.
 submit_send: Worker, conn::Connection => ()
@@ -303,7 +299,6 @@ submit_send = w, c =>
    queued
       | conn::table_begin_io(w.conns, c)
       | conn::table_remove(w.conns, c.conn_id)
-   --|
 
 // Selects the site config matching the request's Host header, or defaults to first site.
 find_site: Worker, conn::Connection, http::RequestHead => config::SiteConfig
@@ -346,9 +341,9 @@ log_access = method, path, site_host, route_name, status =>
 extract_serialized_status: Builder => Int
 extract_serialized_status = out =>
    ?out < 12 | --| 200
-   d0 = Int(@[&out + 9 u8]) - 48
-   d1 = Int(@[&out + 10 u8]) - 48
-   d2 = Int(@[&out + 11 u8]) - 48
+   d0 = out(9) - 48
+   d1 = out(10) - 48
+   d2 = out(11) - 48
    (d0 !< 0 && d0 !> 9 && d1 !< 0 && d1 !> 9 && d2 !< 0 && d2 !> 9)
       | d0 * 100 + d1 * 10 + d2
       | 200
@@ -377,6 +372,15 @@ dispatch_request = w, c, head =>
                         [Respond res]
                            log_access(head.method, head.path, site.host, r.name, res.status)
                            serializer::serialize_into(res, <+ head +>, c.out_buf)
+                           c.state = conn::state_writing_response
+                           submit_send(w, c)
+                        [WebSocket ws_up]
+                           log_access(head.method, head.path, site.host, r.name, ws_up.res.status)
+                           parser::advance_consumed(c.parser, c.in_buf)
+                           c.is_websocket = <+>
+                           c.ws_closing = <->
+                           c.ws_cb = ws_up.on_msg
+                           serializer::serialize_into(ws_up.res, <+ head +>, c.out_buf)
                            c.state = conn::state_writing_response
                            submit_send(w, c)
                         |
@@ -440,6 +444,46 @@ compact_body = c =>
    p.bytes_scanned = p.head_end
    p.scan_cursor = p.scan_cursor - consumed
 
+// Advances WebSocket frame state for an upgraded connection.
+step_websocket: Worker, conn::Connection => ()
+step_websocket = w, c =>
+   max_payload = w.config.limits.max_body_size
+   0.. @
+      outcome = ws::step(c.in_buf, max_payload)
+      outcome
+         [NeedMore]
+            ?c.out_buf > c.out_pos
+               |
+                  c.state = conn::state_writing_response
+                  submit_send(w, c)
+               |
+                  c.state = conn::state_websocket
+                  submit_recv(w, c)
+            -->
+         [Frame f]
+            c.last_active_ts = conn::monotonic_sec!
+            f.opcode
+               [1, 2]
+                  cb = c.ws_cb
+                  reply_opt = cb(f.payload)
+                  reply_opt | reply =>
+                     ws::encode_into(ws::OP_TEXT, reply, <->, c.out_buf)
+               [9]
+                  ws::encode_into(ws::OP_PONG, f.payload, <->, c.out_buf)
+               [8]
+                  ws::encode_into(ws::OP_CLOSE, "", <->, c.out_buf)
+                  c.ws_closing = <+>
+                  c.state = conn::state_writing_response
+                  submit_send(w, c)
+                  -->
+               | _
+         [ProtocolError]
+            ws::encode_into(ws::OP_CLOSE, "", <->, c.out_buf)
+            c.ws_closing = <+>
+            c.state = conn::state_writing_response
+            submit_send(w, c)
+            -->
+
 // Advances parser state for a connection, handling pipelined requests or waiting for more bytes.
 step_connection: Worker, conn::Connection => ()
 step_connection = w, c =>
@@ -500,7 +544,7 @@ handle_accept = w, client_fd =>
          // A failed setup concerns only this client, not accept capacity: close it
          // without backing off. worker_step re-submits accept on every iteration, so
          // returning early here does not stop accepting.
-         net::set_nonblocking(client_fd, 1) < 0 || net::set_nodelay(client_fd, 1) < 0
+         net::set_nonblocking(client_fd, <+>) < 0 || net::set_nodelay(client_fd, <+>) < 0
             |
                libc::close(client_fd)
                --|
@@ -525,7 +569,9 @@ handle_recv = w, cid, bytes_read =>
             |
                conn::conn_feed_recv_bytes(c, bytes_read)
                prev = dva_arena_set_current(c.req_arena)
-               step_connection(w, c)
+               c.is_websocket
+                  | step_websocket(w, c)
+                  | step_connection(w, c)
                dva_arena_set_current(prev)
       | --|
 
@@ -553,7 +599,6 @@ finish_file_response = w, c =>
             | submit_recv(w, c)
       |
          conn::table_remove(w.conns, c.conn_id)
-   --|
 
 // Registers writable readiness on connection socket via io_uring POLL_ADD.
 submit_poll_writable: Worker, conn::Connection => ()
@@ -578,7 +623,6 @@ submit_poll_writable = w, c =>
                libc::close(c.file_fd)
                c.file_fd = -1
          conn::table_remove(w.conns, c.conn_id)
-   --|
 
 // Transmits file body nonblockingly with bounded turn budget and writable poll resumption.
 transmit_file_chunk: Worker, conn::Connection => ()
@@ -627,7 +671,6 @@ transmit_file_chunk = w, c =>
          c.file_remaining > 0
             | submit_poll_writable(w, c)
             | finish_file_response(w, c)
-   --|
 
 handle_poll: Worker, Int, Int => ()
 handle_poll = w, cid, res =>
@@ -658,23 +701,40 @@ handle_send = w, cid, bytes_sent =>
                c.out_pos < ?c.out_buf
                   | submit_send(w, c)
                   |
-                     c.file_remaining > 0
-                        | transmit_file_chunk(w, c)
+                     c.is_websocket
                         |
-                           parser::advance_consumed(c.parser, c.in_buf)
-                           limit = w.config.limits.requests_per_connection
-                           can_keep = c.is_keep_alive && (c.requests_served + 1 < limit)
-                           can_keep
+                           c.ws_closing
+                              | conn::table_remove(w.conns, cid)
                               |
-                                 conn::conn_reset_for_next(c)
+                                 conn::reset_output(c)
+                                 c.out_pos = 0
+                                 c.state = conn::state_websocket
+                                 c.last_active_ts = conn::monotonic_sec!
+                                 dva_arena_restore(c.req_arena, 0)
                                  ring_buf::count(c.in_buf) > 0
                                     |
                                        prev = dva_arena_set_current(c.req_arena)
-                                       step_connection(w, c)
+                                       step_websocket(w, c)
                                        dva_arena_set_current(prev)
                                     | submit_recv(w, c)
+                        |
+                           c.file_remaining > 0
+                              | transmit_file_chunk(w, c)
                               |
-                                 conn::table_remove(w.conns, cid)
+                                 parser::advance_consumed(c.parser, c.in_buf)
+                                 limit = w.config.limits.requests_per_connection
+                                 can_keep = c.is_keep_alive && (c.requests_served + 1 < limit)
+                                 can_keep
+                                    |
+                                       conn::conn_reset_for_next(c)
+                                       ring_buf::count(c.in_buf) > 0
+                                          |
+                                             prev = dva_arena_set_current(c.req_arena)
+                                             step_connection(w, c)
+                                             dva_arena_set_current(prev)
+                                          | submit_recv(w, c)
+                                    |
+                                       conn::table_remove(w.conns, cid)
       | --|
 
 handle_cqe: Worker, Int, Int => ()
@@ -714,6 +774,8 @@ worker_check_timeouts = w, now =>
                    timed_out' = now - c.job_started_ts !< w.config.limits.blocking_handler_deadline
                 [WritingResponse]
                    timed_out' = elapsed !< w.config.limits.time_to_complete_headers
+                [WebSocket]
+                   timed_out' = elapsed !< w.config.limits.keep_alive_idle_timeout
             timed_out'
                |
                   conn::table_remove(w.conns, c.conn_id)
@@ -742,6 +804,8 @@ worker_next_deadline = w, now =>
                    due' = c.job_started_ts + w.config.limits.blocking_handler_deadline
                 [WritingResponse]
                    due' = c.last_active_ts + w.config.limits.time_to_complete_headers
+                [WebSocket]
+                   due' = c.last_active_ts + w.config.limits.keep_alive_idle_timeout
             next' < 0 | next' = due'
             due' < next' | next' = due'
    next'
@@ -830,11 +894,10 @@ worker_close = w =>
    w.job_count = 0
    ?w.conns.conns @ i => conn::conn_destroy(w.conns.conns(i)!!)
    fs::meta_cache_close(w.metadata_cache)
-   net::close_socket(w.listen_fd)
+   w.listen_fd !< 0 | net::close_fd(w.listen_fd)
    w.listen_fd = -1
    uring::close(w.ring)
    libc::free(w.cqe_buf)
-   --|
 
 // Blocking callbacks run in bounded, cancellable subprocesses. Their request
 // and closure state are fork snapshots; only a serialized response crosses IPC.
@@ -893,13 +956,13 @@ start_blocking = w, c, callback, req =>
       |
          job_error(w, c, 503)
          --|
-   fds = {8}
+   fds = SockPairFds(0i32, 0i32)
    socketpair(1, 1 .|. 0o2000000, 0, &fds) != 0
       |
          job_error(w, c, 503)
          --|
-   parent_fd = Int(@[&fds i32])
-   child_fd = Int(@[&fds + 4 i32])
+   parent_fd = Int(fds.parent)
+   child_fd = Int(fds.child)
    owner = getpid!
    pid = cabi::c_int(fork!)
    pid < 0
@@ -928,7 +991,8 @@ start_blocking = w, c, callback, req =>
          ?payload > MAX_BLOCKING_RESPONSE | _exit(1)
          frame = {?payload + 8}
          raw = &frame
-         @[raw] = ?payload
+         len_hdr = ?payload
+         libc::memcpy(raw, &len_hdr, 8)
          libc::memcpy(raw + 8, &payload, ?payload)
          ?frame = ?payload + 8
          frame_str = +frame
@@ -942,7 +1006,7 @@ start_blocking = w, c, callback, req =>
          _exit(0)
          --|
    libc::close(child_fd)
-   net::set_nonblocking(parent_fd, 1)
+   net::set_nonblocking(parent_fd, <+>)
    w.jobs(slot') = pid !| _
    w.job_count = w.job_count + 1
    c.job_pid = pid
@@ -960,14 +1024,15 @@ handle_job = w, cid, n =>
       n !> 0
          | job_error(w, c, 500)
          |
-            chunk = {n}
-            libc::memcpy(&chunk, &c.recv_buf, n)
-            ?chunk = n
-            bytes = +chunk
+            rb = c.recv_buf
+            ?rb = n
             out = c.out_buf
-            out += bytes
+            out += rb(0..n)
             c.job_expected < 0 && ?out !< 8
-               | c.job_expected = @[&out Int]
+               |
+                  exp_len = 0
+                  libc::memcpy(&exp_len, &out, 8)
+                  c.job_expected = exp_len
             c.job_expected ![-1...MAX_BLOCKING_RESPONSE] || ?out > MAX_BLOCKING_RESPONSE + 8
                | job_error(w, c, 500)
                |

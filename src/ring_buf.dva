@@ -20,6 +20,7 @@ new: Int => RingBuf
 new = capacity =>
    cap_safe = capacity < 16 | 16 | capacity
    b = {cap_safe}
+   ?b = cap_safe
    (b, cap_safe, 0, 0, 0)
 
 cap: RingBuf => Int
@@ -86,16 +87,13 @@ peek: RingBuf, Int => < Int | >
 peek = rb, offset =>
    offset ![0..rb.count] |-->
    pos = (rb.r_head + offset) % rb.cap
-   raw = &rb.buf
-   b = Int(@[raw + pos u8])
-   <+ b +>
+   <+ rb.buf(pos) +>
 
 // Read and consume one byte.
 read_byte: RingBuf => < Int | >
 read_byte = rb =>
    rb.count == 0 | --| <-->
-   raw = &rb.buf
-   b = Int(@[raw + rb.r_head u8])
+   b = rb.buf(rb.r_head)
    rb.r_head = (rb.r_head + 1) % rb.cap
    rb.count = rb.count - 1
    <+ b +>
@@ -135,23 +133,19 @@ find_byte = rb, from, target_byte =>
                   | <-->
 
 // Extract string of length len starting at logical offset relative to r_head.
-// Handles wrapping around ring buffer capacity transparently via bulk memcpy.
+// Handles wrapping around ring buffer capacity transparently.
 extract_string: RingBuf, Int, Int => String
 extract_string = rb, logical_offset, len =>
    len !> 0 | --| ""
    logical_offset < 0 || logical_offset + len > rb.count | --| ""
    start = (rb.r_head + logical_offset) % rb.cap
-   raw = &rb.buf
    out = {len}
-   raw_out = &out
    first = rb.cap - start
    len !> first
+      | out += rb.buf(start..start + len)
       |
-         libc::memcpy(raw_out, raw + start, len)
-      |
-         libc::memcpy(raw_out, raw + start, first)
-         libc::memcpy(raw_out + first, raw, len - first)
-   ?out = len
+         out += rb.buf(start..rb.cap)
+         out += rb.buf(0..len - first)
    +out
 
 // ASCII case-insensitive comparison of ring buffer bytes at logical_offset
@@ -161,12 +155,11 @@ match_case_insensitive = rb, logical_offset, target =>
    tlen = ?target
    logical_offset < 0 || logical_offset + tlen > rb.count |->
    start = (rb.r_head + logical_offset) % rb.cap
-   raw = &rb.buf
    diff' = <->
    start + tlen !> rb.cap
       |
          tlen @ i =>
-            b = Int(@[raw + start + i u8])
+            b = rb.buf(start + i)
             tb = target(i)
             c1 = b ['A'...'Z'] | b + 32 | b
             c2 = tb ['A'...'Z'] | tb + 32 | tb
@@ -174,7 +167,7 @@ match_case_insensitive = rb, logical_offset, target =>
       |
          tlen @ i =>
             pos = (start + i) % rb.cap
-            b = Int(@[raw + pos u8])
+            b = rb.buf(pos)
             tb = target(i)
             c1 = b ['A'...'Z'] | b + 32 | b
             c2 = tb ['A'...'Z'] | tb + 32 | tb
@@ -190,7 +183,7 @@ drop_middle = rb, start, end =>
    tail @ i =>
       src = (rb.r_head + end + i) % rb.cap
       dst = (rb.r_head + start + i) % rb.cap
-      @[raw + dst] = @[raw + src u8]
+      @[raw + dst] = u8(rb.buf(src))
    rb.count = rb.count - (end - start)
    rb.w_head = (rb.r_head + rb.count) % rb.cap
 
@@ -199,10 +192,9 @@ grow: RingBuf, Int => ()
 grow = rb, capacity =>
    capacity !> rb.cap | --|
    b = {capacity}
-   raw = &b
-   old = &rb.buf
    rb.count @ i =>
-      @[raw + i] = @[old + (rb.r_head + i) % rb.cap u8]
+      b += rb.buf((rb.r_head + i) % rb.cap)
+   ?b = capacity
    rb.buf = b
    rb.cap = capacity
    rb.r_head = 0

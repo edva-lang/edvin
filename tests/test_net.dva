@@ -5,7 +5,7 @@
 #use str
 #use sys
 #use test
-#use "../src/net"
+#use net
 #use "../src/cabi"
 
 assert: <>, String => ()
@@ -47,11 +47,11 @@ main = !=>
          l2_res
             | lfd2 =>
                assert(lfd2 !< 0, "listener 2 created on same port via SO_REUSEPORT")
-               net::close_socket(lfd2)
+               net::close_fd(lfd2)
             | err =>
                assert(<->, "expected SO_REUSEPORT bind to succeed: " + err)
 
-         net::close_socket(lfd1)
+         net::close_fd(lfd1)
          assert(<>(net::ensure_port_free("127.0.0.1", 18081)), "port 18081 free after closing listener")
       | err =>
          assert(<->, "create_listener failed: " + err)

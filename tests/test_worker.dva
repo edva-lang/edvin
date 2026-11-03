@@ -11,7 +11,7 @@
 #use "../src/router"
 #use "../src/handler"
 #use "../src/config"
-#use "../src/net"
+#use net
 #use "../src/conn"
 #use "../src/worker"
 
@@ -46,32 +46,20 @@ submit_blocking_handler = req =>
 
 client_connect: Int => Int
 client_connect = port =>
-   fd = libc::socket(net::AF_INET, net::SOCK_STREAM, 0)
-   assert(fd !< 0, "client socket created")
-   ip_opt = net::parse_ipv4("127.0.0.1")
-   ip_addr = ip_opt | ip => ip | 0
-   addr = net::SockAddrIn(
-      sin_family = i16(net::AF_INET),
-      sin_port = i16(net::htons(port)),
-      sin_addr = i32(ip_addr),
-      sin_zero = 0
-   )
-   rc = libc::connect(fd, &addr, 16)
-   assert(rc == 0, "client connected to server")
+   fd = net::tcp_connect("127.0.0.1", port) | s => s | -1
+   assert(fd !< 0, "client connected to server")
    fd
 
 client_send_str: Int, String => ()
 client_send_str = fd, msg =>
-   sent = libc::send(fd, msg, ?msg, 0)
+   sent = net::send_str(fd, msg)
    assert(sent == ?msg, "all request bytes sent")
 
 client_read_str: Int => String
 client_read_str = fd =>
-   b = {4096}
-   n = libc::recv(fd, &b, 4096, 0)
-   assert(n > 0, "bytes received from server")
-   ?b = n
-   +b
+   res = net::recv(fd, 0x1000) | s => s | ""
+   assert(?res > 0, "bytes received from server")
+   res
 
 main: () => Int
 main = !=>
@@ -126,9 +114,9 @@ main = !=>
          w.ring.fd = -1
          worker::worker_step(w, 0)
          worker::_exit(99)
-   status = {4}
+   status = 0i32
    assert(libc::waitpid(child, &status, 0) == child, "failed submission child reaped")
-   assert(@[&status i32] == 256, "fatal submission exits with status 1")
+   assert(status == 256i32, "fatal submission exits with status 1")
 
    // Fill the SQ beside the pending accept. Reserving another SQE must flush
    // it without overwriting existing operations; every NOP must complete.

@@ -1,0 +1,176 @@
+// examples/websocket_demo.dva
+// Complete RFC 6455 WebSocket + std/kv + std/img example for Edvin.
+//
+// Build & run the self-contained loopback client/server demo:
+//   edva examples/websocket_demo.dva -o /tmp/websocket_demo && /tmp/websocket_demo
+//
+// Or run continuously on http://127.0.0.1:8080:
+//   /tmp/websocket_demo --serve
+
+#use io
+#use cli
+#use str
+#use net
+#use libc
+#use kv
+#use img
+#use "../src/server"
+#use "../src/edvin"
+
+::msg_count = 0
+db_path = "/tmp/edvin_ws_demo.kv"
+
+badge_pixel: Int, Int => (r: Int, g: Int, b: Int, a: Int)
+badge_pixel = x, y =>
+   x < 20
+      | (30, 41, 59, 255)
+      | (16, 185, 129, 255)
+
+// Generates a 64x16 dynamic RGBA status badge rendered as a PNG image.
+badge_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+badge_handler = ctx =>
+   im = img::from_fn(64, 16, badge_pixel)
+   <+ edvin::ok_png(im) ->
+
+// Serves a browser UI with a live WebSocket client at GET /.
+home_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+home_handler = ctx =>
+   <+ edvin::ok_pug("""
+      doctype html
+      html(lang="en")
+         head
+            meta(charset="utf-8")
+            title Edvin WebSocket Demo
+         body
+            main#app
+               h1 Edvin Real-Time WebSocket Demo
+               img(src="/badge.png", alt="status badge")
+               div
+                  input#msg(type="text", value="Hello from browser!")
+                  button#send(onclick="ws.send(document.getElementById('msg').value)") Send
+                  button#inc(onclick="ws.send('inc')") Increment Counter
+               pre#log Connecting...
+               script.
+                  const log = document.getElementById('log');
+                  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+                  ws.onopen = () => { log.textContent = 'Connected to /ws\n'; ws.send('status'); };
+                  ws.onmessage = (e) => { log.textContent += '<- ' + e.data + '\n'; };
+                  ws.onclose = () => { log.textContent += '[closed]\n'; };
+      """) ->
+
+bump_counter: () => Int
+bump_counter = !=>
+   kv::open(db_path)
+      | db =>
+         cur = (kv::get_val(Int, db, "counter") | n => n | 0) + 1
+         kv::put_val(db, "counter", cur)
+         kv::close(db)
+         cur
+      | 0
+
+read_counter: () => Int
+read_counter = !=>
+   kv::open(db_path)
+      | db =>
+         cur = kv::get_val(Int, db, "counter") | n => n | 0
+         kv::close(db)
+         cur
+      | 0
+
+// Handles incoming RFC 6455 WebSocket text frames on /ws.
+on_ws_message: String => < String | >
+on_ws_message = msg =>
+   msg_count = msg_count + 1
+   trimmed = str::trim(msg)
+   trimmed == "inc"
+      |
+         cur = bump_counter!
+         <+ "{\"event\":\"counter\",\"value\":" + str::from_int(cur) + ",\"messages\":" + str::from_int(msg_count) + "}" +>
+      |
+         trimmed == "status"
+            |
+               cur = read_counter!
+               <+ "{\"event\":\"status\",\"counter\":" + str::from_int(cur) + ",\"messages\":" + str::from_int(msg_count) + "}" +>
+            |
+               <+ "{\"event\":\"echo\",\"payload\":\"" + trimmed + "\",\"messages\":" + str::from_int(msg_count) + "}" +>
+
+pump_server: server::Server => ()
+pump_server = srv =>
+   10 @
+      server::server_wait(srv, 5)
+      server::server_poll(srv)
+
+println: String => ()
+println = s =>
+   io::out(s)
+
+send_And_print: server::Server, Int, String => ()
+send_And_print = srv, cfd, msg =>
+   net::send_str(cfd, edvin::ws_encode_client_text(msg))
+   pump_server(srv)
+   raw_reply = net::recv(cfd, 0x1000) | s => s | ""
+   decoded = edvin::ws_decode_frame(raw_reply)!!
+   println("Client -> " + msg)
+   println("Server <- [opcode=" + str::from_int(decoded.opcode) + "] " + decoded.payload)
+
+main: () => Int
+main = !=>
+   libc::unlink(db_path)
+
+   opts = cli::Opts(
+      cli::opt("s:serve", <->, "Run continuously on http://127.0.0.1:8080")
+   )
+   p = cli::parse(opts, "Edvin RFC 6455 WebSocket + std/kv + std/img demo", "0.1.0")
+   cli::flag(p, "serve")
+      |
+         a = edvin::app("127.0.0.1", 8080)
+         edvin::get(a, "/", home_handler)
+         edvin::get(a, "/badge.png", badge_handler)
+         edvin::ws(a, "/ws", on_ws_message)
+         println("Listening on http://127.0.0.1:8080 (WebSocket at ws://127.0.0.1:8080/ws)")
+         edvin::serve(a, 1)
+         --| 0
+
+   port = 19180
+   a = edvin::app("127.0.0.1", port)
+   edvin::get(a, "/", home_handler)
+   edvin::get(a, "/badge.png", badge_handler)
+   edvin::ws(a, "/ws", on_ws_message)
+
+   srv = edvin::to_server(a, 1)!!
+   cfd = net::tcp_connect("127.0.0.1", port) | s => s | -1
+
+   // 1. Perform HTTP/1.1 -> WebSocket (RFC 6455) upgrade handshake
+   handshake = "GET /ws HTTP/1.1\r\n" +
+      "Host: 127.0.0.1:19180\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+      "Sec-WebSocket-Version: 13\r\n\r\n"
+   net::send_str(cfd, handshake)
+   pump_server(srv)
+   upgrade_resp = net::recv(cfd, 0x1000) | s => s | ""
+   println("--- 1. Handshake Response ---")
+   io::out(upgrade_resp)
+
+   // 2. Send masked client text frames and decode unmasked server text frames
+   println("--- 2. WebSocket Frame Exchange ---")
+   send_And_print(srv, cfd, "inc")
+   send_And_print(srv, cfd, "inc")
+   send_And_print(srv, cfd, "Hello WebSockets!")
+   send_And_print(srv, cfd, "status")
+
+   // 3. Clean RFC 6455 Close handshake
+   net::send_str(cfd, edvin::ws_encode_client_close!)
+   pump_server(srv)
+   raw_close = net::recv(cfd, 0x1000) | s => s | ""
+   close_frame = edvin::ws_decode_frame(raw_close)!!
+   println("--- 3. Close Handshake ---")
+   println("Server <- [opcode=" + str::from_int(close_frame.opcode) + "] (OP_CLOSE)")
+
+   libc::close(cfd)
+   server::server_close(srv)
+   libc::unlink(db_path)
+   0
+
+main!

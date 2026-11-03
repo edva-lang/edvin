@@ -31,6 +31,10 @@
    edvin_web_cos: (x: Float) => Float
    edvin_web_sqrt: (x: Float) => Float
    edvin_web_log_math: (x: Float) => Float
+   edvin_web_ws_connect: (url_p: Addr, url_l: Int, open_id: Int, msg_id: Int, close_id: Int) => ()
+   edvin_web_ws_send: (msg_p: Addr, msg_l: Int) => ()
+   edvin_web_ws_recv: (out_p: Addr, max_l: Int) => Int
+   edvin_web_ws_close: () => ()
 
 // Logs a message to the browser developer console (`console.log`).
 console_log: String => ()
@@ -164,3 +168,27 @@ sqrt = x => edvin_web_sqrt(x)
 
 log: Float => Float
 log = x => edvin_web_log_math(x)
+
+// Opens a browser WebSocket connection (`path_or_url`, e.g. `"/ws"` or `"ws://localhost:8080/ws"`)
+// and dispatches `#export` `on_event(open_id)`, `on_event(msg_id)`, and `on_event(close_id)`.
+ws_connect: String, Int, Int, Int => ()
+ws_connect = path_or_url, open_id, msg_id, close_id =>
+   edvin_web_ws_connect(&path_or_url, ?path_or_url, open_id, msg_id, close_id)
+
+// Sends a UTF-8 text message over the active browser WebSocket connection.
+ws_send: String => ()
+ws_send = msg =>
+   edvin_web_ws_send(&msg, ?msg)
+
+// Reads the most recently received WebSocket message into an Edva `String`.
+ws_recv: () => String
+ws_recv = !=>
+   buf = {4096}
+   n = edvin_web_ws_recv(&buf, 4095)
+   ?buf = n
+   +buf
+
+// Closes the active browser WebSocket connection.
+ws_close: () => ()
+ws_close = !=>
+   edvin_web_ws_close!

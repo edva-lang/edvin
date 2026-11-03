@@ -14,6 +14,7 @@
    ReadingBody,
    WritingResponse,
    WaitingHandler,
+   WebSocket,
    Closed
 >
 
@@ -23,7 +24,11 @@ state_reading_head = ConnState(ReadingHead)
 state_reading_body = ConnState(ReadingBody)
 state_writing_response = ConnState(WritingResponse)
 state_waiting_handler = ConnState(WaitingHandler)
+state_websocket = ConnState(WebSocket)
 state_closed = ConnState(Closed)
+
+noop_ws_cb: String => < String | >
+noop_ws_cb = msg => <-->
 
 #foreign "c"
    clock_gettime     : (clock_id: i32, value: Addr) => i32
@@ -63,6 +68,9 @@ state_closed = ConnState(Closed)
    job_fd: Int,
    job_started_ts: Int,
    job_expected: Int,
+   is_websocket: <>,
+   ws_closing: <>,
+   ws_cb: (String => < String | >),
    req_arena: Addr
 )
 
@@ -88,18 +96,13 @@ table_new = max_c =>
       free_head = -1
    )
 
-ts_buf': Addr
-ts_buf' = sys::addr_null
-
 #public
 monotonic_sec: () => Int
 monotonic_sec = !=>
-   ts_buf' == sys::addr_null
-      | ts_buf' ::= calloc(1, 16)
-   ts_buf' == sys::addr_null | libc::exit(1)
+   ts = TimeSpec(0, 0)
    // libc can use the vDSO; never mix wall-clock timestamps into deadlines.
-   clock_gettime(1i32, ts_buf') != 0i32 | libc::exit(1)
-   Int(@[ts_buf' Int])
+   clock_gettime(1i32, &ts) != 0i32 | libc::exit(1)
+   ts.sec
 
 conn_new: Int, Int, Int, parser::ParserLimits => < Connection | String >
 conn_new = fd, cid, in_cap, limits =>
@@ -134,6 +137,9 @@ conn_new = fd, cid, in_cap, limits =>
       job_fd = -1,
       job_started_ts = 0,
       job_expected = -1,
+      is_websocket = <->,
+      ws_closing = <->,
+      ws_cb = noop_ws_cb,
       req_arena = arena_mem
    ) ->
 
@@ -171,7 +177,6 @@ conn_reset_for_next = c =>
          c.file_fd = -1
    c.file_offset = 0
    c.file_remaining = 0
-   --|
 
 // Closes socket and marks connection as Closed.
 conn_close: Connection => ()
@@ -180,6 +185,9 @@ conn_close = c =>
    c.job_fd !< 0 | libc::close(c.job_fd)
    c.job_fd = -1
    c.job_pid = 0
+   c.is_websocket = <->
+   c.ws_closing = <->
+   c.ws_cb = noop_ws_cb
    c.fd !< 0 | libc::close(c.fd)
    c.fd = -1
    c.file_fd !< 0
@@ -189,7 +197,6 @@ conn_close = c =>
    c.file_offset = 0
    c.file_remaining = 0
    dva_arena_restore(c.req_arena, 0)
-   --|
 
 // Final teardown only, after removal and retirement of every kernel operation.
 // Ordinary connection closure keeps the arena for slot reuse.
@@ -207,7 +214,6 @@ conn_feed_recv_bytes = c, num_bytes =>
    raw = &c.recv_buf
    ring_buf::write_bytes(c.in_buf, raw, num_bytes)
    c.last_active_ts = monotonic_sec!
-   --|
 
 // Adds a new connection to the table if under capacity.
 table_add: ConnTable, Int, Int, parser::ParserLimits => < Connection | String >
@@ -246,6 +252,9 @@ table_add = tbl, fd, in_cap, limits =>
                c.file_fd = -1
          c.file_offset = 0
          c.file_remaining = 0
+         c.is_websocket = <->
+         c.ws_closing = <->
+         c.ws_cb = noop_ws_cb
          tbl.active_count = tbl.active_count + 1
          <+ c ->
       |
@@ -333,4 +342,3 @@ table_remove = tbl, cid =>
             // must not target an unrelated socket that reuses its fd number.
             c.fd !< 0 | libc::shutdown(c.fd, 2)
          | table_release(tbl, c)
-   --|

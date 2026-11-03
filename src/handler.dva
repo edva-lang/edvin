@@ -2,6 +2,7 @@
 
 #use str
 #use json
+#use crypto
 #use "ring_buf"
 #use "http"
 
@@ -21,9 +22,17 @@
    on_end: (() => http::Response)
 )
 
+#type WsHandler (String => < String | >)
+
+#type WsUpgrade: (
+   res: http::Response,
+   on_msg: WsHandler
+)
+
 #type FastOutcome <
    Respond(http::Response),
-   Stream(BodyConsumer)
+   Stream(BodyConsumer),
+   WebSocket(WsUpgrade)
 >
 
 #type OwnedRequest: (
@@ -61,12 +70,10 @@ registry_new = !=> (FastEntries(), BlockingEntries())
 register_fast: Registry, String, (RequestContext => FastOutcome) => ()
 register_fast = reg, name, h =>
    reg.fast += (name, h)
-   --|
 
 register_blocking: Registry, String, (OwnedRequest => http::Response) => ()
 register_blocking = reg, name, h =>
    reg.blocking += (name, h)
-   --|
 
 wrap_app: (RequestContext => < http::Response | HttpError >) => (RequestContext => FastOutcome)
 wrap_app = app_fn => ctx =>
@@ -77,7 +84,16 @@ wrap_app = app_fn => ctx =>
 register_app: Registry, String, (RequestContext => < http::Response | HttpError >) => ()
 register_app = reg, name, app_fn =>
    register_fast(reg, name, wrap_app(app_fn))
-   --|
+
+wrap_ws: (String => < String | >) => (RequestContext => FastOutcome)
+wrap_ws = ws_fn => ctx =>
+   upgrade_websocket(ctx, "")
+      | res => FastOutcome(WebSocket, (res = res, on_msg = ws_fn))
+      | err => FastOutcome(Respond, http::response_error(err.status, err.message))
+
+register_ws: Registry, String, (String => < String | >) => ()
+register_ws = reg, name, ws_fn =>
+   register_fast(reg, name, wrap_ws(ws_fn))
 
 get_fast: Registry, String => < (RequestContext => FastOutcome) | >
 get_fast = reg, name =>
@@ -217,6 +233,51 @@ cookie = ctx, name =>
    cookie_opt(ctx, name)
       | v => <+ v ->
       | <- (401, "Missing cookie: " + name) +>
+
+signed_cookie_opt: RequestContext, String, String => < String | >
+signed_cookie_opt = ctx, secret, name =>
+   cookie_opt(ctx, name)
+      | signed => http::verify_cookie_val(secret, name, signed)
+      | <-->
+
+signed_cookie: RequestContext, String, String => < String | HttpError >
+signed_cookie = ctx, secret, name =>
+   cookie_opt(ctx, name)
+      | signed =>
+         http::verify_cookie_val(secret, name, signed)
+            | v => <+ v ->
+            | <- (401, "Invalid cookie signature: " + name) +>
+      | <- (401, "Missing cookie: " + name) +>
+
+encrypted_cookie_opt: RequestContext, String, String => < String | >
+encrypted_cookie_opt = ctx, key, name =>
+   cookie_opt(ctx, name)
+      | token => http::decrypt_cookie_val(key, name, token)
+      | <-->
+
+encrypted_cookie: RequestContext, String, String => < String | HttpError >
+encrypted_cookie = ctx, key, name =>
+   cookie_opt(ctx, name)
+      | token =>
+         http::decrypt_cookie_val(key, name, token)
+            | v => <+ v ->
+            | <- (401, "Invalid encrypted cookie: " + name) +>
+      | <- (401, "Missing cookie: " + name) +>
+
+// Performs an RFC 6455 WebSocket handshake upgrade response (`101 Switching Protocols`).
+upgrade_websocket: RequestContext, String => < http::Response | HttpError >
+upgrade_websocket = ctx, protocol =>
+   upg = header_opt(ctx, "Upgrade") | u => u | ""
+   str::lower(upg) != "websocket" | --| <- (400, "Missing or invalid Upgrade: websocket header") +>
+   ws_key = header_opt(ctx, "Sec-WebSocket-Key") | k => str::trim(k) | ""
+   ?ws_key == 0 | --| <- (400, "Missing Sec-WebSocket-Key header") +>
+   accept = crypto::websocket_accept_key(ws_key)
+   res0 = http::response_empty(101)
+   res1 = http::with_header(res0, "Upgrade", "websocket")
+   res2 = http::with_header(res1, "Connection", "Upgrade")
+   res3 = http::with_header(res2, "Sec-WebSocket-Accept", accept)
+   res4 = ?protocol > 0 | http::with_header(res3, "Sec-WebSocket-Protocol", protocol) | res3
+   <+ res4 ->
 
 // Body & JSON field extractors
 json_body: RequestContext => < json::Value | HttpError >

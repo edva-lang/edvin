@@ -264,16 +264,15 @@ parse_header_line = p, rb, start_pos, end_pos =>
    name_len = colon_pos - start_pos
    name_len == 0 | --| 400
 
-   raw = &rb.buf
    invalid_name' = <->
    name_len @ i =>
-      ch = Int(@[raw + (rb.r_head + start_pos + i) % rb.cap u8])
+      ch = rb.buf((rb.r_head + start_pos + i) % rb.cap)
       ch ![48...57, 65...90, 97...122, 33, 35...39, 42, 43, 45, 46, 94...96, 124, 126]
          | (invalid_name' = <+>; -->)
    invalid_name' | --| 400
    invalid_value' = <->
    (val_end' - colon_pos - 1) @ i =>
-      ch = Int(@[raw + (rb.r_head + colon_pos + 1 + i) % rb.cap u8])
+      ch = rb.buf((rb.r_head + colon_pos + 1 + i) % rb.cap)
       (ch < 32 && ch != 9) || ch == 127 | (invalid_value' = <+>; -->)
    invalid_value' | --| 400
 

@@ -1,0 +1,203 @@
+// src/ws.dva - RFC 6455 WebSocket frame parser and encoder for Edvin.
+
+#use "ring_buf"
+
+#public
+
+OP_CONT   = 0
+OP_TEXT   = 1
+OP_BINARY = 2
+OP_CLOSE  = 8
+OP_PING   = 9
+OP_PONG   = 10
+
+#type Frame: (
+   opcode: Int,
+   fin: <>,
+   payload: String
+)
+
+#type DecodedFrame: (
+   opcode: Int,
+   fin: <>,
+   payload: String,
+   consumed: Int
+)
+
+#type StepOutcome <
+   NeedMore,
+   Frame(Frame),
+   ProtocolError
+>
+
+// Appends an RFC 6455 WebSocket frame to `out`.
+// Server-to-client frames use `masked = <->`; client-to-server frames use `masked = <+>`.
+encode_into: Int, String, <>, Builder => ()
+encode_into = opcode, payload, masked, out =>
+   plen = ?payload
+   b0 = 0x80 .|. (opcode .&. 0x0F)
+   out += b0
+   mask_bit = masked | 0x80 | 0
+   plen < 126
+      | out += (mask_bit .|. plen)
+      |
+         plen !> 65535
+            |
+               out += (mask_bit .|. 126)
+               out += ((plen .>. 8) .&. 0xFF)
+               out += (plen .&. 0xFF)
+            |
+               out += (mask_bit .|. 127)
+               out += ((plen .>. 56) .&. 0xFF)
+               out += ((plen .>. 48) .&. 0xFF)
+               out += ((plen .>. 40) .&. 0xFF)
+               out += ((plen .>. 32) .&. 0xFF)
+               out += ((plen .>. 24) .&. 0xFF)
+               out += ((plen .>. 16) .&. 0xFF)
+               out += ((plen .>. 8) .&. 0xFF)
+               out += (plen .&. 0xFF)
+   masked
+      |
+         m0 = 0x37
+         m1 = 0xFA
+         m2 = 0x21
+         m3 = 0x3D
+         out += m0
+         out += m1
+         out += m2
+         out += m3
+         plen @ i =>
+            kb = (i .&. 3) [0] m0 [1] m1 [2] m2 | m3
+            out += (payload(i) .^. kb)
+      | out += payload
+
+encode_frame: Int, String, <> => String
+encode_frame = opcode, payload, masked =>
+   out = {?payload + 14}
+   encode_into(opcode, payload, masked, out)
+   +out
+
+encode_text: String => String
+encode_text = payload => encode_frame(OP_TEXT, payload, <->)
+
+encode_binary: String => String
+encode_binary = payload => encode_frame(OP_BINARY, payload, <->)
+
+encode_ping: String => String
+encode_ping = payload => encode_frame(OP_PING, payload, <->)
+
+encode_pong: String => String
+encode_pong = payload => encode_frame(OP_PONG, payload, <->)
+
+encode_close: () => String
+encode_close = !=> encode_frame(OP_CLOSE, "", <->)
+
+encode_client_text: String => String
+encode_client_text = payload => encode_frame(OP_TEXT, payload, <+>)
+
+encode_client_binary: String => String
+encode_client_binary = payload => encode_frame(OP_BINARY, payload, <+>)
+
+encode_client_ping: String => String
+encode_client_ping = payload => encode_frame(OP_PING, payload, <+>)
+
+encode_client_close: () => String
+encode_client_close = !=> encode_frame(OP_CLOSE, "", <+>)
+
+// Decodes one RFC 6455 WebSocket frame from a raw byte string.
+decode_frame: String => < DecodedFrame | >
+decode_frame = raw =>
+   avail = ?raw
+   avail < 2 | --| <-->
+   b0 = raw(0)
+   b1 = raw(1)
+   fin = (b0 .&. 0x80) != 0
+   opcode = b0 .&. 0x0F
+   masked = (b1 .&. 0x80) != 0
+   len7 = b1 .&. 0x7F
+   hdr_len' = 2
+   plen' = len7
+   len7 == 126
+      |
+         avail < 4 | --| <-->
+         hdr_len' = 4
+         plen' = (raw(2) .<. 8) .|. raw(3)
+      |
+         len7 == 127
+            |
+               avail < 10 | --| <-->
+               hdr_len' = 10
+               (raw(2) .&. 0x80) != 0 | --| <-->
+               plen' = (raw(2) .<. 56) .|. (raw(3) .<. 48) .|. (raw(4) .<. 40) .|. (raw(5) .<. 32) .|.
+                  (raw(6) .<. 24) .|. (raw(7) .<. 16) .|. (raw(8) .<. 8) .|. raw(9)
+   mask_off = hdr_len'
+   masked | hdr_len' = hdr_len' + 4
+   total = hdr_len' + plen'
+   avail < total | --| <-->
+   out = {plen'}
+   masked
+      |
+         m0 = raw(mask_off)
+         m1 = raw(mask_off + 1)
+         m2 = raw(mask_off + 2)
+         m3 = raw(mask_off + 3)
+         plen' @ i =>
+            kb = (i .&. 3) [0] m0 [1] m1 [2] m2 | m3
+            out += (raw(hdr_len' + i) .^. kb)
+      |
+         out += raw(hdr_len'..total)
+   <+ (opcode = opcode, fin = fin, payload = +out, consumed = total) +>
+
+rb_byte: ring_buf::RingBuf, Int => Int
+rb_byte = rb, off =>
+   ring_buf::peek(rb, off) | b => b | 0
+
+// Incremental RFC 6455 frame reader over a connection's `RingBuf`.
+step: ring_buf::RingBuf, Int => StepOutcome
+step = rb, max_payload =>
+   avail = ring_buf::count(rb)
+   avail < 2 | --| StepOutcome(NeedMore)
+   b0 = rb_byte(rb, 0)
+   b1 = rb_byte(rb, 1)
+   rsv = b0 .&. 0x70
+   rsv != 0 | --| StepOutcome(ProtocolError)
+   fin = (b0 .&. 0x80) != 0
+   opcode = b0 .&. 0x0F
+   masked = (b1 .&. 0x80) != 0
+   len7 = b1 .&. 0x7F
+   hdr_len' = 2
+   plen' = len7
+   len7 == 126
+      |
+         avail < 4 | --| StepOutcome(NeedMore)
+         hdr_len' = 4
+         plen' = (rb_byte(rb, 2) .<. 8) .|. rb_byte(rb, 3)
+      |
+         len7 == 127
+            |
+               avail < 10 | --| StepOutcome(NeedMore)
+               hdr_len' = 10
+               (rb_byte(rb, 2) .&. 0x80) != 0 | --| StepOutcome(ProtocolError)
+               plen' = (rb_byte(rb, 2) .<. 56) .|. (rb_byte(rb, 3) .<. 48) .|.
+                  (rb_byte(rb, 4) .<. 40) .|. (rb_byte(rb, 5) .<. 32) .|.
+                  (rb_byte(rb, 6) .<. 24) .|. (rb_byte(rb, 7) .<. 16) .|.
+                  (rb_byte(rb, 8) .<. 8) .|. rb_byte(rb, 9)
+   plen' < 0 || plen' > max_payload | --| StepOutcome(ProtocolError)
+   mask_off = hdr_len'
+   masked | hdr_len' = hdr_len' + 4
+   total = hdr_len' + plen'
+   avail < total | --| StepOutcome(NeedMore)
+   out = {plen'}
+   masked
+      |
+         m0 = rb_byte(rb, mask_off)
+         m1 = rb_byte(rb, mask_off + 1)
+         m2 = rb_byte(rb, mask_off + 2)
+         m3 = rb_byte(rb, mask_off + 3)
+         plen' @ i =>
+            kb = (i .&. 3) [0] m0 [1] m1 [2] m2 | m3
+            out += (rb_byte(rb, hdr_len' + i) .^. kb)
+      |
+         out += ring_buf::extract_string(rb, hdr_len', plen')
+   ring_buf::advance(rb, total)
+   StepOutcome(Frame, (opcode = opcode, fin = fin, payload = +out))

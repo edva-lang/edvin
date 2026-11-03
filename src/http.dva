@@ -1,6 +1,10 @@
 // src/http.dva - Protocol types, header spans, and HTTP message models.
 
 #use str
+#use url
+#use base64
+#use crypto
+#use img
 #use "ring_buf"
 
 #public
@@ -127,6 +131,7 @@ version_to_str =
 
 status_reason: Int => String
 status_reason =
+   [101] "Switching Protocols"
    [200] "OK"
    [201] "Created"
    [204] "No Content"
@@ -179,68 +184,21 @@ has_header: ring_buf::RingBuf, HeaderSpans, String => <>
 has_header = rb, spans, name =>
    <>(get_header(rb, spans, name))
 
-hex_val: Int => Int
-hex_val = c =>
-   c
-      ['0'...'9'] c - '0'
-      ['A'...'F'] c - 'A' + 10
-      |           c - 'a' + 10
-
-// Percent-decodes a string. Rejects invalid escapes or embedded NUL bytes.
+// Percent-decodes a string via std/url. Rejects invalid escapes or embedded NUL bytes.
 percent_decode: String => < String | >
 percent_decode = s =>
-   slen = ?s
-   out = {slen}
-   i' = 0
-   0.. @
-      i' !< slen | -->
-      c = s(i')
-      c == 37
-         |
-            i' + 2 !< slen |-->
-            h1 = s(i' + 1)
-            h2 = s(i' + 2)
-            !str::is_hex(h1) || !str::is_hex(h2) |-->
-            v1 = hex_val(h1)
-            v2 = hex_val(h2)
-            byte_val = (v1 .<. 4) + v2
-            byte_val == 0 |-->
-            out += byte_val
-            i' = i' + 3
-         |
-            out += c
-            i' = i' + 1
-   <+ +out +>
+   url::decode_component(s)
+      | dec =>
+         !str::contains(dec, "\0") | <+ dec +> | <-->
+      | <-->
 
-// Form-decodes a query/form component ('+' -> ' ' plus percent-decoding).
+// Form-decodes a query/form component ('+' -> ' ' plus percent-decoding) via std/url.
 form_decode: String => < String | >
 form_decode = s =>
-   slen = ?s
-   out = {slen}
-   i' = 0
-   0.. @
-      i' !< slen | -->
-      c = s(i')
-      c == '+'
-         |
-            out += ' '
-            i' = i' + 1
-         | c == 37
-            |
-               i' + 2 !< slen |-->
-               h1 = s(i' + 1)
-               h2 = s(i' + 2)
-               !str::is_hex(h1) || !str::is_hex(h2) |-->
-               v1 = hex_val(h1)
-               v2 = hex_val(h2)
-               byte_val = (v1 .<. 4) + v2
-               byte_val == 0 |-->
-               out += byte_val
-               i' = i' + 3
-            |
-               out += c
-               i' = i' + 1
-   <+ +out +>
+   url::decode_form(s)
+      | dec =>
+         !str::contains(dec, "\0") | <+ dec +> | <-->
+      | <-->
 
 // Parses a URL query string or application/x-www-form-urlencoded body ("k1=v1&k2=v2").
 parse_urlencoded: String => < RouteParams | >
@@ -369,6 +327,14 @@ created_json: String => Response
 created_json = body =>
    response_bytes(201, "application/json", body)
 
+ok_png: img::Image => Response
+ok_png = im =>
+   response_bytes(200, "image/png", img::encode_png(im))
+
+ok_qoi: img::Image => Response
+ok_qoi = im =>
+   response_bytes(200, "image/qoi", img::encode_qoi(im))
+
 no_content: () => Response
 no_content = !=>
    response_empty(204)
@@ -393,6 +359,60 @@ with_cookie = res, name, value, attrs =>
    cookie_val = ?attrs > 0 | name + "=" + value + "; " + attrs | name + "=" + value
    res.headers += ("Set-Cookie", cookie_val)
    res
+
+// Signs a cookie value with HMAC-SHA256 over `name=value` and formats as `value.base64url(mac)`.
+sign_cookie_val: String, String, String => String
+sign_cookie_val = secret, name, value =>
+   mac = crypto::hmac_sha256_bytes(secret, name + "=" + value)
+   value + "." + base64::encode_url(mac)
+
+// Verifies and extracts a cookie value signed by `sign_cookie_val` in constant time.
+verify_cookie_val: String, String, String => < String | >
+verify_cookie_val = secret, name, signed =>
+   str::rfind(signed, ".")
+      | dot =>
+         val = signed(0..dot)
+         sig_b64 = signed((dot + 1)..)
+         expected_sig = base64::encode_url(crypto::hmac_sha256_bytes(secret, name + "=" + val))
+         crypto::ct_eq(sig_b64, expected_sig)
+            | <+ val +>
+            | <-->
+      | <-->
+
+with_signed_cookie: Response, String, String, String, String => Response
+with_signed_cookie = res, secret, name, value, attrs =>
+   with_cookie(res, name, sign_cookie_val(secret, name, value), attrs)
+
+// Encrypts a cookie value with ChaCha20-Poly1305 AEAD (`name` bound as AAD) and a fresh 12-byte random nonce.
+encrypt_cookie_val: String, String, String => < String | >
+encrypt_cookie_val = key, name, value =>
+   crypto::random_bytes(12)
+      | nonce =>
+         crypto::aead_seal(key, nonce, name, value)
+            | sealed => <+ base64::encode_url(nonce + sealed) +>
+            | <-->
+      | <-->
+
+// Decrypts and authenticates a cookie value sealed by `encrypt_cookie_val`.
+decrypt_cookie_val: String, String, String => < String | >
+decrypt_cookie_val = key, name, token =>
+   base64::decode_url(token)
+      | raw =>
+         ?raw < 28
+            | <-->
+            |
+               nonce = raw(0..12)
+               sealed = raw(12..)
+               crypto::aead_open(key, nonce, name, sealed)
+                  | plain => <+ plain +>
+                  | <-->
+      | <-->
+
+with_encrypted_cookie: Response, String, String, String, String => Response
+with_encrypted_cookie = res, key, name, value, attrs =>
+   encrypt_cookie_val(key, name, value)
+      | enc => with_cookie(res, name, enc, attrs)
+      | res
 
 err_bad_request: String => HttpError
 err_bad_request = msg => (400, msg)

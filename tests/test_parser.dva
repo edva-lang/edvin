@@ -16,7 +16,6 @@ assert = cond, msg =>
 feed_str: ring_buf::RingBuf, String => ()
 feed_str = rb, s =>
    ring_buf::write_str(rb, s)
-   --|
 
 main: () => Int
 main = !=>

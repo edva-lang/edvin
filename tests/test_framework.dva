@@ -4,6 +4,8 @@
 #use io
 #use str
 #use json
+#use crypto
+#use img
 #use test
 #use "../src/ring_buf"
 #use "../src/http"
@@ -11,7 +13,7 @@
 #use "../src/handler"
 #use "../src/middleware"
 #use "../src/html"
-#use "../src/net"
+#use net
 #use "../src/server"
 #use "../src/edvin"
 
@@ -72,34 +74,45 @@ pug_view_handler = ctx =>
                   li: a(href=\"/\") Home
    ") ->
 
+webhook_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+webhook_handler = ctx =>
+   <+ edvin::ok_text("webhook_ok:" + ctx.body) ->
+
+ws_upgrade_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+ws_upgrade_handler = ctx =>
+   edvin::upgrade_websocket(ctx, "chat")
+
+vault_login_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+vault_login_handler = ctx =>
+   aead_key = "0123456789abcdef0123456789abcdef"
+   res0 = edvin::ok_text("logged_in")
+   res1 = edvin::with_signed_cookie(res0, "hmac_secret_key", "role", "admin", "Path=/; HttpOnly")
+   res2 = edvin::with_encrypted_cookie(res1, aead_key, "vault", "top_secret_42", "Path=/; HttpOnly")
+   <+ res2 ->
+
+vault_read_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+vault_read_handler = ctx =>
+   aead_key = "0123456789abcdef0123456789abcdef"
+   role = edvin::signed_cookie(ctx, "hmac_secret_key", "role")--!
+   secret = edvin::encrypted_cookie(ctx, aead_key, "vault")--!
+   <+ edvin::ok_text(role + ":" + secret) ->
+
 client_connect: Int => Int
 client_connect = port =>
-   fd = libc::socket(net::AF_INET, net::SOCK_STREAM, 0)
-   assert(fd !< 0, "client socket created")
-   ip_opt = net::parse_ipv4("127.0.0.1")
-   ip_addr = ip_opt | ip => ip | 0
-   addr = net::SockAddrIn(
-      sin_family = i16(net::AF_INET),
-      sin_port = i16(net::htons(port)),
-      sin_addr = i32(ip_addr),
-      sin_zero = 0
-   )
-   rc = libc::connect(fd, &addr, 16)
-   assert(rc == 0, "client connected to server")
+   fd = net::tcp_connect("127.0.0.1", port) | s => s | -1
+   assert(fd !< 0, "client connected to server")
    fd
 
 client_send_str: Int, String => ()
 client_send_str = fd, msg =>
-   sent = libc::send(fd, msg, ?msg, 0)
+   sent = net::send_str(fd, msg)
    assert(sent == ?msg, "all request bytes sent")
 
 client_read_str: Int => String
 client_read_str = fd =>
-   b = {0x1000}
-   n = libc::recv(fd, &b, 0x1000, 0)
-   assert(n > 0, "bytes received from server")
-   ?b = n
-   +b
+   res = net::recv(fd, 0x1000) | s => s | ""
+   assert(?res > 0, "bytes received from server")
+   res
 
 pump_server: server::Server => ()
 pump_server = srv =>
@@ -225,13 +238,39 @@ main = !=>
          redir = edvin::redirect(303, "/login") $> edvin::with_header("X-Reason", "Auth")
          assert(redir.status == 303, "redirect status 303")
          assert(?redir.headers == 2, "redirect + with_header count")
+
+         // PNG & QOI image response constructors
+         tiny_im = img::new_rgba(4, 4, 255, 0, 128, 255)
+         png_res = edvin::ok_png(tiny_im)
+         qoi_res = edvin::ok_qoi(tiny_im)
+         assert(png_res.status == 200, "ok_png status 200")
+         assert(qoi_res.status == 200, "ok_qoi status 200")
+
+         // Signed & Encrypted Cookie unit tests
+         signed_val = http::sign_cookie_val("my_secret", "session", "user_99")
+         assert((http::verify_cookie_val("my_secret", "session", signed_val) | v => v | "") == "user_99", "verify_cookie_val valid")
+         assert(!<>(http::verify_cookie_val("wrong_secret", "session", signed_val)), "verify_cookie_val wrong secret rejected")
+         assert(!<>(http::verify_cookie_val("my_secret", "other_name", signed_val)), "verify_cookie_val wrong cookie name rejected")
+         assert(!<>(http::verify_cookie_val("my_secret", "session", "tampered." + signed_val)), "verify_cookie_val tampered value rejected")
+
+         aead_k = "0123456789abcdef0123456789abcdef"
+         enc_tok = http::encrypt_cookie_val(aead_k, "vault", "payload_xyz") | t => t | ""
+         assert(?enc_tok > 0, "encrypt_cookie_val produced token")
+         assert((http::decrypt_cookie_val(aead_k, "vault", enc_tok) | v => v | "") == "payload_xyz", "decrypt_cookie_val valid")
+         assert(!<>(http::decrypt_cookie_val(aead_k, "wrong_aad_name", enc_tok)), "decrypt_cookie_val wrong cookie name AAD rejected")
+         assert(!<>(http::decrypt_cookie_val("fedcba9876543210fedcba9876543210", "vault", enc_tok)), "decrypt_cookie_val wrong key rejected")
       | assert(<->, "expected HeadReady")
 
    // --- Part 2: End-to-End Live Server Tests via edvin::app ---
    port = 19098
    my_app = edvin::app("127.0.0.1", port)
    edvin::get(my_app, "/users/:id", (edvin::with_security_headers, edvin::with_cors("*"), get_user_handler))
-   edvin::post(my_app, "/items", (edvin::with_bearer_auth(check_token), create_item_handler))
+   edvin::post(my_app, "/items", (edvin::with_bearer_token("secret123"), create_item_handler))
+   edvin::post(my_app, "/webhook", (edvin::with_hmac_sha256("wh_secret", "X-Hub-Signature-256"), webhook_handler))
+   edvin::get(my_app, "/ws", ws_upgrade_handler)
+   edvin::ws(my_app, "/ws-echo", msg => <+ "echo:" + msg +>)
+   edvin::get(my_app, "/vault/login", vault_login_handler)
+   edvin::get(my_app, "/vault/read", vault_read_handler)
    edvin::get(my_app, "/html", html_greeting_handler)
    edvin::get(my_app, "/pug", pug_view_handler)
 
@@ -290,7 +329,88 @@ main = !=>
    assert(contains_sub(resp6, "<h1>Hello, &lt;img onerror=1&gt;!</h1>"), "Pug h1= auto-escaped")
    assert(contains_sub(resp6, "<ul class=\"nav\"><li><a href=\"/\">Home</a></li></ul>"), "Pug li: a inline chain rendered")
 
+   // 7. HMAC-SHA256 webhook verification (valid & invalid signature)
+   wh_body = "{\"event\":\"push\",\"ref\":\"refs/heads/master\"}"
+   wh_sig = "sha256=" + crypto::hmac_sha256("wh_secret", wh_body)
+   req7_ok = "POST /webhook HTTP/1.1\r\nHost: localhost\r\nX-Hub-Signature-256: " + wh_sig +
+      "\r\nContent-Length: " + str::from_int(?wh_body) + "\r\n\r\n" + wh_body
+   client_send_str(c1, req7_ok)
+   pump_server(srv)
+   resp7_ok = client_read_str(c1)
+   assert(contains_sub(resp7_ok, "HTTP/1.1 200 OK"), "valid HMAC webhook returns 200 OK")
+   assert(contains_sub(resp7_ok, "webhook_ok:" + wh_body), "valid HMAC webhook body echoed")
+
+   req7_bad = "POST /webhook HTTP/1.1\r\nHost: localhost\r\nX-Hub-Signature-256: sha256=0000000000000000000000000000000000000000000000000000000000000000" +
+      "\r\nContent-Length: " + str::from_int(?wh_body) + "\r\n\r\n" + wh_body
+   client_send_str(c1, req7_bad)
+   pump_server(srv)
+   resp7_bad = client_read_str(c1)
+   assert(contains_sub(resp7_bad, "HTTP/1.1 401 Unauthorized"), "invalid HMAC webhook returns 401")
+
+   // 8. Signed & Encrypted Cookies end-to-end roundtrip
+   client_send_str(c1, "GET /vault/login HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   pump_server(srv)
+   resp8_login = client_read_str(c1)
+   assert(contains_sub(resp8_login, "HTTP/1.1 200 OK"), "GET /vault/login returns 200")
+   assert(contains_sub(resp8_login, "Set-Cookie: role=admin."), "signed cookie role set")
+   assert(contains_sub(resp8_login, "Set-Cookie: vault="), "encrypted cookie vault set")
+
+   aead_key = "0123456789abcdef0123456789abcdef"
+   signed_role = http::sign_cookie_val("hmac_secret_key", "role", "admin")
+   enc_vault = http::encrypt_cookie_val(aead_key, "vault", "top_secret_42") | t => t | ""
+   req8_read = "GET /vault/read HTTP/1.1\r\nHost: localhost\r\nCookie: role=" + signed_role + "; vault=" + enc_vault + "\r\n\r\n"
+   client_send_str(c1, req8_read)
+   pump_server(srv)
+   resp8_read = client_read_str(c1)
+   assert(contains_sub(resp8_read, "HTTP/1.1 200 OK"), "GET /vault/read with valid cookies returns 200")
+   assert(contains_sub(resp8_read, "admin:top_secret_42"), "GET /vault/read verified signed & decrypted AEAD cookie")
+
+   req8_tamper = "GET /vault/read HTTP/1.1\r\nHost: localhost\r\nCookie: role=superadmin." + signed_role + "; vault=" + enc_vault + "\r\n\r\n"
+   client_send_str(c1, req8_tamper)
+   pump_server(srv)
+   resp8_tamper = client_read_str(c1)
+   assert(contains_sub(resp8_tamper, "HTTP/1.1 401 Unauthorized"), "tampered signed cookie returns 401")
+
+   // 9. RFC 6455 WebSocket Upgrade Handshake
+   req9_ws = "GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+   client_send_str(c1, req9_ws)
+   pump_server(srv)
+   resp9_ws = client_read_str(c1)
+   assert(contains_sub(resp9_ws, "HTTP/1.1 101 Switching Protocols"), "WebSocket upgrade returns 101 Switching Protocols")
+   assert(contains_sub(resp9_ws, "Upgrade: websocket"), "WebSocket Upgrade header")
+   assert(contains_sub(resp9_ws, "Connection: Upgrade"), "WebSocket Connection header")
+   assert(contains_sub(resp9_ws, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "RFC 6455 Sec-WebSocket-Accept matches")
+   assert(contains_sub(resp9_ws, "Sec-WebSocket-Protocol: chat"), "Sec-WebSocket-Protocol header")
    libc::close(c1)
+
+   // 10. Full RFC 6455 WebSocket route (`edvin::ws`) handshake + masked frame exchange
+   c_ws = client_connect(port)
+   req10_ws = "GET /ws-echo HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+   client_send_str(c_ws, req10_ws)
+   pump_server(srv)
+   resp10_ws = client_read_str(c_ws)
+   assert(contains_sub(resp10_ws, "HTTP/1.1 101 Switching Protocols"), "edvin::ws returns 101 Switching Protocols")
+
+   client_send_str(c_ws, edvin::ws_encode_client_text("hello edvin"))
+   pump_server(srv)
+   ws_raw1 = client_read_str(c_ws)
+   ws_f1 = edvin::ws_decode_frame(ws_raw1)!!
+   assert(ws_f1.opcode == 1, "WebSocket server reply opcode is OP_TEXT (1)")
+   assert(ws_f1.payload == "echo:hello edvin", "WebSocket server echoed first frame")
+
+   client_send_str(c_ws, edvin::ws_encode_client_text("second frame"))
+   pump_server(srv)
+   ws_raw2 = client_read_str(c_ws)
+   ws_f2 = edvin::ws_decode_frame(ws_raw2)!!
+   assert(ws_f2.payload == "echo:second frame", "WebSocket server echoed second frame")
+
+   client_send_str(c_ws, edvin::ws_encode_client_close!)
+   pump_server(srv)
+   ws_raw_close = client_read_str(c_ws)
+   ws_fclose = edvin::ws_decode_frame(ws_raw_close)!!
+   assert(ws_fclose.opcode == 8, "WebSocket server replied with OP_CLOSE (8)")
+
+   libc::close(c_ws)
    server::server_close(srv)
    test::finish!
    0

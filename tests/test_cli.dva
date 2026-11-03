@@ -10,7 +10,7 @@
 #use "../src/router"
 #use "../src/handler"
 #use "../src/config"
-#use "../src/net"
+#use net
 #use "../src/server"
 
 assert: <>, String => ()
@@ -31,32 +31,20 @@ bench_handler = ctx =>
 
 client_connect: Int => Int
 client_connect = port =>
-   fd = libc::socket(net::AF_INET, net::SOCK_STREAM, 0)
-   assert(fd !< 0, "socket created")
-   ip_opt = net::parse_ipv4("127.0.0.1")
-   ip_addr = ip_opt | ip => ip | 0
-   addr = net::SockAddrIn(
-      sin_family = i16(net::AF_INET),
-      sin_port = i16(net::htons(port)),
-      sin_addr = i32(ip_addr),
-      sin_zero = 0
-   )
-   rc = libc::connect(fd, &addr, 16)
-   assert(rc == 0, "connected to server")
+   fd = net::tcp_connect("127.0.0.1", port) | s => s | -1
+   assert(fd !< 0, "connected to server")
    fd
 
 client_send: Int, String => ()
 client_send = fd, msg =>
-   sent = libc::send(fd, msg, ?msg, 0)
+   sent = net::send_str(fd, msg)
    assert(sent == ?msg, "bytes sent")
 
 client_recv: Int => String
 client_recv = fd =>
-   b = {4096}
-   n = libc::recv(fd, &b, 4096, 0)
-   assert(n > 0, "bytes received")
-   ?b = n
-   +b
+   res = net::recv(fd, 0x1000) | s => s | ""
+   assert(?res > 0, "bytes received")
+   res
 
 main: () => Int
 main = !=>

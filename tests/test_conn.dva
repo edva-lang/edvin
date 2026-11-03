@@ -15,10 +15,10 @@ assert = condition, message =>
 main: () => Int
 main = !=>
    test::suite("edvin::conn")
-   clock_buf = {16}
-   rc = libc::syscall(228, Addr(1), &clock_buf, Addr(0), Addr(0), Addr(0), Addr(0))
+   ts = conn::TimeSpec(0, 0)
+   rc = libc::syscall(228, Addr(1), &ts, Addr(0), Addr(0), Addr(0), Addr(0))
    assert(rc == 0, "reference monotonic clock read succeeds")
-   before = @[&clock_buf Int]
+   before = ts.sec
    now = conn::monotonic_sec!
    assert(now !< before && now - before < 2, "deadlines use monotonic time, not wall time")
    limits = parser::default_limits!

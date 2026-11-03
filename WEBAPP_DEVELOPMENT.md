@@ -63,6 +63,7 @@ serve(a, 4)
 | `put` | `App, String, AppHandler => App` | Registers a fast `PUT` route handler. |
 | `delete` | `App, String, AppHandler => App` | Registers a fast `DELETE` route handler. |
 | `patch` | `App, String, AppHandler => App` | Registers a fast `PATCH` route handler. |
+| `ws` | `App, String, (String => < String | >) => App` | Registers an RFC 6455 WebSocket route handler (`101 Switching Protocols` + frame loop). |
 | `get_blocking` | `App, String, BlockingHandler => App` | Registers an isolated subprocess `GET` handler for blocking I/O or heavy CPU work. |
 | `post_blocking` | `App, String, BlockingHandler => App` | Registers an isolated subprocess `POST` handler for blocking I/O or heavy CPU work. |
 | `static_dir` | `App, String => App` | Sets the sandboxed static asset directory (`openat2` + `RESOLVE_BENEATH`). |
@@ -135,16 +136,22 @@ Query strings (`?k1=v1&k2=v2`) are decoded with form-decoding (`+` to space and 
 - `query_int: RequestContext, String => < Int | HttpError >` — Signed integer query parameter (`400 Bad Request` if missing or non-integer).
 - `query_params: RequestContext => < RouteParams | HttpError >` — All parsed query key-value pairs.
 
-### Headers, Bearer Tokens & Cookies
+### Headers, Bearer Tokens, Cookies & WebSocket Upgrade
 Header lookups are case-insensitive and zero-copy against the connection's ring buffer:
 - `header_opt: RequestContext, String => < String | >` — Optional request header.
 - `header: RequestContext, String => < String | HttpError >` — Required request header (`400 Bad Request` if missing).
 - `bearer_token: RequestContext => < String | HttpError >` — Extracts `<token>` from `Authorization: Bearer <token>` (`401 Unauthorized` if missing or invalid scheme).
 - `cookie_opt: RequestContext, String => < String | >` — Extracts a named cookie from the `Cookie` header.
 - `cookie: RequestContext, String => < String | HttpError >` — Required cookie (`401 Unauthorized` if missing).
+- `signed_cookie_opt: RequestContext, String, String => < String | >` — Verifies (`crypto::hmac_sha256_bytes` + `crypto::ct_eq`) and extracts an HMAC-SHA256 signed cookie (`(ctx, secret, name)`).
+- `signed_cookie: RequestContext, String, String => < String | HttpError >` — Required HMAC-SHA256 signed cookie (`401 Unauthorized` if missing or signature is tampered).
+- `encrypted_cookie_opt: RequestContext, String, String => < String | >` — Decrypts and authenticates (`crypto::aead_open` with `name` bound as AAD) a ChaCha20-Poly1305 encrypted cookie (`(ctx, key_32_bytes, name)`).
+- `encrypted_cookie: RequestContext, String, String => < String | HttpError >` — Required ChaCha20-Poly1305 encrypted cookie (`401 Unauthorized` if missing or authentication tag fails).
+- `upgrade_websocket: RequestContext, String => < Response | HttpError >` — Validates `Upgrade: websocket` and `Sec-WebSocket-Key`, computes `Sec-WebSocket-Accept` (`crypto::websocket_accept_key`), and returns a `101 Switching Protocols` response (with optional `Sec-WebSocket-Protocol` if `protocol != ""`).
 
 ### Request Bodies (JSON & Form URL-Encoded)
 The bounded request body is available directly on `ctx.body: String` in fast handlers:
+- `decode_json: #! T: Type, RequestContext => < T | HttpError >` — Decodes `ctx.body` directly into a typed Edva record `T` using compile-time `#!` structural introspection (`400 Bad Request` on empty/malformed JSON, `422 Unprocessable Entity` on missing/mismatched fields).
 - `json_body: RequestContext => < json::Value | HttpError >` — Parses `ctx.body` using `std/json` (`400 Bad Request` if empty or invalid JSON).
 - `json_field: json::Value, String => < json::Value | HttpError >` — Looks up a key on a JSON object (`422 Unprocessable Entity` if not an object or field is missing).
 - `json_str: json::Value, String => < String | HttpError >` — Extracts a string field (`422` on missing/wrong type).
@@ -163,7 +170,11 @@ The bounded request body is available directly on `ctx.body: String` in fast han
 | `ok_text` | `String => Response` | `200 OK` (`text/plain; charset=utf-8`) |
 | `ok_html` | `String => Response` | `200 OK` (`text/html; charset=utf-8`) |
 | `ok_json` | `String => Response` | `200 OK` (`application/json`) |
+| `ok_json_val` | `#! T: Type, T => Response` | `200 OK` (`application/json`, serializes `val` via `json::encode`) |
 | `created_json` | `String => Response` | `201 Created` (`application/json`) |
+| `created_json_val` | `#! T: Type, T => Response` | `201 Created` (`application/json`, serializes `val` via `json::encode`) |
+| `ok_png` | `img::Image => Response` | `200 OK` (`image/png`, encodes `im` via `img::encode_png`) |
+| `ok_qoi` | `img::Image => Response` | `200 OK` (`image/qoi`, encodes `im` via `img::encode_qoi`) |
 | `no_content` | `() => Response` | `204 No Content` (empty body) |
 | `redirect` | `Int, String => Response` | `301`/`302`/`303`/`307`/`308` with `Location` header |
 
@@ -177,6 +188,8 @@ res = ok_json("{\"ok\":true}")
 - `with_status: Response, Int => Response`
 - `with_header: Response, String, String => Response`
 - `with_cookie: Response, String, String, String => Response`
+- `with_signed_cookie: Response, String, String, String, String => Response` — Signs `name=value` with HMAC-SHA256 (`(res, secret, name, value, attrs)`) and sets `name=value.<base64url_mac>`.
+- `with_encrypted_cookie: Response, String, String, String, String => Response` — Seals `value` with ChaCha20-Poly1305 AEAD using a fresh 12-byte CSPRNG nonce and `name` as AAD (`(res, key_32_bytes, name, value, attrs)`).
 
 ### Error Constructors (`HttpError`)
 - `err_bad_request: String => HttpError` (`400 Bad Request`)
@@ -195,6 +208,8 @@ Route registration functions (`get`, `post`, `put`, `delete`, `patch`) accept ei
 - `with_security_headers: Middleware` — Appends `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
 - `with_cors: String => Middleware` — Appends `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods`, and `Access-Control-Allow-Headers` to successful responses.
 - `with_bearer_auth: (String => <>) => Middleware` — Extracts and validates `Authorization: Bearer <token>` using the predicate before calling the inner handler, returning `401 Unauthorized` on failure.
+- `with_bearer_token: String => Middleware` — Constant-time static bearer token authentication (`crypto::ct_eq(tok, expected_token)`), returning `401 Unauthorized` on mismatch.
+- `with_hmac_sha256: String, String => Middleware` — Constant-time HMAC-SHA256 webhook signature verification (`(secret, header_name)`, e.g. `X-Hub-Signature-256: sha256=<hex>` or raw hex over `ctx.body`), returning `401 Unauthorized` on missing or invalid signatures.
 
 ```dva
 check_token: String => <>
@@ -223,10 +238,16 @@ Edvin includes a built-in indentation-driven **Pug** template engine (`src/pug.d
 | :--- | :--- | :--- |
 | `pug` | `String => String` | Renders a Pug template string into HTML. |
 | `ok_pug` | `String => Response` | Renders a Pug template and returns `200 OK` (`text/html; charset=utf-8`). |
-| `pug_with` | `String, json::Value => String` | Renders a Pug template with a `json::Value` data context (`#{var}`, `if`, `each`). |
-| `ok_pug_with` | `String, json::Value => Response` | Renders a Pug template with a `json::Value` context and returns `200 OK` HTML. |
+| `pug_with` | `#! T: Type, String, T => String` | Renders a Pug template with any Edva record or `json::Value` context (`#{var}`, `if`, `each`). |
+| `ok_pug_with` | `#! T: Type, String, T => Response` | Renders a Pug template with any Edva record or `json::Value` context and returns `200 OK` HTML. |
 | `pug_json` | `String, String => < String | HttpError >` | Parses a JSON context string and renders a Pug template (`500` on invalid JSON). |
 | `ok_pug_json` | `String, String => < Response | HttpError >` | Parses a JSON context string and returns a `200 OK` HTML response. |
+| `pug_file` | `String => < String | HttpError >` | Reads a `.pug` template file from disk and renders it to HTML. |
+| `ok_pug_file` | `String => < Response | HttpError >` | Reads a `.pug` template file from disk and returns `200 OK` HTML. |
+| `pug_file_with` | `#! T: Type, String, T => < String | HttpError >` | Reads a `.pug` file and renders it with a typed Edva record or `json::Value` context. |
+| `ok_pug_file_with` | `#! T: Type, String, T => < Response | HttpError >` | Reads a `.pug` file and returns `200 OK` HTML with a typed context. |
+| `pug_file_json` | `String, String => < String | HttpError >` | Reads a `.pug` file and renders it with a JSON string context. |
+| `ok_pug_file_json` | `String, String => < Response | HttpError >` | Reads a `.pug` file with a JSON string context and returns `200 OK` HTML. |
 | `escape_html` | `String => String` | Single-pass `Builder` entity escaping for `&`, `<`, `>`, `"`, and `'`. |
 | `html_page` | `String, String => String` | Wraps an escaped page `<title>` and an HTML body fragment in an HTML5 document shell. |
 
@@ -361,6 +382,10 @@ Edvin includes a built-in client-side WebAssembly bridge (`src/web.dva`, importe
 | `cos` | `Float => Float` | Host `Math.cos(x)`. |
 | `sqrt` | `Float => Float` | Host `Math.sqrt(x)`. |
 | `log` | `Float => Float` | Host `Math.log(x)`. |
+| `ws_connect` | `String, Int, Int, Int => ()` | Opens a browser WebSocket (`path_or_url`) and dispatches `on_event(open_id / msg_id / close_id)`. |
+| `ws_send` | `String => ()` | Sends a UTF-8 text message over the active browser WebSocket connection. |
+| `ws_recv` | `() => String` | Returns the most recently received WebSocket text message. |
+| `ws_close` | `() => ()` | Closes the active browser WebSocket connection. |
 
 ### Writing Client Callbacks & Persistent State (`#export` and `::name`)
 
@@ -497,9 +522,75 @@ edva build
 
 ---
 
-## 9. Multi-Worker Architecture Notes
+## 9. Real-Time WebSockets (`edvin::ws` & RFC 6455 Framing)
 
-- **Share-Nothing Workers**: When `serve(a, n)` runs with `n > 1`, each worker runs in its own OS process with an independent `io_uring` ring and memory space. In-memory globals are private to each worker process; persist shared application state in an external store or database.
-- **Per-Request Arena Reset**: Each connection resets its request arena after sending a response, so strings, builders, and JSON values allocated inside a handler are reclaimed in $O(1)$ time with zero garbage collection pauses.
-- **Fast vs. Blocking Handlers**: Use standard fast routes (`get`, `post`, etc.) for all in-memory, JSON, HTML, and non-blocking handlers. Use `get_blocking` / `post_blocking` when a route must perform slow synchronous C FFI or blocking disk/subprocess work that would otherwise stall a worker's `io_uring` event loop.
+Edvin supports full RFC 6455 WebSocket connections directly inside its `io_uring` worker loop.
+
+### Registering a WebSocket Route (`edvin::ws`)
+
+Use `ws(app, pattern, on_message)` to register a WebSocket endpoint. When a client connects with an HTTP/1.1 WebSocket upgrade request (`Upgrade: websocket`, `Sec-WebSocket-Key`), Edvin:
+1. Validates the handshake and computes `Sec-WebSocket-Accept` (`crypto::websocket_accept_key`).
+2. Sends `101 Switching Protocols` and transitions the connection slot into `WebSocket` frame mode.
+3. Automatically unmasks incoming client frames (`OP_TEXT` / `OP_BINARY`), responds to `OP_PING` with `OP_PONG`, performs a clean close handshake on `OP_CLOSE`, and invokes `on_message(payload)`.
+4. Whenever `on_message` returns `<+ reply +>`, Edvin encodes an unmasked `OP_TEXT` frame and submits it asynchronously via `io_uring`.
+
+```dva
+#use str
+#use(import) @edvin
+
+on_ws_message: String => < String | >
+on_ws_message = msg =>
+   trimmed = str::trim(msg)
+   trimmed == "ping"
+      | <+ "pong" +>
+      | <+ "echo: " + trimmed +>
+
+a = app("127.0.0.1", 8080)
+ws(a, "/ws", on_ws_message)
+serve(a, 1)
+```
+
+### Low-Level WebSocket Handshake & Frame Helpers (`@edvin`)
+
+| Function | Signature | Description |
+| :--- | :--- | :--- |
+| `ws` | `App, String, (String => < String | >) => App` | Registers an RFC 6455 WebSocket route and message handler. |
+| `upgrade_websocket` | `RequestContext, String => < Response | HttpError >` | Validates `Upgrade: websocket` + `Sec-WebSocket-Key` and returns a `101 Switching Protocols` response. |
+| `ws_encode_text` | `String => String` | Encodes an unmasked server-to-client `OP_TEXT` (`1`) frame. |
+| `ws_encode_binary` | `String => String` | Encodes an unmasked server-to-client `OP_BINARY` (`2`) frame. |
+| `ws_encode_ping` | `String => String` | Encodes an unmasked `OP_PING` (`9`) frame. |
+| `ws_encode_pong` | `String => String` | Encodes an unmasked `OP_PONG` (`10`) frame. |
+| `ws_encode_close` | `() => String` | Encodes an unmasked `OP_CLOSE` (`8`) frame. |
+| `ws_encode_client_text` | `String => String` | Encodes a masked client-to-server `OP_TEXT` (`1`) frame. |
+| `ws_encode_client_close` | `() => String` | Encodes a masked client-to-server `OP_CLOSE` (`8`) frame. |
+| `ws_decode_frame` | `String => < WsFrame | >` | Decodes one RFC 6455 frame (`(opcode, fin, payload, consumed)`) from a raw byte string. |
+
+See [`examples/websocket_demo.dva`](examples/websocket_demo.dva) for a complete runnable server + client walkthrough combining `edvin::ws`, `std/kv`, and `std/img`.
+
+---
+
+## 10. Persistent Key-Value Storage (`std/kv`) & Dynamic Images (`std/img`)
+
+- **Persistent Key-Value Store (`#use kv`)**: Use `std/kv` (`kv::open`, `kv::put`, `kv::get`, `kv::put_val`, `kv::get_val`, `kv::compact`) to persist state across requests and restarts with an append-only Bitcask log and CRC-32 integrity checks.
+- **Dynamic PNG & QOI Image Generation (`#use img`)**: Rasterize 2D RGBA images with `img::from_fn(w, h, fn)` or `img::from_sampler(w, h, sampler)` and return them directly from any handler with `ok_png(im)` (`image/png`) or `ok_qoi(im)` (`image/qoi`).
+
+```dva
+#use img
+#use(import) @edvin
+
+badge_handler: RequestContext => < Response | HttpError >
+badge_handler = ctx =>
+   im = img::from_fn(64, 16, (x, y =>
+      x < 20 | (30, 41, 59, 255) | (16, 185, 129, 255)
+   ))
+   <+ ok_png(im) ->
+```
+
+---
+
+## 11. Multi-Worker Architecture Notes
+
+- **Share-Nothing Workers**: When `serve(a, n)` runs with `n > 1`, each worker runs in its own OS process with an independent `io_uring` ring and memory space. In-memory globals are private to each worker process; persist shared application state in `std/kv` or an external database.
+- **Per-Request Arena Reset**: Each connection resets its request arena after sending a response (or WebSocket frame), so strings, builders, and JSON values allocated inside a handler are reclaimed in $O(1)$ time with zero garbage collection pauses.
+- **Fast vs. Blocking Handlers**: Use standard fast routes (`get`, `post`, `ws`, etc.) for all in-memory, JSON, HTML, and non-blocking handlers. Use `get_blocking` / `post_blocking` when a route must perform slow synchronous C FFI or blocking disk/subprocess work that would otherwise stall a worker's `io_uring` event loop.
 

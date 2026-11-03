@@ -3,9 +3,11 @@
 #use libc
 #use str
 #use json
+#use img
 #use "type"
 #use "cabi"
 #use "ring_buf"
+#use "ws"
 #use "http"
 #use "parser"
 #use "serializer"
@@ -15,7 +17,7 @@
 #use "html"
 #use "pug"
 #use "config"
-#use "net"
+#use net
 #use "conn"
 #use "worker"
 #use "fs"
@@ -34,6 +36,8 @@
 #type Middleware: middleware::Middleware
 #type FastHandler: handler::FastHandler
 #type BlockingHandler: handler::BlockingHandler
+#type WsHandler: handler::WsHandler
+#type WsFrame: ws::DecodedFrame
 
 #type App: (
    address: String,
@@ -111,6 +115,15 @@ delete = a, pattern, spec =>
 patch: #! T: Type, App, String, T => App
 patch = a, pattern, spec =>
    add_app_route_spec(a, http::Method(Patch), pattern, spec)
+
+ws: App, String, (String => < String | >) => App
+ws = a, pattern, ws_fn =>
+   idx = ?a.router
+   rname = "route_" + str::from_int(idx)
+   hname = "ws::" + rname
+   handler::register_ws(a.registry, hname, ws_fn)
+   router::add_route(a.router, rname, http::Method(Get), pattern, hname, router::HandlerMode(Fast))
+   a
 
 add_blocking_route: App, http::Method, String, (handler::OwnedRequest => http::Response) => App
 add_blocking_route = a, method, pattern, h =>
@@ -206,6 +219,45 @@ cookie_opt = ctx, name => handler::cookie_opt(ctx, name)
 cookie: handler::RequestContext, String => < String | http::HttpError >
 cookie = ctx, name => handler::cookie(ctx, name)
 
+signed_cookie_opt: handler::RequestContext, String, String => < String | >
+signed_cookie_opt = ctx, secret, name => handler::signed_cookie_opt(ctx, secret, name)
+
+signed_cookie: handler::RequestContext, String, String => < String | http::HttpError >
+signed_cookie = ctx, secret, name => handler::signed_cookie(ctx, secret, name)
+
+encrypted_cookie_opt: handler::RequestContext, String, String => < String | >
+encrypted_cookie_opt = ctx, key, name => handler::encrypted_cookie_opt(ctx, key, name)
+
+encrypted_cookie: handler::RequestContext, String, String => < String | http::HttpError >
+encrypted_cookie = ctx, key, name => handler::encrypted_cookie(ctx, key, name)
+
+upgrade_websocket: handler::RequestContext, String => < http::Response | http::HttpError >
+upgrade_websocket = ctx, protocol => handler::upgrade_websocket(ctx, protocol)
+
+ws_encode_text: String => String
+ws_encode_text = payload => ws::encode_text(payload)
+
+ws_encode_binary: String => String
+ws_encode_binary = payload => ws::encode_binary(payload)
+
+ws_encode_ping: String => String
+ws_encode_ping = payload => ws::encode_ping(payload)
+
+ws_encode_pong: String => String
+ws_encode_pong = payload => ws::encode_pong(payload)
+
+ws_encode_close: () => String
+ws_encode_close = !=> ws::encode_close!
+
+ws_encode_client_text: String => String
+ws_encode_client_text = payload => ws::encode_client_text(payload)
+
+ws_encode_client_close: () => String
+ws_encode_client_close = !=> ws::encode_client_close!
+
+ws_decode_frame: String => < ws::DecodedFrame | >
+ws_decode_frame = raw => ws::decode_frame(raw)
+
 json_body: handler::RequestContext => < json::Value | http::HttpError >
 json_body = ctx => handler::json_body(ctx)
 
@@ -253,6 +305,12 @@ created_json = body => http::created_json(body)
 created_json_val: #! T: Type, T => http::Response
 created_json_val = val => http::created_json(json::encode(val))
 
+ok_png: img::Image => http::Response
+ok_png = im => http::ok_png(im)
+
+ok_qoi: img::Image => http::Response
+ok_qoi = im => http::ok_qoi(im)
+
 no_content: () => http::Response
 no_content = !=> http::no_content!
 
@@ -267,6 +325,12 @@ with_header = res, name, value => http::with_header(res, name, value)
 
 with_cookie: http::Response, String, String, String => http::Response
 with_cookie = res, name, value, attrs => http::with_cookie(res, name, value, attrs)
+
+with_signed_cookie: http::Response, String, String, String, String => http::Response
+with_signed_cookie = res, secret, name, value, attrs => http::with_signed_cookie(res, secret, name, value, attrs)
+
+with_encrypted_cookie: http::Response, String, String, String, String => http::Response
+with_encrypted_cookie = res, key, name, value, attrs => http::with_encrypted_cookie(res, key, name, value, attrs)
 
 err_bad_request: String => http::HttpError
 err_bad_request = msg => http::err_bad_request(msg)
@@ -296,6 +360,12 @@ with_security_headers = next => middleware::with_security_headers(next)
 
 with_bearer_auth: (String => <>) => middleware::Middleware
 with_bearer_auth = validate => middleware::with_bearer_auth(validate)
+
+with_bearer_token: String => middleware::Middleware
+with_bearer_token = expected_token => middleware::with_bearer_token(expected_token)
+
+with_hmac_sha256: String, String => middleware::Middleware
+with_hmac_sha256 = secret, header_name => middleware::with_hmac_sha256(secret, header_name)
 
 // --- HTML Escaping, Document Shell & Pug Templating ---
 
