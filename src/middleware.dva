@@ -54,6 +54,24 @@ with_bearer_token = expected_token => next => ctx =>
       | next(ctx)
       | <- http::err_unauthorized("Invalid bearer token") +>
 
+// Enforces constant-time HTTP Basic Authentication (`Authorization: Basic <base64(user:pass)>`)
+// and replies with `401 Unauthorized` + `WWW-Authenticate: Basic realm="<realm>", charset="UTF-8"`.
+with_basic_auth: String, String, String => Middleware
+with_basic_auth = realm, expected_user, expected_pass => next => ctx =>
+   unauth = http::with_header(
+      http::response_error(401, "401 Unauthorized\n"),
+      "WWW-Authenticate",
+      "Basic realm=\"" + realm + "\", charset=\"UTF-8\""
+   )
+   handler::basic_auth(ctx)
+      | creds =>
+         ok_u = crypto::ct_eq(creds.0, expected_user)
+         ok_p = crypto::ct_eq(creds.1, expected_pass)
+         (ok_u && ok_p)
+            | next(ctx)
+            | <+ unauth ->
+      | err => <+ unauth ->
+
 // Verifies an HMAC-SHA256 webhook signature header (e.g. `X-Hub-Signature-256: sha256=<hex>` or raw hex) over `ctx.body` in constant time.
 with_hmac_sha256: String, String => Middleware
 with_hmac_sha256 = secret, header_name => next => ctx =>

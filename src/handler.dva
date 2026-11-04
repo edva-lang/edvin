@@ -2,6 +2,7 @@
 
 #use str
 #use json
+#use base64
 #use crypto
 #use "ring_buf"
 #use "http"
@@ -218,6 +219,29 @@ bearer_token = ctx =>
                prefix = auth(0..7)
                (prefix == "Bearer " || prefix == "bearer ")
                   | <+ auth(7..) ->
+                  | <- (401, "Invalid Authorization scheme") +>
+            | <- (401, "Invalid Authorization header") +>
+      | <- (401, "Missing Authorization header") +>
+
+basic_auth: RequestContext => < (String, String) | HttpError >
+basic_auth = ctx =>
+   header_opt(ctx, "Authorization")
+      | auth =>
+         ?auth > 6
+            |
+               prefix = auth(0..6)
+               (prefix == "Basic " || prefix == "basic ")
+                  |
+                     raw_b64 = str::trim(auth(6..))
+                     base64::decode(raw_b64)
+                        | decoded =>
+                           colon' = -1
+                           ?decoded @ i =>
+                              decoded(i) == ':' && colon' < 0 | colon' = i
+                           colon' !< 0
+                              | <+ (decoded(0..colon'), decoded(colon' + 1..)) ->
+                              | <- (401, "Invalid Basic credentials format") +>
+                        | err => <- (401, "Invalid Base64 Basic credentials") +>
                   | <- (401, "Invalid Authorization scheme") +>
             | <- (401, "Invalid Authorization header") +>
       | <- (401, "Missing Authorization header") +>

@@ -215,6 +215,9 @@ header = ctx, name => handler::header(ctx, name)
 bearer_token: handler::RequestContext => < String | http::HttpError >
 bearer_token = ctx => handler::bearer_token(ctx)
 
+basic_auth: handler::RequestContext => < (String, String) | http::HttpError >
+basic_auth = ctx => handler::basic_auth(ctx)
+
 cookie_opt: handler::RequestContext, String => < String | >
 cookie_opt = ctx, name => handler::cookie_opt(ctx, name)
 
@@ -365,6 +368,9 @@ with_bearer_auth = validate => middleware::with_bearer_auth(validate)
 
 with_bearer_token: String => middleware::Middleware
 with_bearer_token = expected_token => middleware::with_bearer_token(expected_token)
+
+with_basic_auth: String, String, String => middleware::Middleware
+with_basic_auth = realm, expected_user, expected_pass => middleware::with_basic_auth(realm, expected_user, expected_pass)
 
 with_hmac_sha256: String, String => middleware::Middleware
 with_hmac_sha256 = secret, header_name => middleware::with_hmac_sha256(secret, header_name)
