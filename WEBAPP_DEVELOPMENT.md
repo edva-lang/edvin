@@ -230,7 +230,10 @@ get(a, "/users/:id") $
 
 ## 7. Pug Templating & Safe HTML Rendering
 
-Edvin includes a built-in indentation-driven **Pug** template engine (`src/pug.dva`) alongside single-pass HTML escaping helpers.
+The renderer is the framework-independent [`std/pug`](../../edva/std/pug/README.md)
+module. It renders strings and JSON contexts without file-system or HTTP dependencies.
+Edvin’s facade adds response helpers and file loading, and maps renderer `PugError`
+values to its `HttpError` type.
 
 ### Pug Template Functions
 
