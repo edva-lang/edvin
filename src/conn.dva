@@ -33,11 +33,6 @@ state_closed = ConnState(Closed)
 noop_ws_cb: String => < String | >
 noop_ws_cb = msg => <-->
 
-#foreign "c"
-   dva_arena_set_current : (arena: Addr) => Addr
-   dva_arena_restore : (arena: Addr, mark: Int) => ()
-   dva_arena_destroy : (arena: Addr) => ()
-
 #type TimeSpec (
    sec: Int,
    nsec: Int
@@ -70,7 +65,7 @@ noop_ws_cb = msg => <-->
    is_websocket: <>,
    ws_closing: <>,
    ws_cb: (String => < String | >),
-   req_arena: Addr
+   req_arena: mem::Arena
 )
 
 #type Connections Connection{}
@@ -107,7 +102,7 @@ conn_new = fd, cid, in_cap, limits =>
    // a lazy virtual chunk large enough for bounded body/response builders.
    arena_cap = limits.max_body_size * 4 + 65536
    arena_cap < (1 .<. 26) | arena_cap = 1 .<. 26
-   arena_mem = mem::arena(arena_cap).raw
+   arena_mem = mem::arena(arena_cap)
    <+ (
       fd = fd,
       conn_id = cid,
@@ -145,9 +140,9 @@ reset_output = c =>
    out = c.out_buf
    ?out > 65536
       |
-         prev = dva_arena_set_current(sys::addr_null)
-         c.out_buf = {65536}
-         dva_arena_set_current(prev)
+         mem::escape( !=>
+            c.out_buf = {65536}
+         )
       | ?out = 0
 
 // Resets connection state to receive the next keep-alive request.
@@ -156,11 +151,9 @@ conn_reset_for_next = c =>
    c.state = state_reading_head
    // Do not retain the physical pages of a large upload/response on keep-alive.
    c.parser.body_consumed > 65536 || ?c.out_buf > 65536
-      | dva_arena_destroy(c.req_arena)
-   dva_arena_restore(c.req_arena, 0)
-   prev = dva_arena_set_current(c.req_arena)
-   parser::reset_for_next(c.parser)
-   dva_arena_set_current(prev)
+      | mem::release(c.req_arena)
+   mem::restore_to(c.req_arena, 0)
+   mem::with(c.req_arena, !=> parser::reset_for_next(c.parser))
    reset_output(c)
    c.out_pos = 0
    c.requests_served = c.requests_served + 1
@@ -191,16 +184,15 @@ conn_close = c =>
          c.file_fd = -1
    c.file_offset = 0
    c.file_remaining = 0
-   dva_arena_restore(c.req_arena, 0)
+   mem::restore_to(c.req_arena, 0)
 
 // Final teardown only, after removal and retirement of every kernel operation.
 // Ordinary connection closure keeps the arena for slot reuse.
 conn_destroy: Connection => ()
 conn_destroy = c =>
-   c.registered || c.pending_ops > 0 || c.req_arena == sys::addr_null | --|
-   dva_arena_destroy(c.req_arena)
-   libc::free(c.req_arena)
-   c.req_arena = sys::addr_null
+   c.registered || c.pending_ops > 0 || c.req_arena.raw == sys::addr_null | --|
+   mem::destroy(c.req_arena)
+   c.req_arena = mem::Arena(sys::addr_null, 0)
 
 // Feeds raw received bytes from recv_buf into the connection's circular ring buffer.
 conn_feed_recv_bytes: Connection, Int => ()
@@ -230,10 +222,8 @@ table_add = tbl, fd, in_cap, limits =>
          c.in_buf.w_head = 0
          c.in_buf.count = 0
          c.in_buf.cap < in_cap | c.in_buf = ring_buf::new(in_cap)
-         dva_arena_restore(c.req_arena, 0)
-         prev = dva_arena_set_current(c.req_arena)
-         parser::reset_for_next(c.parser)
-         dva_arena_set_current(prev)
+         mem::restore_to(c.req_arena, 0)
+         mem::with(c.req_arena, !=> parser::reset_for_next(c.parser))
          c.parser.limits = limits
          reset_output(c)
          c.out_pos = 0

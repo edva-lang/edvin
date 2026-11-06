@@ -1,6 +1,7 @@
 // src/worker.dva - Per-core io_uring event loop, connection dispatch, and request lifecycle.
 
 #use libc
+#use mem
 #use "cabi"
 #use log
 #use str
@@ -21,12 +22,6 @@
 #use "fs"
 
 #public
-
-#foreign "c"
-   dva_arena_current     : () => Addr
-   dva_arena_set_current : (arena: Addr) => Addr
-   dva_arena_save        : (arena: Addr) => Int
-   dva_arena_restore     : (arena: Addr, mark: Int) => ()
 
 OP_ACCEPT_TAG = 1
 OP_RECV_TAG = 2
@@ -249,9 +244,7 @@ submit_recv = w, c =>
          max_cap = c.parser.limits.max_req_line + c.parser.limits.max_headers_size + 4096
          next_cap = c.in_buf.cap * 2
          next_cap > max_cap | next_cap = max_cap
-         prev = dva_arena_set_current(sys::addr_null)
-         ring_buf::grow(c.in_buf, next_cap)
-         dva_arena_set_current(prev)
+         mem::escape( !=> ring_buf::grow(c.in_buf, next_cap))
    avail = ring_buf::available(c.in_buf)
    avail !> 0
       |
@@ -556,11 +549,11 @@ handle_recv = w, cid, bytes_read =>
                conn::table_remove(w.conns, cid)
             |
                conn::conn_feed_recv_bytes(c, bytes_read)
-               prev = dva_arena_set_current(c.req_arena)
-               c.is_websocket
-                  | step_websocket(w, c)
-                  | step_connection(w, c)
-               dva_arena_set_current(prev)
+               mem::with(c.req_arena, !=>
+                  c.is_websocket
+                     | step_websocket(w, c)
+                     | step_connection(w, c)
+               )
       | --|
 
 // Finishes a file response after all body bytes are sent.
@@ -581,9 +574,7 @@ finish_file_response = w, c =>
          conn::conn_reset_for_next(c)
          ring_buf::count(c.in_buf) > 0
             |
-               prev = dva_arena_set_current(c.req_arena)
-               step_connection(w, c)
-               dva_arena_set_current(prev)
+               mem::with(c.req_arena, !=> step_connection(w, c))
             | submit_recv(w, c)
       |
          conn::table_remove(w.conns, c.conn_id)
@@ -697,12 +688,10 @@ handle_send = w, cid, bytes_sent =>
                                  c.out_pos = 0
                                  c.state = conn::state_websocket
                                  c.last_active_ts = conn::monotonic_sec!
-                                 dva_arena_restore(c.req_arena, 0)
+                                 mem::restore_to(c.req_arena, 0)
                                  ring_buf::count(c.in_buf) > 0
                                     |
-                                       prev = dva_arena_set_current(c.req_arena)
-                                       step_websocket(w, c)
-                                       dva_arena_set_current(prev)
+                                       mem::with(c.req_arena, !=> step_websocket(w, c))
                                     | submit_recv(w, c)
                         |
                            c.file_remaining > 0
@@ -716,9 +705,7 @@ handle_send = w, cid, bytes_sent =>
                                        conn::conn_reset_for_next(c)
                                        ring_buf::count(c.in_buf) > 0
                                           |
-                                             prev = dva_arena_set_current(c.req_arena)
-                                             step_connection(w, c)
-                                             dva_arena_set_current(prev)
+                                             mem::with(c.req_arena, !=> step_connection(w, c))
                                           | submit_recv(w, c)
                                     |
                                        conn::table_remove(w.conns, cid)
@@ -1007,7 +994,7 @@ handle_job: Worker, Int, Int => ()
 handle_job = w, cid, n =>
    found = conn::table_complete(w.conns, cid)
    found | c =>
-      prev = dva_arena_set_current(c.req_arena)
+      prev = mem::set_current(c.req_arena.raw)
       n !> 0
          | job_error(w, c, 500)
          |
@@ -1038,4 +1025,4 @@ handle_job = w, cid, n =>
                         c.last_active_ts = conn::monotonic_sec!
                         submit_send(w, c)
                      | submit_job_recv(w, c)
-      dva_arena_set_current(prev)
+      mem::set_current(prev)
