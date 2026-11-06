@@ -321,58 +321,38 @@ profile_handler = ctx =>
 
 ---
 
-## 8. Client-Side WebAssembly Frontend (`#use "@edvin/web"` & `wasm_script`)
+## 8. Client-Side WebAssembly Frontend (`#use dom`, `#use "@edvin/web"` & `wasm_script`)
 
-Edvin includes a built-in client-side WebAssembly bridge (`src/web.dva`, imported as `@edvin/web`) and a server-side loader helper (`wasm_script`) so you can write both your backend server and your interactive browser frontend in **Edva** with zero hand-written JavaScript glue.
+Browser-targeted Edva applications use the standard library `std/dom` toolkit (`#use dom`) for typed DOM element handles, property reads/writes, batched mutations (`dom::Batch`), events (`dom::on`), storage, URL state, clipboard, and downloads. When a Wasm target imports `std/dom`, the compiler automatically emits a companion `<name>.dom.js` adapter (`instantiateDOM`).
+
+Edvin complements `std/dom` with `@edvin/web` (for 2D `<canvas>`, `requestAnimationFrame`, and browser `WebSocket` helpers) and the server-side `wasm_script` helper that loads `client.dom.js` + `client.wasm`.
 
 ### How It Works
-1. **Write client code in Edva** (e.g. `src/client.dva`) importing `#use(import) "@edvin/web"`.
+1. **Write client code in Edva** (e.g. `src/client.dva`) importing `#use dom` (and optionally `#use(import) "@edvin/web"` for 2D Canvas or WebSockets).
 2. **Compile to WebAssembly** using `edva -target wasm32-unknown-unknown`:
    ```bash
    mkdir -p public
    edva -target wasm32-unknown-unknown src/client.dva -o public/client.wasm
    ```
-   The full Edva runtime—including string interpolation (`"Count: ${n}"`), builders, records, choices, and mutable globals (`::=`)—compiles into a compact (~12 KB) `.wasm` module.
+   The compiler produces both `public/client.wasm` and `public/client.dom.js`.
 3. **Serve & mount from Edvin** (`src/main.dva`):
-   - Call `static_dir(a, "./public")` so Edvin serves `/client.wasm` with `Content-Type: application/wasm`.
+   - Call `static_dir(a, "./public")` so Edvin serves `/client.wasm` and `/client.dom.js`.
    - Embed `div!= ${wasm_script("/client.wasm")}` in your Pug template (or append `wasm_script("/client.wasm")` to your HTML string).
-   - On page load, `wasm_script` fetches and instantiates `/client.wasm`, wires the `@edvin/web` host bridge, executes top-level initialization statements in `client.dva`, and dispatches DOM events (`on_event`) and animation frames (`on_frame`) back into WebAssembly, automatically reclaiming temporary arena allocations across frames.
+   - On page load, `wasm_script` imports `instantiateDOM` from `/client.dom.js`, instantiates `/client.wasm` with the `std/dom` bridge and `@edvin/web` Canvas/WebSocket extensions, and runs `main`.
 
 ### Server-Side Loader Helper (`@edvin`)
 
 | Function | Signature | Description |
 | :--- | :--- | :--- |
-| `wasm_script` | `String => String` | Returns a `<script>` tag that loads and instantiates `wasm_url` with the `@edvin/web` DOM, Event, 2D Canvas, and runtime host bridge. |
+| `wasm_script` | `String => String` | Returns a `<script type="module">` tag that loads `wasm_url` through its compiler-generated `.dom.js` (`std/dom`) adapter and wires `@edvin/web` Canvas/WebSocket helpers. |
 
-### Client-Side API Reference (`#use(import) "@edvin/web"`)
+### Client-Side Canvas, Frame & WebSocket API (`#use(import) "@edvin/web"`)
 
-#### Console & DOM Manipulation
+*(For DOM elements, text/value/attribute/style/class operations, `dom::Batch`, events, `localStorage`, and URL parameters, use `std/dom` (`#use dom`). For math intrinsics, use `%sin`, `%cos`, `%sqrt`, `%log2`, `%pow`, `%round`.)*
+
 | Function | Signature | Description |
 | :--- | :--- | :--- |
 | `console_log` | `String => ()` | Logs a UTF-8 string to the browser developer console (`console.log`). |
-| `set_text` | `String, String => ()` | Sets `textContent` on all elements matching `selector`. |
-| `set_html` | `String, String => ()` | Sets `innerHTML` on all elements matching `selector`. |
-| `set_attr` | `String, String, String => ()` | Sets attribute `name` to `value` on all elements matching `selector`. |
-| `set_style` | `String, String, String => ()` | Sets inline style property `prop` to `value` on all elements matching `selector`. |
-| `add_class` | `String, String => ()` | Adds CSS class `cls` to all elements matching `selector`. |
-| `remove_class` | `String, String => ()` | Removes CSS class `cls` from all elements matching `selector`. |
-| `toggle_class` | `String, String => Int` | Toggles CSS class `cls` on the first element matching `selector` (`1` if present, `0` if removed). |
-| `get_value` | `String => String` | Reads the `.value` of the first `<input>`, `<textarea>`, or `<select>` matching `selector` into an Edva `String`. |
-| `set_value` | `String, String => ()` | Sets the `.value` of all form controls matching `selector`. |
-
-#### DOM Event Binding
-| Function | Signature | Description |
-| :--- | :--- | :--- |
-| `on` | `String, String, Int => ()` | Listens for `event_name` (e.g. `"click"`, `"input"`, `"contextmenu"`) on `selector` and calls `#export` `on_event(id)`. |
-| `on_click` | `String, Int => ()` | Shorthand for `on(selector, "click", id)`. |
-| `on_input` | `String, Int => ()` | Shorthand for `on(selector, "input", id)`. |
-| `mouse_x` | `() => Float` | Element-relative X coordinate of the most recent mouse/pointer event (scaled to `<canvas>` pixel width if on a canvas). |
-| `mouse_y` | `() => Float` | Element-relative Y coordinate of the most recent mouse/pointer event (scaled to `<canvas>` pixel height if on a canvas). |
-| `mouse_button` | `() => Int` | Mouse button (`0` = left, `1` = middle, `2` = right) of the most recent mouse event. |
-
-#### 2D Canvas, Animation Loop & Math
-| Function | Signature | Description |
-| :--- | :--- | :--- |
 | `canvas_clear` | `String, String => ()` | Clears a `<canvas>` matching `selector` with CSS color `color` (e.g. `"#0f172a"`). |
 | `canvas_rect` | `String, Float, Float, Float, Float, String => ()` | Draws a filled rectangle `(x, y, w, h)` on `selector` with CSS fill `color`. |
 | `canvas_circle` | `String, Float, Float, Float, String => ()` | Draws a filled circle `(x, y, radius)` on `selector` with CSS fill `color`. |
@@ -381,10 +361,6 @@ Edvin includes a built-in client-side WebAssembly bridge (`src/web.dva`, importe
 | `canvas_put_rgba` | `String, Addr, Int, Int => ()` | Blits a `w * h * 4` RGBA byte buffer (`rgba_ptr`, e.g. `&buf`) onto a `<canvas>` matching `selector` via `putImageData`. |
 | `request_frame` | `() => ()` | Schedules `requestAnimationFrame` to call `#export` `on_frame(time_ms: Float)`. |
 | `now_ms` | `() => Float` | Returns `performance.now()` in milliseconds. |
-| `sin` | `Float => Float` | Host `Math.sin(x)`. |
-| `cos` | `Float => Float` | Host `Math.cos(x)`. |
-| `sqrt` | `Float => Float` | Host `Math.sqrt(x)`. |
-| `log` | `Float => Float` | Host `Math.log(x)`. |
 | `ws_connect` | `String, Int, Int, Int => ()` | Opens a browser WebSocket (`path_or_url`) and dispatches `on_event(open_id / msg_id / close_id)`. |
 | `ws_send` | `String => ()` | Sends a UTF-8 text message over the active browser WebSocket connection. |
 | `ws_recv` | `() => String` | Returns the most recently received WebSocket text message. |
@@ -400,15 +376,34 @@ Edvin includes a built-in client-side WebAssembly bridge (`src/web.dva`, importe
 
 #### 1. Client WebAssembly Module (`src/client.dva`)
 ```dva
+#use dom
 #use(import) "@edvin/web"
 
 ::count = 3
 ::speed = 1.0
+::ui_batch: dom::Batch
+::count_el: dom::Element
+::status_el: dom::Element
+::input_el: dom::Element
+::greeting_el: dom::Element
+
+find_el: String => dom::Element
+find_el = selector => dom::find(selector)!!
 
 update_ui: () => ()
 update_ui = !=>
-   set_text("#wasm-count", "${count}")
-   set_text("#wasm-status", "Active particles: ${count} | Speed: ${speed}x")
+   dom::queue_text(ui_batch, count_el, "${count}") !| _
+   dom::queue_text(ui_batch, status_el, "Active particles: ${count} | Speed: ${speed}x") !| _
+   dom::flush(ui_batch) !| _
+
+make_handler: Int => (dom::Event => < | Error >)
+make_handler = id => event =>
+   on_event(id)
+   <++>
+
+bind: String, String, Int => ()
+bind = selector, kind, id =>
+   dom::on(find_el(selector), kind, make_handler(id)) !| _
 
 #export
    on_event: Int => ()
@@ -416,18 +411,16 @@ update_ui = !=>
       id
          [1]
             count > 1 | count = count - 1
-            update_ui!
          [2]
             count < 24 | count = count + 1
-            update_ui!
          [3]
             count = 3
             speed = 1.0
-            update_ui!
          [4]
-            name = get_value("#wasm-input")
+            name = dom::value(input_el) |_| ""
             label = ?name > 0 | name | "Edva Explorer"
-            set_text("#wasm-greeting", "Hello from WebAssembly, ${label}!")
+            dom::text(greeting_el, "Hello from WebAssembly, ${label}!") !| _
+      update_ui!
 
    on_frame: Float => ()
    on_frame = time_ms =>
@@ -440,21 +433,30 @@ update_ui = !=>
       n = count
       n @ i =>
          angle = t + (Float(i) * 6.2831853) / Float(n)
-         radius = 55.0 + 18.0 * sin(t * 1.5 + Float(i))
-         px = cx + cos(angle) * radius
-         py = cy + sin(angle) * radius
+         radius = 55.0 + 18.0 * %sin(t * 1.5 + Float(i))
+         px = cx + %cos(angle) * radius
+         py = cy + %sin(angle) * radius
          hue = (i * 360) / n
          canvas_line("#wasm-canvas", cx, cy, px, py, 1.5, "rgba(148, 163, 184, 0.35)")
          canvas_circle("#wasm-canvas", px, py, 8.0, "hsl(${hue}, 85%, 62%)")
 
       request_frame!
 
-on_click("#btn-dec", 1)
-on_click("#btn-inc", 2)
-on_click("#btn-reset", 3)
-on_input("#wasm-input", 4)
-update_ui!
-request_frame!
+init_app: () => ()
+init_app = !=>
+   ui_batch = dom::batch!
+   count_el = find_el("#wasm-count")
+   status_el = find_el("#wasm-status")
+   input_el = find_el("#wasm-input")
+   greeting_el = find_el("#wasm-greeting")
+   bind("#btn-dec", "click", 1)
+   bind("#btn-inc", "click", 2)
+   bind("#btn-reset", "click", 3)
+   bind("#wasm-input", "input", 4)
+   update_ui!
+   request_frame!
+
+init_app!
 ```
 
 #### 2. Server Entry (`src/main.dva`)

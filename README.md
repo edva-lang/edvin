@@ -30,7 +30,7 @@ via `#use @edvin` or run it as a standalone configuration-driven server (`edvin.
   (`ok_png`, `ok_qoi` via `std/img`), composable middleware (`with_cors`, `with_security_headers`, `with_bearer_auth`,
   `with_bearer_token`, `with_hmac_sha256`), a built-in **Pug** HTML template engine (`pug`, `ok_pug`, `pug_with`,
   `pug_json`, `ok_pug_json`, `pug_file`, `ok_pug_file_with`), single-pass HTML escaping, and a client-side
-  **WebAssembly DOM / Event / 2D Canvas / WebSocket bridge** (`#use "@edvin/web"` + `wasm_script`).
+  **WebAssembly 2D Canvas / WebSocket bridge** (`#use dom` + `#use "@edvin/web"` + `wasm_script`).
 - **Sandboxed Static Files**: Static files are resolved relative to opened site directory
   descriptors using `openat2` (`SYS_OPENAT2` 437) with `RESOLVE_BENEATH` and
   `RESOLVE_NO_MAGICLINKS`. Path traversal sequences (`..`), embedded NUL bytes, and escaping
