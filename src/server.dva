@@ -1,6 +1,7 @@
 // src/server.dva - Multi-worker server orchestrator, lifecycle, and graceful shutdown.
 
 #use libc
+#use binary
 #use str
 #use sys
 #use "http"
@@ -21,7 +22,8 @@
    is_running: <>,
    active_connections: Int,
    requests_served: Int,
-   poll_buf: Addr
+   // Contiguous struct pollfd[n] (i32 fd, i16 events, i16 revents) for poll(2).
+   poll_buf: Builder
 )
 
 // Initializes a server with num_workers independent workers, each with its own
@@ -51,18 +53,12 @@ server_new_unchecked = cfg, reg, num_workers =>
             worker::worker_close(w)
          <- "Failed to initialize server workers: " + err' +>
       |
-         pfd_mem = libc::malloc(n * 8)
-         pfd_mem == sys::addr_null
-            |
-               ?w_list @ i => worker::worker_close(w_list(i)!!)
-               --| <- "Failed to allocate server poll storage" +>
-         %memset(pfd_mem, 0, n * 8)
+         pfd = {n * 8}
          n @ i =>
             w = w_list(i)!!
-            off = i * 8
-            @[pfd_mem + off] = i32(w.ring.fd)
-            @[pfd_mem + off + 4] = i16(1)
-            @[pfd_mem + off + 6] = i16(0)
+            binary::write_i32_le(pfd, i32(w.ring.fd))
+            binary::write_i16_le(pfd, 1i16)
+            binary::write_i16_le(pfd, 0i16)
          <+ (
             config = cfg,
             registry = reg,
@@ -70,7 +66,7 @@ server_new_unchecked = cfg, reg, num_workers =>
             is_running = <+>,
             active_connections = 0,
             requests_served = 0,
-            poll_buf = pfd_mem
+            poll_buf = pfd
          ) ->
 
 // Waits for completion activity across all worker rings up to timeout_ms.
@@ -80,7 +76,7 @@ server_wait = srv, timeout_ms =>
    !srv.is_running | --|
    n = ?srv.workers
    n == 0 | --|
-   libc::poll(srv.poll_buf, n, timeout_ms)
+   libc::poll(&srv.poll_buf, n, timeout_ms)
 
 // Non-blocking poll across all workers: submits pending SQEs and reaps ready completions.
 server_poll: Server => Int
@@ -147,9 +143,6 @@ server_close = srv =>
    ?srv.workers @ i =>
       w = srv.workers(i)!!
       worker::worker_close(w)
-
-   srv.poll_buf != sys::addr_null | libc::free(srv.poll_buf)
-   srv.poll_buf = sys::addr_null
 
    // Close opened site root directory descriptors
    ?srv.config.sites @ i =>

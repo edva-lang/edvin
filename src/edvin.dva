@@ -302,13 +302,13 @@ ok_json: String => http::Response
 ok_json = body => http::ok_json(body)
 
 ok_json_val: #! T: Type, T => http::Response
-ok_json_val = val => http::ok_json(json::encode(val))
+ok_json_val = val => http::ok_json(json::encode(T, val))
 
 created_json: String => http::Response
 created_json = body => http::created_json(body)
 
 created_json_val: #! T: Type, T => http::Response
-created_json_val = val => http::created_json(json::encode(val))
+created_json_val = val => http::created_json(json::encode(T, val))
 
 ok_png: img::Image => http::Response
 ok_png = im => http::ok_png(im)
@@ -390,10 +390,10 @@ ok_pug: String => http::Response
 ok_pug = src => http::ok_html(pug::render(src))
 
 pug_with: #! T: Type, String, T => String
-pug_with = src, ctx => pug::render_with(src, json::to_value(ctx))
+pug_with = src, ctx => pug::render_with(src, json::to_value(T, ctx))
 
 ok_pug_with: #! T: Type, String, T => http::Response
-ok_pug_with = src, ctx => http::ok_html(pug::render_with(src, json::to_value(ctx)))
+ok_pug_with = src, ctx => http::ok_html(pug::render_with(src, json::to_value(T, ctx)))
 
 pug_json: String, String => < String | http::HttpError >
 pug_json = src, json_ctx => pug::render_json(src, json_ctx)

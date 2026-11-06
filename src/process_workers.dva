@@ -7,20 +7,10 @@
 #use "config"
 #use "handler"
 #use net
+#use os
 #use "server"
 #use "worker"
 #use "conn"
-
-#foreign "c"
-   c_getpid  = getpid  : () => i32
-   c_getppid = getppid : () => i32
-   prctl               : (option: Int, arg2: Int, arg3: Int, arg4: Int, arg5: Int) => Int
-
-getpid: () => Int
-getpid = !=> Int(c_getpid!)
-
-getppid: () => Int
-getppid = !=> Int(c_getppid!)
 
 stopping: <>
 stopping = <->
@@ -98,7 +88,7 @@ stop_children = children =>
       // Closing control also wakes workers waiting at the startup barrier.
       child.control !< 0 | libc::close(child.control)
       child.control = -1
-      child.pid > 0 | worker::kill(child.pid, 15)
+      child.pid > 0 | os::kill_pid(child.pid, 15)
    deadline = conn::monotonic_sec! + 5
    0.. @
       reap_children(children)
@@ -111,7 +101,7 @@ stop_children = children =>
       child = children(i)!!
       child.pid > 0
          |
-            worker::kill(child.pid, 9)
+            os::kill_pid(child.pid, 9)
             // After SIGKILL, reap without leaving zombies in a live supervisor.
             0.. @
                rc = cabi::c_int(libc::waitpid(child.pid, sys::addr_null, 0))
@@ -124,11 +114,6 @@ close_roots = cfg =>
       site = cfg.sites(i)!!
       site.root_fd !< 0 | libc::close(site.root_fd)
       site.root_fd = -1
-
-#type SockPairFds #packed (
-   parent: i32,
-   child: i32
-)
 
 await_ready: Children => <>
 await_ready = children =>
@@ -160,8 +145,8 @@ await_ready = children =>
 run_child: config::Config, handler::Registry, Int, Int => Int
 run_child = cfg, reg, control, owner =>
    // SIGKILL also handles stopped or stuck workers after supervisor death.
-   // The guard closes the race where the supervisor dies before prctl.
-   prctl(1, 9, 0, 0, 0) != 0 || getppid! != owner | --| 1
+   // The guard closes the race where the supervisor dies before the parent-death signal is set.
+   !os::set_parent_death_signal(9) || os::ppid! != owner | --| 1
    stopping | --| 0
    created = server::server_new_unchecked(cfg, reg, 1)
    created
@@ -219,21 +204,22 @@ run = cfg, reg, count =>
                close_roots(cfg)
                --| 1
    children = Children()
-   owner = getpid!
+   owner = os::pid!
    failed' = <->
    count @
       stopping | (failed' = <+>; -->)
-      fds = SockPairFds(0i32, 0i32)
-      worker::socketpair(1, 1 .|. 0o2000000, 0, &fds) != 0 | (failed' = <+>; -->)
-      parent_fd = Int(fds.parent)
-      child_fd = Int(fds.child)
-      pid = cabi::c_int(worker::fork!)
+      pair = os::socketpair!
+      !<>(pair) | (failed' = <+>; -->)
+      fds = pair!!
+      parent_fd = fds.0
+      child_fd = fds.1
+      pid = os::fork!
       pid == 0
          |
             libc::close(parent_fd)
             ?children @ i => libc::close(children(i)!!.control)
             result = run_child(cfg, reg, child_fd, owner)
-            worker::_exit(result)
+            os::exit_now(result)
       libc::close(child_fd)
       pid < 0
          |

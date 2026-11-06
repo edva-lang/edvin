@@ -1,10 +1,8 @@
 // src/ring_buf.dva - Circular byte ring buffer for Edvin HTTP server.
 
 #use libc
+#use mem
 #use str
-
-#foreign "c"
-   memchr : (Addr, Int, Int) => Addr
 
 #public
 
@@ -117,20 +115,14 @@ find_byte = rb, from, target_byte =>
    first_chunk = rb.cap - start
    rem !> first_chunk
       |
-         p = memchr(raw + start, target_byte, rem)
-         p != Addr(0)
-            | <+ from + Int(p - (raw + start)) +>
-            | <-->
+         mem::index_byte(raw + start, target_byte, rem)
+            | i => <+ from + i +>
       |
-         p1 = memchr(raw + start, target_byte, first_chunk)
-         p1 != Addr(0)
-            | <+ from + Int(p1 - (raw + start)) +>
+         mem::index_byte(raw + start, target_byte, first_chunk)
+            | i => <+ from + i +>
             |
-               second_chunk = rem - first_chunk
-               p2 = memchr(raw, target_byte, second_chunk)
-               p2 != Addr(0)
-                  | <+ from + first_chunk + Int(p2 - raw) +>
-                  | <-->
+               mem::index_byte(raw, target_byte, rem - first_chunk)
+                  | i => <+ from + first_chunk + i +>
 
 // Extract string of length len starting at logical offset relative to r_head.
 // Handles wrapping around ring buffer capacity transparently.

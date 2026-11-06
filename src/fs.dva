@@ -13,7 +13,6 @@
 
 #foreign "c"
    calloc : (count: Int, size: Int) => Addr
-   strptime : (value: String, format: String, tm: Addr) => Addr
 
 #public
 
@@ -339,10 +338,6 @@ format_http_date = ts =>
 // Invalid dates are ignored, never normalized into a different calendar date.
 parse_http_date: String => < Int | >
 parse_http_date = value =>
-   has_nul' = <->
-   ?value @ i =>
-      value(i) == 0 | (has_nul' = <+>; -->)
-   has_nul' | --| <-->
    formats: String{}
    formats += "%a, %d %b %Y %H:%M:%S GMT"
    formats += "%A, %d-%b-%y %H:%M:%S GMT"
@@ -350,11 +345,9 @@ parse_http_date = value =>
    result' = 0
    found' = <->
    ?formats @ i =>
-      tm' = time::TmRaw(0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i64, sys::addr_null)
-      end = strptime(value, formats(i)!!, &tm')
-      end == sys::addr_null | --^
-      // FFI creates a NUL-terminated copy, so inspect its returned cursor.
-      @[end u8] != 0 | --^
+      parsed = time::parse_tm(value, formats(i)!!)
+      !<>(parsed) | --^
+      tm' = parsed!!
       year' = Int(tm'.year) + 1900
       i == 1
          |

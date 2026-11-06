@@ -2,6 +2,7 @@
 // keep-alive recycling, deadlines, and connection lifecycle.
 
 #use libc
+#use os
 #use io
 #use str
 #use sys
@@ -107,13 +108,13 @@ main = !=>
 
    // A failed nonblocking submission must terminate, not claim progress or
    // hang trying to drain operations that were never submitted.
-   child = worker::fork!
+   child = os::fork!
    assert(child !< 0, "submission failure test forks")
    child == 0
       |
          w.ring.fd = -1
          worker::worker_step(w, 0)
-         worker::_exit(99)
+         os::exit_now(99)
    status = 0i32
    assert(libc::waitpid(child, &status, 0) == child, "failed submission child reaped")
    assert(status == 256i32, "fatal submission exits with status 1")
@@ -158,12 +159,12 @@ main = !=>
    assert(w.cqe_tail - w.cqe_head == overflow_nops, "all overflow completions recovered")
    seen = {overflow_nops}
    overflow_nops @ i =>
-      slot = w.cqe_buf + ((w.cqe_head + i) % worker::cqe_capacity!) * 16
-      id = @[slot Int]
+      slot = w.cqe_buf((w.cqe_head + i) % worker::cqe_capacity!)!!
+      id = slot.ud
       assert(0 < id !> overflow_nops, "completion ID in range")
       assert(@[&seen + id - 1 u8] == 0u8, "completion ID occurs once")
       @[&seen + id - 1] = 1u8
-      assert(@[slot + 8 Int] == 0, "buffered NOP result preserved")
+      assert(slot.res == 0, "buffered NOP result preserved")
    assert(worker::worker_drain(w) == overflow_nops, "buffered completions dispatched once")
    assert(worker::worker_drain(w) == 0, "no duplicate completions remain")
    assert(w.accept_pending, "accept survives completion overflow")

@@ -5,6 +5,8 @@
 #use log
 #use str
 #use sys
+#use os
+#use time
 #use uring
 #use "http"
 #use "parser"
@@ -21,41 +23,10 @@
 #public
 
 #foreign "c"
-   c_getpid  = getpid    : () => i32
-   c_getppid = getppid   : () => i32
-   prctl                 : (option: Int, arg2: Int, arg3: Int, arg4: Int, arg5: Int) => Int
-   c_fork    = fork      : () => i32
-   socketpair            : (domain: Int, kind: Int, protocol: Int, fds: Addr) => Int
-   c_dup2    = dup2      : (old_fd: i32, new_fd: i32) => i32
-   c_kill    = kill      : (pid: i32, sig: i32) => i32
-   c_exit    = _exit     : (status: i32) => ()
    dva_arena_current     : () => Addr
    dva_arena_set_current : (arena: Addr) => Addr
    dva_arena_save        : (arena: Addr) => Int
    dva_arena_restore     : (arena: Addr, mark: Int) => ()
-   sendfile              : (out_fd: Int, in_fd: Int, offset_ptr: Addr, count: Int) => Int
-   c_nanosleep = nanosleep : (req: Addr, rem: Addr) => i32
-
-getpid: () => Int
-getpid = !=> Int(c_getpid!)
-
-getppid: () => Int
-getppid = !=> Int(c_getppid!)
-
-fork: () => Int
-fork = !=> Int(c_fork!)
-
-dup2: Int, Int => Int
-dup2 = old_fd, new_fd => Int(c_dup2(i32(old_fd), i32(new_fd)))
-
-kill: Int, Int => Int
-kill = pid, sig => Int(c_kill(i32(pid), i32(sig)))
-
-_exit: Int => ()
-_exit = status => c_exit(i32(status))
-
-nanosleep: Addr, Addr => Int
-nanosleep = req, rem => Int(c_nanosleep(req, rem))
 
 OP_ACCEPT_TAG = 1
 OP_RECV_TAG = 2
@@ -65,11 +36,6 @@ OP_JOB_TAG = 5
 MAX_BLOCKING_RESPONSE = 16777216
 
 #type Jobs Int{}
-
-#type SockPairFds #packed (
-   parent: i32,
-   child: i32
-)
 
 POLLOUT = 4
 POLLERR = 8
@@ -94,6 +60,10 @@ get_op_tag = ud => (ud .>. 48) .&. 0xFFFF
 get_conn_id: Int => Int
 get_conn_id = ud => ud .&. 0xFFFFFFFFFFFF
 
+// One buffered io_uring completion (user_data, res).
+#type Cqe (ud: Int, res: Int)
+#type Cqes Cqe{}
+
 #type Worker: (
    worker_id: Int,
    cpu_id: Int,
@@ -110,7 +80,7 @@ get_conn_id = ud => ud .&. 0xFFFFFFFFFFFF
    is_running: <>,
    parser_limits: parser::ParserLimits,
    // Completions copied out of the ring during a transient submission failure.
-   cqe_buf: Addr,
+   cqe_buf: Cqes,
    cqe_head: Int,
    cqe_tail: Int
 )
@@ -119,8 +89,8 @@ worker_new: Int, Int, config::Config, handler::Registry => < Worker | String >
 worker_new = wid, cpuid, cfg, reg =>
    log_res = config::init_logging(cfg)
    log_res !| lerr => --| <- lerr +>
-   cqe_mem = libc::malloc(cqe_capacity! * 16)
-   cqe_mem == sys::addr_null | --| <- "Failed to allocate completion buffer" +>
+   cqe_ring = Cqes()
+   cqe_capacity! @ i => cqe_ring += Cqe(0, 0)
    ring_res = uring::new(1024)
    ring_res
       | ring =>
@@ -154,7 +124,7 @@ worker_new = wid, cpuid, cfg, reg =>
                      cfg.limits.max_headers_count,
                      cfg.limits.max_body_size
                   ),
-                  cqe_buf = cqe_mem,
+                  cqe_buf = cqe_ring,
                   cqe_head = 0,
                   cqe_tail = 0
                )
@@ -162,10 +132,8 @@ worker_new = wid, cpuid, cfg, reg =>
                <+ w ->
             | err =>
                uring::close(ring)
-               libc::free(cqe_mem)
                <- "Failed to create listener: " + err +>
       | err =>
-         libc::free(cqe_mem)
          <- "Failed to create io_uring: " + err +>
 
 // Submission failure leaves SQEs owning live buffers. EAGAIN (out of kernel
@@ -195,9 +163,9 @@ buffer_ready_completions = w =>
       mask = Int(@[ring.cq_ptr + ring.cq_mask_off u32])
       idx = head .&. mask
       cqe_ptr = ring.cq_ptr + ring.cq_cqes_off + idx * 16
-      slot = w.cqe_buf + (w.cqe_tail % cqe_capacity!) * 16
-      @[slot + 0] = @[cqe_ptr + 0 Int]
-      @[slot + 8] = Int(@[cqe_ptr + 8 i32])
+      slot = w.cqe_buf(w.cqe_tail % cqe_capacity!)!!
+      slot.ud = @[cqe_ptr + 0 Int]
+      slot.res = Int(@[cqe_ptr + 8 i32])
       @[ring.cq_ptr + ring.cq_head_off] = u32(head + 1)
       w.cqe_tail = w.cqe_tail + 1
 
@@ -211,8 +179,7 @@ flush_completion_overflow = w =>
 // Sleeps about one millisecond.
 pause_briefly: () => ()
 pause_briefly = !=>
-   ts = conn::TimeSpec(0, 1000000)
-   nanosleep(&ts, sys::addr_null)
+   time::sleep_ms(1)
 
 // Bounded EAGAIN/EBUSY retries (about 2 s with the 1 ms pause).
 submit_budget: () => Int
@@ -658,8 +625,7 @@ transmit_file_chunk = w, c =>
       c.file_remaining !> 0 | -->
       bytes_sent' !< 262144 | -->
       to_send = c.file_remaining > 262144 | 262144 | c.file_remaining
-      off' = c.file_offset
-      sent = sendfile(c.fd, c.file_fd, &off', to_send)
+      sent = net::sendfile(c.fd, c.file_fd, c.file_offset, to_send)
       sent !> 0
          |
             sent == 0
@@ -677,7 +643,7 @@ transmit_file_chunk = w, c =>
                               err' = <+>
                               -->
          |
-            c.file_offset = off'
+            c.file_offset = c.file_offset + sent
             c.file_remaining = c.file_remaining - sent
             c.last_active_ts = conn::monotonic_sec!
             bytes_sent' = bytes_sent' + sent
@@ -861,9 +827,9 @@ dispatch_buffered = w =>
    dispatched' = 0
    0.. @
       w.cqe_head == w.cqe_tail | -->
-      slot = w.cqe_buf + (w.cqe_head % cqe_capacity!) * 16
-      buffered_ud = @[slot + 0 Int]
-      buffered_res = @[slot + 8 Int]
+      slot = w.cqe_buf(w.cqe_head % cqe_capacity!)!!
+      buffered_ud = slot.ud
+      buffered_res = slot.res
       w.cqe_head = w.cqe_head + 1
       handle_cqe(w, buffered_ud, buffered_res)
       dispatched' = dispatched' + 1
@@ -909,7 +875,7 @@ worker_close = w =>
       jpid = w.jobs(i)!!
       jpid > 0
          |
-            kill(jpid, 9)
+            os::kill_pid(jpid, 9)
             libc::waitpid(jpid, sys::addr_null, 0)
             w.jobs(i) = 0 !| _
    w.job_count = 0
@@ -918,7 +884,6 @@ worker_close = w =>
    w.listen_fd !< 0 | net::close_fd(w.listen_fd)
    w.listen_fd = -1
    uring::close(w.ring)
-   libc::free(w.cqe_buf)
 
 // Blocking callbacks run in bounded, cancellable subprocesses. Their request
 // and closure state are fork snapshots; only a serialized response crosses IPC.
@@ -940,7 +905,7 @@ reap_jobs = w =>
 
 job_error: Worker, conn::Connection, Int => ()
 job_error = w, c, status =>
-   c.job_pid > 0 | kill(c.job_pid, 9)
+   c.job_pid > 0 | os::kill_pid(c.job_pid, 9)
    c.job_pid = 0
    c.job_fd !< 0 | libc::close(c.job_fd)
    c.job_fd = -1
@@ -977,15 +942,16 @@ start_blocking = w, c, callback, req =>
       |
          job_error(w, c, 503)
          --|
-   fds = SockPairFds(0i32, 0i32)
-   socketpair(1, 1 .|. 0o2000000, 0, &fds) != 0
+   pair = os::socketpair!
+   !<>(pair)
       |
          job_error(w, c, 503)
          --|
-   parent_fd = Int(fds.parent)
-   child_fd = Int(fds.child)
-   owner = getpid!
-   pid = cabi::c_int(fork!)
+   fds = pair!!
+   parent_fd = fds.0
+   child_fd = fds.1
+   owner = os::pid!
+   pid = os::fork!
    pid < 0
       |
          libc::close(parent_fd)
@@ -995,11 +961,11 @@ start_blocking = w, c, callback, req =>
    pid == 0
       |
          // A worker crash must not orphan its blocking callbacks.
-         prctl(1, 9, 0, 0, 0) != 0 || getppid! != owner | _exit(1)
+         !os::set_parent_death_signal(9) || os::ppid! != owner | os::exit_now(1)
          // Keep stdio and IPC only; don't retain any listener/client/ring fd.
-         cabi::c_int(dup2(child_fd, 3)) < 0 | _exit(1)
+         !os::dup2(child_fd, 3) | os::exit_now(1)
          rc = libc::syscall(436, Addr(4), Addr(0xFFFFFFFF), Addr(0), Addr(0), Addr(0), Addr(0))
-         rc < 0 | _exit(1)
+         rc < 0 | os::exit_now(1)
          libc::signal(2, Addr(0))
          libc::signal(15, Addr(0))
          res = callback(req)
@@ -1009,7 +975,7 @@ start_blocking = w, c, callback, req =>
          unsupported'
             | res = http::response_error(501, "Blocking handlers must return bytes or an empty body")
          payload = serializer::serialize_response(res, <+ req.head +>)
-         ?payload > MAX_BLOCKING_RESPONSE | _exit(1)
+         ?payload > MAX_BLOCKING_RESPONSE | os::exit_now(1)
          frame = {?payload + 8}
          raw = &frame
          len_hdr = ?payload
@@ -1022,9 +988,9 @@ start_blocking = w, c, callback, req =>
             pos' !< ?frame_str | -->
             part = frame_str(pos'..)
             n = libc::send(3, part, ?part, 0x4000)
-            n !> 0 | _exit(1)
+            n !> 0 | os::exit_now(1)
             pos' = pos' + n
-         _exit(0)
+         os::exit_now(0)
          --|
    libc::close(child_fd)
    net::set_nonblocking(parent_fd, <+>)
