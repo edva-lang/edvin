@@ -321,14 +321,14 @@ profile_handler = ctx =>
 
 ---
 
-## 8. Client-Side WebAssembly Frontend (`#use dom`, `#use "@edvin/web"` & `wasm_script`)
+## 8. Client-Side WebAssembly Frontend (`#use dom`, `#use "@vid/browser"` & `vid::loader_script`)
 
 Browser-targeted Edva applications use the standard library `std/dom` toolkit (`#use dom`) for typed DOM element handles, property reads/writes, batched mutations (`dom::Batch`), events (`dom::on`), storage, URL state, clipboard, and downloads. When a Wasm target imports `std/dom`, the compiler automatically emits a companion `<name>.dom.js` adapter (`instantiateDOM`).
 
-Edvin complements `std/dom` with `@edvin/web` (for 2D `<canvas>`, `requestAnimationFrame`, and browser `WebSocket` helpers) and the server-side `wasm_script` helper that loads `client.dom.js` + `client.wasm`.
+Edvin complements `std/dom` with `@vid/browser` (for 2D `<canvas>`, `requestAnimationFrame`, and browser `WebSocket` helpers) and the server-side `vid::loader_script` helper that loads `client.dom.js` + `client.wasm`.
 
 ### How It Works
-1. **Write client code in Edva** (e.g. `src/client.dva`) importing `#use dom` (and optionally `#use(import) "@edvin/web"` for 2D Canvas or WebSockets).
+1. **Write client code in Edva** (e.g. `src/client.dva`) importing `#use dom` (and optionally `#use(import) "@vid/browser"` for 2D Canvas or WebSockets).
 2. **Compile to WebAssembly** using `edva -target wasm32-unknown-unknown`:
    ```bash
    mkdir -p public
@@ -337,16 +337,16 @@ Edvin complements `std/dom` with `@edvin/web` (for 2D `<canvas>`, `requestAnimat
    The compiler produces both `public/client.wasm` and `public/client.dom.js`.
 3. **Serve & mount from Edvin** (`src/main.dva`):
    - Call `static_dir(a, "./public")` so Edvin serves `/client.wasm` and `/client.dom.js`.
-   - Embed `div!= ${wasm_script("/client.wasm")}` in your Pug template (or append `wasm_script("/client.wasm")` to your HTML string).
-   - On page load, `wasm_script` imports `instantiateDOM` from `/client.dom.js`, instantiates `/client.wasm` with the `std/dom` bridge and `@edvin/web` Canvas/WebSocket extensions, and runs `main`.
+   - Embed `div!= ${vid::loader_script("/client.wasm")}` in your Pug template (or append `vid::loader_script("/client.wasm")` to your HTML string).
+   - On page load, `vid::loader_script` imports `instantiateDOM` from `/client.dom.js`, instantiates `/client.wasm` with the `std/dom` bridge and `@vid/browser` Canvas/WebSocket extensions, and runs `main`.
 
 ### Server-Side Loader Helper (`@edvin`)
 
 | Function | Signature | Description |
 | :--- | :--- | :--- |
-| `wasm_script` | `String => String` | Returns a `<script type="module">` tag that loads `wasm_url` through its compiler-generated `.dom.js` (`std/dom`) adapter and wires `@edvin/web` Canvas/WebSocket helpers. |
+| `vid::loader_script` | `String => String` | Returns a `<script type="module">` tag that loads `wasm_url` through its compiler-generated `.dom.js` (`std/dom`) adapter and wires `@vid/browser` Canvas/WebSocket helpers. |
 
-### Client-Side Canvas, Frame & WebSocket API (`#use(import) "@edvin/web"`)
+### Client-Side Canvas, Frame & WebSocket API (`#use(import) "@vid/browser"`)
 
 *(For DOM elements, text/value/attribute/style/class operations, `dom::Batch`, events, `localStorage`, and URL parameters, use `std/dom` (`#use dom`). For math intrinsics, use `%sin`, `%cos`, `%sqrt`, `%log2`, `%pow`, `%round`.)*
 
@@ -370,14 +370,14 @@ Edvin complements `std/dom` with `@edvin/web` (for 2D `<canvas>`, `requestAnimat
 
 - **Top-Level Initialization**: Any statements at the top level of `src/client.dva` execute automatically as soon as `client.wasm` finishes loading in the browser. Use top-level code to register `on_click` / `on_input` listeners, render initial DOM state, and start `request_frame!`.
 - **Mutable Module State (`::name`)**: Declare module-level mutable state with the `::` prefix (e.g. `::count = 3` at top level and `count = count + 1` inside callbacks) for state that persists across events and animation frames.
-- **Exported Callbacks (`#export`)**: Mark `on_event: Int => ()` and `on_frame: Float => ()` inside an `#export` block so the WebAssembly module exports them to the `@edvin/web` bridge.
+- **Exported Callbacks (`#export`)**: Mark `on_event: Int => ()` and `on_frame: Float => ()` inside an `#export` block so the WebAssembly module exports them to the `@vid/browser` bridge.
 
 ### End-to-End Example
 
 #### 1. Client WebAssembly Module (`src/client.dva`)
 ```dva
 #use dom
-#use(import) "@edvin/web"
+#use(import) "@vid/browser"
 
 ::count = 3
 ::speed = 1.0
@@ -485,7 +485,7 @@ home_handler = ctx =>
                   button#btn-reset Reset
                p#wasm-status.muted Active particles: 3 | Speed: 1x
                canvas#wasm-canvas(width="420", height="220")
-            div!= ${wasm_script("/client.wasm")}
+            div!= ${vid::loader_script("/client.wasm")}
       """) ->
 
 a = app("0.0.0.0", 8080)

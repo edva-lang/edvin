@@ -23,14 +23,14 @@ via `#use @edvin` or run it as a standalone configuration-driven server (`edvin.
 - **URL Router & Handler Registry**: Deterministic segment router supporting static paths,
   `:name` route captures with automatic percent-decoding, and pre-registered fast and blocking
   handler callbacks.
-- **Ergonomic Web Framework API (`@edvin` & `@edvin/web`)**: Fluent programmatic route builder (`get`, `post`, `put`,
+- **Ergonomic Web Framework API (`@edvin` & `@vid/browser`)**: Fluent programmatic route builder (`get`, `post`, `put`,
   `delete`, `patch`, `ws`), typed request extractors (`param_int`, `query`, `header`, `bearer_token`,
   `cookie`, `signed_cookie`, `encrypted_cookie`, `decode_json`, `json_body`, `form_body`) with `--!` error short-circuiting,
   RFC 6455 WebSockets (`ws`, `upgrade_websocket`, `ws_encode_text`, `ws_decode_frame`), dynamic PNG/QOI image responses
   (`ok_png`, `ok_qoi` via `std/img`), composable middleware (`with_cors`, `with_security_headers`, `with_bearer_auth`,
   `with_bearer_token`, `with_hmac_sha256`), a built-in **Pug** HTML template engine (`pug`, `ok_pug`, `pug_with`,
   `pug_json`, `ok_pug_json`, `pug_file`, `ok_pug_file_with`), single-pass HTML escaping, and a client-side
-  **WebAssembly 2D Canvas / WebSocket bridge** (`#use dom` + `#use "@edvin/web"` + `wasm_script`).
+  **WebAssembly 2D Canvas / WebSocket bridge** (`#use dom` + `#use "@vid/browser"` + `vid::loader_script`).
 - **Sandboxed Static Files**: Static files are resolved relative to opened site directory
   descriptors using `openat2` (`SYS_OPENAT2` 437) with `RESOLVE_BENEATH` and
   `RESOLVE_NO_MAGICLINKS`. Path traversal sequences (`..`), embedded NUL bytes, and escaping
@@ -83,7 +83,7 @@ edva pkg build my_app
 ./my_app/my_app
 ```
 
-For full documentation on extractors, JSON/form bodies, responses, signed/encrypted cookies, middleware, WebSockets, dynamic PNG/QOI images (`std/img`), persistent key-value storage (`std/kv`), Pug/HTML templating, and client-side WebAssembly frontends (`@edvin/web` + `wasm_script`), see the [Web Application Development Guide](WEBAPP_DEVELOPMENT.md) and the runnable [WebSocket Demo (`examples/websocket_demo.dva`)](examples/websocket_demo.dva).
+For full documentation on extractors, JSON/form bodies, responses, signed/encrypted cookies, middleware, WebSockets, dynamic PNG/QOI images (`std/img`), persistent key-value storage (`std/kv`), Pug/HTML templating, and client-side WebAssembly frontends (`@vid/browser` + `vid::loader_script`), see the [Web Application Development Guide](WEBAPP_DEVELOPMENT.md) and the runnable [WebSocket Demo (`examples/websocket_demo.dva`)](examples/websocket_demo.dva).
 
 ## Standalone Server Quickstart
 

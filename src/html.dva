@@ -1,4 +1,4 @@
-// src/html.dva - Safe HTML/HTMX escaping, document shell, and std/dom Wasm loader helpers.
+// src/html.dva - Safe HTML/HTMX escaping and document shell helpers.
 
 #public
 
@@ -31,19 +31,3 @@ page = title, body_html =>
    b += body_html
    b += "</body></html>"
    +b
-
-dom_adapter_url: String => String
-dom_adapter_url = wasm_url =>
-   n = ?wasm_url
-   n > 5 && wasm_url((n - 5)..n) == ".wasm"
-      | wasm_url(0..(n - 5)) + ".dom.js"
-      | wasm_url + ".dom.js"
-
-// Emits a `<script type="module">` tag that loads a WebAssembly module (`wasm_url`)
-// through the compiler-generated `std/dom` adapter (`.dom.js`), alongside optional
-// `@edvin/web` 2D Canvas, `requestAnimationFrame`, and WebSocket imports.
-wasm_script: String => String
-wasm_script = wasm_url =>
-   safe_url = escape(wasm_url)
-   safe_adapter = escape(dom_adapter_url(wasm_url))
-   """<script type="module">import { instantiateDOM } from "${safe_adapter}";(async()=>{const dec=new TextDecoder(),enc=new TextEncoder();let inst,mem,ws=null,lastWsMsg="";const str=(p,l)=>dec.decode(new Uint8Array(mem.buffer,Number(p),Number(l))),cstr=p=>{const u=new Uint8Array(mem.buffer,Number(p));let e=0;while(u[e]!==0)e++;return dec.decode(u.subarray(0,e));},q=(p,l)=>document.querySelector(str(p,l)),ctx2d=(p,l)=>{const c=q(p,l);return c&&c.getContext?c.getContext("2d"):null;},trimArena=()=>{if(!inst||!inst.exports.global_arena)return;const ga=Number(inst.exports.global_arena.value),dv=new DataView(mem.buffer);if(dv.getBigInt64(ga+8,true)===1n&&dv.getBigInt64(ga+16,true)>16777216n)dv.setBigInt64(ga+16,65536n,true);},env={snprintf:(buf,sz,fmtP,vaP)=>{const fmt=cstr(fmtP),dv=new DataView(mem.buffer);let out="";if(fmt.includes("d")||fmt.includes("i")||fmt.includes("u"))out=dv.getBigInt64(Number(vaP),true).toString();else if(fmt.includes("g")||fmt.includes("f")||fmt.includes("e"))out=Number(dv.getFloat64(Number(vaP),true).toPrecision(12)).toString();const b=enc.encode(out),n=Math.min(b.length,Number(sz)-1);new Uint8Array(mem.buffer,Number(buf),n).set(b.subarray(0,n));new Uint8Array(mem.buffer)[Number(buf)+n]=0;return n;},edvin_web_log:(p,l)=>console.log(str(p,l)),edvin_web_canvas_clear:(sp,sl,cp,cl)=>{const c=q(sp,sl),g=ctx2d(sp,sl);if(c&&g){g.fillStyle=str(cp,cl);g.fillRect(0,0,c.width,c.height);}},edvin_web_canvas_rect:(sp,sl,x,y,w,h,cp,cl)=>{const g=ctx2d(sp,sl);if(g){g.fillStyle=str(cp,cl);g.fillRect(x,y,w,h);}},edvin_web_canvas_circle:(sp,sl,x,y,r,cp,cl)=>{const g=ctx2d(sp,sl);if(g){g.fillStyle=str(cp,cl);g.beginPath();g.arc(x,y,r,0,Math.PI*2);g.fill();}},edvin_web_canvas_line:(sp,sl,x1,y1,x2,y2,w,cp,cl)=>{const g=ctx2d(sp,sl);if(g){g.strokeStyle=str(cp,cl);g.lineWidth=w;g.beginPath();g.moveTo(x1,y1);g.lineTo(x2,y2);g.stroke();}},edvin_web_canvas_text:(sp,sl,tp,tl,x,y,fp,fl,cp,cl)=>{const g=ctx2d(sp,sl);if(g){g.font=str(fp,fl);g.fillStyle=str(cp,cl);g.fillText(str(tp,tl),x,y);}},edvin_web_canvas_put_rgba:(sp,sl,rp,w,h)=>{const g=ctx2d(sp,sl);if(g){const W=Number(w),H=Number(h);g.putImageData(new ImageData(new Uint8ClampedArray(mem.buffer,Number(rp),W*H*4),W,H),0,0);}},edvin_web_request_frame:()=>{requestAnimationFrame(t=>{if(inst&&inst.exports.on_frame){inst.exports.on_frame(t);trimArena();}});},edvin_web_now_ms:()=>performance.now(),edvin_web_ws_connect:(up,ul,openId,msgId,closeId)=>{const p=str(up,ul),u=p.startsWith("ws")?p:((location.protocol==="https:"?"wss://":"ws://")+location.host+p);if(ws)ws.close();ws=new WebSocket(u);ws.onopen=()=>{if(openId&&inst&&inst.exports.on_event){inst.exports.on_event(BigInt(openId));trimArena();}};ws.onmessage=e=>{lastWsMsg=typeof e.data==="string"?e.data:"";if(msgId&&inst&&inst.exports.on_event){inst.exports.on_event(BigInt(msgId));trimArena();}};ws.onclose=()=>{if(closeId&&inst&&inst.exports.on_event){inst.exports.on_event(BigInt(closeId));trimArena();}};},edvin_web_ws_send:(mp,ml)=>{if(ws&&ws.readyState===1)ws.send(str(mp,ml));},edvin_web_ws_recv:(outP,maxL)=>{const b=enc.encode(lastWsMsg),n=Math.min(b.length,Number(maxL));new Uint8Array(mem.buffer,Number(outP),n).set(b.subarray(0,n));return BigInt(n);},edvin_web_ws_close:()=>{if(ws){ws.close();ws=null;}}};const {instance}=await instantiateDOM(fetch("${safe_url}",{cache:"no-store"}),{env});inst=instance;mem=inst.exports.memory;if(inst.exports.main)inst.exports.main(0,0);if(inst.exports.init)inst.exports.init(0n);})().catch(e=>console.error("Edvin Wasm load error:",e));</script>"""

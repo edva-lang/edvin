@@ -439,9 +439,6 @@ ok_pug_file_json = path, json_ctx =>
    rendered = pug_file_json(path, json_ctx)--!
    <+ http::ok_html(rendered) ->
 
-wasm_script: String => String
-wasm_script = wasm_url => html::wasm_script(wasm_url)
-
 // --- Server-Sent Events (SSE) Helpers ---
 
 sse_event: String, String => http::SseEvent
