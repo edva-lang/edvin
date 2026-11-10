@@ -39,8 +39,7 @@ is_full = rb => rb.count == rb.cap
 write_byte: RingBuf, Int => <>
 write_byte = rb, byte_val =>
    rb.count !< rb.cap |->
-   raw = &rb.buf
-   @[raw + rb.w_head] = u8(byte_val)
+   %memset(&rb.buf + rb.w_head, u8(byte_val), 1)
    rb.w_head = (rb.w_head + 1) % rb.cap
    rb.count = rb.count + 1
    <+>
@@ -69,16 +68,7 @@ write_bytes = rb, src_addr, n =>
 
 write_str: RingBuf, String => Int
 write_str = rb, s =>
-   slen = ?s
-   space = rb.cap - rb.count
-   to_write = slen < space | slen | space
-   to_write == 0 | --| 0
-   raw = &rb.buf
-   to_write @ i =>
-      @[raw + rb.w_head] = u8(s(i))
-      rb.w_head = (rb.w_head + 1) % rb.cap
-   rb.count = rb.count + to_write
-   to_write
+   write_bytes(rb, &s, ?s)
 
 // Peek byte at logical offset from read head (0 <= offset < count).
 peek: RingBuf, Int => < Int | >
@@ -153,16 +143,16 @@ match_case_insensitive = rb, logical_offset, target =>
          tlen @ i =>
             b = rb.buf(start + i)
             tb = target(i)
-            c1 = b ['A'...'Z'] | b + 32 | b
-            c2 = tb ['A'...'Z'] | tb + 32 | tb
+            c1 = b ['A...'Z] | b + 32 | b
+            c2 = tb ['A...'Z] | tb + 32 | tb
             c1 != c2 | (diff' = <+>; -->)
       |
          tlen @ i =>
             pos = (start + i) % rb.cap
             b = rb.buf(pos)
             tb = target(i)
-            c1 = b ['A'...'Z'] | b + 32 | b
-            c2 = tb ['A'...'Z'] | tb + 32 | tb
+            c1 = b ['A...'Z] | b + 32 | b
+            c2 = tb ['A...'Z] | tb + 32 | tb
             c1 != c2 | (diff' = <+>; -->)
    !diff'
 
@@ -175,7 +165,7 @@ drop_middle = rb, start, end =>
    tail @ i =>
       src = (rb.r_head + end + i) % rb.cap
       dst = (rb.r_head + start + i) % rb.cap
-      @[raw + dst] = u8(rb.buf(src))
+      %memset(raw + dst, u8(rb.buf(src)), 1)
    rb.count = rb.count - (end - start)
    rb.w_head = (rb.r_head + rb.count) % rb.cap
 

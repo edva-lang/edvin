@@ -1,6 +1,6 @@
 #use str
-#use "http"
-#use "handler"
+#use ./http
+#use ./handler
 
 #public
 
@@ -72,7 +72,7 @@ split_path = path =>
 parse_pattern: String => < Segments | String >
 parse_pattern = pattern =>
    plen = ?pattern
-   plen == 0 || pattern(0) != '/'
+   plen == 0 || pattern(0) != '/
       | --| <- "Route pattern must start with '/'" +>
    raw_segs = split_path(pattern)
    num = ?raw_segs
@@ -82,7 +82,7 @@ parse_pattern = pattern =>
       rlen = ?raw
       rlen > 0
          |
-            raw(0) == ':'
+            raw(0) == ':
                |
                   rlen < 2
                      | --| <- "Empty parameter name in pattern: " + pattern +>

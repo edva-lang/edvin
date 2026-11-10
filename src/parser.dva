@@ -3,8 +3,8 @@
 #use const
 #use libc
 #use str
-#use "ring_buf"
-#use "http"
+#use ./ring_buf
+#use ./http
 
 #public
 
@@ -136,7 +136,7 @@ step_req_line = p, rb =>
          sp2' = -1
          llen = ?line_str
          llen @ i =>
-            line_str(i) == ' '
+            line_str(i) == '\s
                |
                   sp1' < 0
                      | sp1' = i
@@ -167,7 +167,7 @@ step_req_line = p, rb =>
          q_pos' = -1
          tlen = ?target_str
          tlen @ i =>
-            target_str(i) == '?' | (q_pos' = i; -->)
+            target_str(i) == '? | (q_pos' = i; -->)
 
          path = q_pos' < 0 | target_str | target_str(0..q_pos')
          query = q_pos' < 0 | "" | target_str((q_pos' + 1)..)
@@ -303,8 +303,8 @@ str_eq_ci = s, target =>
    ?target @ i =>
       c1 = s(i)
       c2 = target(i)
-      b1 = c1 ['A'...'Z'] | c1 + 32 | c1
-      b2 = c2 ['A'...'Z'] | c2 + 32 | c2
+      b1 = c1 ['A...'Z] | c1 + 32 | c1
+      b2 = c2 ['A...'Z] | c2 + 32 | c2
       b1 != b2 | (diff' = <+>; -->)
    !diff'
 
@@ -399,7 +399,7 @@ parse_positive_int = s =>
    slen @ i =>
       c = s(i)
       !str::is_digit(c) | --| <-->
-      digit = c - '0'
+      digit = c - '0
       val' > (const::max_i64 - digit) / 10 | --| <-->
       val' = val' * 10 + digit
    <+ val' +>
@@ -446,7 +446,7 @@ step_chunk_header = p, rb =>
          semi' = -1
          llen = ?line_str
          llen @ i =>
-            line_str(i) == ';' | (semi' = i; -->)
+            line_str(i) == '; | (semi' = i; -->)
 
          hex_str = semi' < 0 | line_str | line_str(0..semi')
          csize_opt = parse_hex_chunk_size(hex_str)
@@ -489,9 +489,9 @@ parse_hex_chunk_size = s =>
       c = s(i)
       !str::is_hex(c) |-->
       d = c
-         ['0'...'9'] c - '0'
-         ['A'...'F'] c - 'A' + 10
-         |           c - 'a' + 10
+         ['0...'9] c - '0
+         ['A...'F] c - 'A + 10
+         |           c - 'a + 10
       val' > (const::max_i64 - d) / 16 | --| <-->
       val' = (val' .<. 4) + d
    <+ val' +>

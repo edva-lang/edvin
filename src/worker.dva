@@ -2,24 +2,24 @@
 
 #use libc
 #use mem
-#use "cabi"
+#use ./cabi
 #use log
 #use str
 #use sys
 #use os
 #use time
 #use uring
-#use "http"
-#use "parser"
-#use "serializer"
-#use "router"
-#use "handler"
-#use "config"
+#use ./http
+#use ./parser
+#use ./serializer
+#use ./router
+#use ./handler
+#use ./config
 #use net
-#use "conn"
-#use "ring_buf"
-#use "ws"
-#use "fs"
+#use ./conn
+#use ./ring_buf
+#use ./ws
+#use ./fs
 
 #public
 
@@ -151,18 +151,14 @@ buffer_ready_completions: Worker => ()
 buffer_ready_completions = w =>
    ring = w.ring
    0.. @
-      head = Int(@[ring.cq_ptr + ring.cq_head_off u32])
-      tail = Int(@[ring.cq_ptr + ring.cq_tail_off u32])
-      head == tail | -->
       w.cqe_tail - w.cqe_head !< cqe_capacity! | -->
-      mask = Int(@[ring.cq_ptr + ring.cq_mask_off u32])
-      idx = head .&. mask
-      cqe_ptr = ring.cq_ptr + ring.cq_cqes_off + idx * 16
-      slot = w.cqe_buf(w.cqe_tail % cqe_capacity!)!!
-      slot.ud = @[cqe_ptr + 0 Int]
-      slot.res = Int(@[cqe_ptr + 8 i32])
-      @[ring.cq_ptr + ring.cq_head_off] = u32(head + 1)
-      w.cqe_tail = w.cqe_tail + 1
+      uring::peek_cqe(ring)
+         | cqe =>
+            slot = w.cqe_buf(w.cqe_tail % cqe_capacity!)!!
+            slot.ud = cqe.user_data
+            slot.res = cqe.res
+            w.cqe_tail = w.cqe_tail + 1
+         | -->
 
 // Moves completions that the kernel parked in overflow back into the CQ ring.
 // Deliberately does not reap: reaping dispatches handlers that may submit again.
@@ -195,7 +191,7 @@ submit_checked = w, wait_nr =>
 submit_retry: Worker, Int, Int => Int
 submit_retry = w, wait_nr, budget =>
    result = uring::submit_and_wait(w.ring, wait_nr)
-   err = @[libc::__errno_location! i32]
+   err = libc::errno!
    result !< 0 | result | submit_after_error(w, wait_nr, budget, err)
 
 submit_after_error: Worker, Int, Int, Int => Int
@@ -290,7 +286,7 @@ find_site = w, c, head =>
    colon' = -1
    hlen = ?host_val
    hlen @ i =>
-      host_val(i) == ':' | (colon' = i; -->)
+      host_val(i) == ': | (colon' = i; -->)
    bare_host = colon' < 0 | host_val | host_val(0..colon')
 
    match_site' = w.config.sites(0)!!
@@ -624,7 +620,7 @@ transmit_file_chunk = w, c =>
                   err' = <+>
                   -->
                |
-                  err_no = @[libc::__errno_location! i32]
+                  err_no = libc::errno!
                   err_no == EINTR
                      | --^
                      |
@@ -795,17 +791,11 @@ worker_drain = w =>
    // buffer more during a pass; the next pass dispatches those before newer entries.
    0.. @
       reaped' = reaped' + dispatch_buffered(w)
-      head = Int(@[ring.cq_ptr + ring.cq_head_off u32])
-      tail = Int(@[ring.cq_ptr + ring.cq_tail_off u32])
-      head == tail | -->
-      mask = Int(@[ring.cq_ptr + ring.cq_mask_off u32])
-      idx = head .&. mask
-      cqe_ptr = ring.cq_ptr + ring.cq_cqes_off + idx * 16
-      ud = @[cqe_ptr + 0 Int]
-      res = Int(@[cqe_ptr + 8 i32])
-      @[ring.cq_ptr + ring.cq_head_off] = u32(head + 1)
-      handle_cqe(w, ud, res)
-      reaped' = reaped' + 1
+      uring::peek_cqe(ring)
+         | cqe =>
+            handle_cqe(w, cqe.user_data, cqe.res)
+            reaped' = reaped' + 1
+         | -->
    reaped' + dispatch_buffered(w)
 
 // Dispatches buffered completions in order until none remain. Returns the count.
@@ -831,9 +821,7 @@ worker_step = w, wait_nr =>
    reap_jobs(w)
    cqes' = worker_drain(w)
    submit_accept(w)
-   head = Int(@[w.ring.sq_ptr + w.ring.sq_head_off u32])
-   tail = Int(@[w.ring.sq_ptr + w.ring.sq_tail_off u32])
-   to_submit = tail - head
+   to_submit = w.ring.sq_entries - uring::sq_space(w.ring)
    wait_nr > 0 && cqes' < wait_nr
       |
          needed = wait_nr - cqes'
@@ -882,7 +870,7 @@ reap_jobs = w =>
       jpid > 0
          |
             rc = cabi::c_int(libc::waitpid(jpid, sys::addr_null, 1))
-            rc == jpid || rc < 0 && @[libc::__errno_location! i32] != EINTR
+            rc == jpid || rc < 0 && libc::errno! != EINTR
                |
                   ?w.conns.conns @ j =>
                      c = w.conns.conns(j)!!

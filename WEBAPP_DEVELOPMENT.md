@@ -228,58 +228,33 @@ get(a, "/users/:id") $
 
 ---
 
-## 7. Pug Templating & Safe HTML Rendering
+## 7. Safe HTML Rendering & `.vid` Templating (`@vid/web`)
 
-The renderer is the framework-independent [`std/pug`](../../edva/std/pug/README.md)
-module. It renders strings and JSON contexts without file-system or HTTP dependencies.
-Edvin’s facade adds response helpers and file loading, and maps renderer `PugError`
-values to its `HttpError` type.
+Edvin provides built-in zero-dependency HTML escaping and document helpers (`escape_html`, `html_page`, `ok_html`, `ok_html_file`). For indentation-driven `.vid` templates and reactive MVU view codegen, import [`@vid/web`](../vid/README.md) (`#use @vid/web`) or precompile `views/*.vid` to `.dva` modules using the `vid` CLI.
 
-### Pug Template Functions
+### Edvin HTML Helpers & `@vid/web` Functions
 
 | Function | Signature | Description |
 | :--- | :--- | :--- |
-| `pug` | `String => String` | Renders a Pug template string into HTML. |
-| `ok_pug` | `String => Response` | Renders a Pug template and returns `200 OK` (`text/html; charset=utf-8`). |
-| `pug_with` | `#! T: Type, String, T => String` | Renders a Pug template with any Edva record or `json::Value` context (`#{var}`, `if`, `each`). |
-| `ok_pug_with` | `#! T: Type, String, T => Response` | Renders a Pug template with any Edva record or `json::Value` context and returns `200 OK` HTML. |
-| `pug_json` | `String, String => < String | HttpError >` | Parses a JSON context string and renders a Pug template (`500` on invalid JSON). |
-| `ok_pug_json` | `String, String => < Response | HttpError >` | Parses a JSON context string and returns a `200 OK` HTML response. |
-| `pug_file` | `String => < String | HttpError >` | Reads a `.pug` template file from disk and renders it to HTML. |
-| `ok_pug_file` | `String => < Response | HttpError >` | Reads a `.pug` template file from disk and returns `200 OK` HTML. |
-| `pug_file_with` | `#! T: Type, String, T => < String | HttpError >` | Reads a `.pug` file and renders it with a typed Edva record or `json::Value` context. |
-| `ok_pug_file_with` | `#! T: Type, String, T => < Response | HttpError >` | Reads a `.pug` file and returns `200 OK` HTML with a typed context. |
-| `pug_file_json` | `String, String => < String | HttpError >` | Reads a `.pug` file and renders it with a JSON string context. |
-| `ok_pug_file_json` | `String, String => < Response | HttpError >` | Reads a `.pug` file with a JSON string context and returns `200 OK` HTML. |
 | `escape_html` | `String => String` | Single-pass `Builder` entity escaping for `&`, `<`, `>`, `"`, and `'`. |
 | `html_page` | `String, String => String` | Wraps an escaped page `<title>` and an HTML body fragment in an HTML5 document shell. |
+| `html_file` | `String => < String | HttpError >` | Reads an HTML file from disk (`500` on I/O error). |
+| `ok_html_file` | `String => < Response | HttpError >` | Reads an HTML file from disk and returns `200 OK` HTML. |
+| `web::render` | `String => String` | (`@vid/web`) Renders an inline `.vid` template string into HTML. |
+| `web::render_with` | `#! T: Type, String, T => String` | (`@vid/web`) Renders a `.vid` template with any Edva record or `json::Value` context. |
+| `web::render_json` | `String, String => < String | WebError >` | (`@vid/web`) Parses a JSON context string and renders a `.vid` template. |
+| `web::compile` | `String => String` | (`@vid/web`) Compiles a `.vid` template into an Edva (`.dva`) module (`render`, `bind`, `events`). |
 
-### Supported Pug Syntax
-- **Doctype**: `doctype html` $\rightarrow$ `<!DOCTYPE html>`
-- **Tags & Shorthands**: Standard tags (`html`, `head`, `body`, `main`, `h1`, `p`, `ul`, `li`), implicit `div` (`#app`, `.card`), and chained `#id.class1.class2` selectors.
-- **Attributes**: `a(href="/docs", target="_blank")` and boolean attributes `input(type="checkbox", checked, disabled)`. `class="..."` attributes merge automatically with `.class` shorthands.
-- **Void & Self-Closing Elements**: Standard HTML5 void tags (`meta`, `img`, `input`, `br`, `hr`, `link`, etc.) and explicit `/` self-closing tags omit closing tags automatically.
-- **Buffered Escaped (`=`) & Unescaped (`!=`) Content**:
-  - `h1= Hello, ${raw_name}!` automatically HTML-escapes the buffered text after `=`.
-  - `div!= trusted_html` emits raw unescaped HTML.
-- **Inline Tag Chaining (`:`)**: `li: a(href="/") Home` $\rightarrow$ `<li><a href="/">Home</a></li>`.
-- **Piped Text (`|`) & Raw Text Blocks (`.`)**:
-  - `| Plain text line` appends text inside the parent block.
-  - `script.` or `style.` or `p.` treats the entire indented block as raw text while preserving relative indentation.
-- **Comments**: `//- unbuffered comment` (omitted from output) and `// buffered comment` (`<!-- buffered comment-->`).
-- **Context Interpolation & Control Flow** (with `pug_with` / `pug_json` / `ok_pug_json`):
-  - `#{user.name}` (HTML-escaped interpolation) and `!{user.bio_html}` (unescaped interpolation) with dotted path lookup.
-  - `if cond`, `unless cond`, `else if cond`, `else` (supports `!cond` negation and JSON truthiness).
-  - `each item in list` and `each item, idx in list` array iteration.
-
-### Example 1: Inline Pug with Native Edva String Interpolation (`ok_pug`)
-Use `=` on tags containing untrusted `${...}` values so Pug automatically HTML-escapes the output, and frame the template with `"""` so attributes don't need quote escaping:
+### Example: Inline `.vid` Template with `@vid/web`
 
 ```dva
+#use @vid/web
+#use(import) @edvin
+
 home_handler: RequestContext => < Response | HttpError >
 home_handler = ctx =>
    raw_name = query_opt(ctx, "name") |_| "World"
-   <+ ok_pug("""
+   <+ ok_html(web::render("""
       doctype html
       html(lang="en")
          head
@@ -288,47 +263,20 @@ home_handler = ctx =>
          body
             main#app.container
                h1= Hello, ${raw_name}!
-               p Powered by Edvin
-      """) ->
-```
-
-### Example 2: Context-Driven Pug with Loops & Conditionals (`ok_pug_json`)
-```dva
-profile_handler: RequestContext => < Response | HttpError >
-profile_handler = ctx =>
-   tpl = """
-      doctype html
-      html
-         body
-            section.profile
-               h1 #{user.name}
-               if user.admin
-                  span.badge Admin
-               else
-                  span.badge Member
-               ul.skills
-                  each skill, idx in skills
-                     li(data-idx=idx) #{idx}: #{skill}
-      """
-   data = """
-      {
-         "user": { "name": "Ada <Lovelace>", "admin": true },
-         "skills": ["Edva", "io_uring"]
-      }
-      """
-   ok_pug_json(tpl, data)
+               p Powered by Edvin + @vid/web
+      """)) ->
 ```
 
 ---
 
-## 8. Client-Side WebAssembly Frontend (`#use dom`, `#use "@vid/browser"` & `vid::loader_script`)
+## 8. Client-Side WebAssembly Frontend (`#use dom`, `#use @vid/browser` & `vid::loader_script`)
 
 Browser-targeted Edva applications use the standard library `std/dom` toolkit (`#use dom`) for typed DOM element handles, property reads/writes, batched mutations (`dom::Batch`), events (`dom::on`), storage, URL state, clipboard, and downloads. When a Wasm target imports `std/dom`, the compiler automatically emits a companion `<name>.dom.js` adapter (`instantiateDOM`).
 
 Edvin complements `std/dom` with `@vid/browser` (for 2D `<canvas>`, `requestAnimationFrame`, and browser `WebSocket` helpers) and the server-side `vid::loader_script` helper that loads `client.dom.js` + `client.wasm`.
 
 ### How It Works
-1. **Write client code in Edva** (e.g. `src/client.dva`) importing `#use dom` (and optionally `#use(import) "@vid/browser"` for 2D Canvas or WebSockets).
+1. **Write client code in Edva** (e.g. `src/client.dva`) importing `#use dom` (and optionally `#use(import) @vid/browser` for 2D Canvas or WebSockets).
 2. **Compile to WebAssembly** using `edva -target wasm32-unknown-unknown`:
    ```bash
    mkdir -p public
@@ -337,7 +285,7 @@ Edvin complements `std/dom` with `@vid/browser` (for 2D `<canvas>`, `requestAnim
    The compiler produces both `public/client.wasm` and `public/client.dom.js`.
 3. **Serve & mount from Edvin** (`src/main.dva`):
    - Call `static_dir(a, "./public")` so Edvin serves `/client.wasm` and `/client.dom.js`.
-   - Embed `div!= ${vid::loader_script("/client.wasm")}` in your Pug template (or append `vid::loader_script("/client.wasm")` to your HTML string).
+   - Embed `div!= ${vid::loader_script("/client.wasm")}` in your `.vid` template (or append `vid::loader_script("/client.wasm")` to your HTML string).
    - On page load, `vid::loader_script` imports `instantiateDOM` from `/client.dom.js`, instantiates `/client.wasm` with the `std/dom` bridge and `@vid/browser` Canvas/WebSocket extensions, and runs `main`.
 
 ### Server-Side Loader Helper (`@edvin`)
@@ -346,7 +294,7 @@ Edvin complements `std/dom` with `@vid/browser` (for 2D `<canvas>`, `requestAnim
 | :--- | :--- | :--- |
 | `vid::loader_script` | `String => String` | Returns a `<script type="module">` tag that loads `wasm_url` through its compiler-generated `.dom.js` (`std/dom`) adapter and wires `@vid/browser` Canvas/WebSocket helpers. |
 
-### Client-Side Canvas, Frame & WebSocket API (`#use(import) "@vid/browser"`)
+### Client-Side Canvas, Frame & WebSocket API (`#use(import) @vid/browser`)
 
 *(For DOM elements, text/value/attribute/style/class operations, `dom::Batch`, events, `localStorage`, and URL parameters, use `std/dom` (`#use dom`). For math intrinsics, use `%sin`, `%cos`, `%sqrt`, `%log2`, `%pow`, `%round`.)*
 
@@ -377,7 +325,7 @@ Edvin complements `std/dom` with `@vid/browser` (for 2D `<canvas>`, `requestAnim
 #### 1. Client WebAssembly Module (`src/client.dva`)
 ```dva
 #use dom
-#use(import) "@vid/browser"
+#use(import) @vid/browser
 
 ::count = 3
 ::speed = 1.0
@@ -461,12 +409,13 @@ init_app!
 
 #### 2. Server Entry (`src/main.dva`)
 ```dva
+#use @vid/web
 #use(import) @edvin
 
 home_handler: RequestContext => < Response | HttpError >
 home_handler = ctx =>
    raw_name = query_opt(ctx, "name") |_| "World"
-   <+ ok_pug("""
+   <+ ok_html(web::render("""
       doctype html
       html(lang="en")
          head
@@ -483,6 +432,7 @@ home_handler = ctx =>
                   span#wasm-count.badge 3
                   button#btn-inc +1
                   button#btn-reset Reset
+      """)) ->
                p#wasm-status.muted Active particles: 3 | Speed: 1x
                canvas#wasm-canvas(width="420", height="220")
             div!= ${vid::loader_script("/client.wasm")}

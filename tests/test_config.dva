@@ -2,10 +2,10 @@
 
 #use log
 #use test
-#use "../src/http"
-#use "../src/router"
-#use "../src/handler"
-#use "../src/config"
+#use ../src/http
+#use ../src/router
+#use ../src/handler
+#use ../src/config
 
 assert: <>, String => ()
 assert = cond, msg =>

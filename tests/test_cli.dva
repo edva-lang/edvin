@@ -5,13 +5,13 @@
 #use log
 #use str
 #use test
-#use "../src/edvin"
-#use "../src/http"
-#use "../src/router"
-#use "../src/handler"
-#use "../src/config"
+#use ../src/edvin
+#use ../src/http
+#use ../src/router
+#use ../src/handler
+#use ../src/config
 #use net
-#use "../src/server"
+#use ../src/server
 
 assert: <>, String => ()
 assert = cond, msg =>

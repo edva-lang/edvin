@@ -2,13 +2,13 @@
 
 #use const
 #use libc
-#use "cabi"
+#use ./cabi
 #use str
 #use ccl
 #use log
-#use "http"
-#use "router"
-#use "handler"
+#use ./http
+#use ./router
+#use ./handler
 
 #public
 
@@ -126,7 +126,7 @@ parse_pos_int = s =>
    slen @ i =>
       c = s(i)
       !str::is_digit(c) | --| <-->
-      digit = c - '0'
+      digit = c - '0
       val' > (const::max_i64 - digit) / 10 | --| <-->
       val' = val' * 10 + digit
    <+ val' +>

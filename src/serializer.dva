@@ -1,7 +1,7 @@
 // src/serializer.dva - Serializes HTTP/1.1 responses with automatic framing.
 
 #use str
-#use "http"
+#use ./http
 
 #public
 
@@ -18,8 +18,8 @@ str_eq_ci = s, target =>
    ?target @ i =>
       c1 = s(i)
       c2 = target(i)
-      b1 = c1 ['A'...'Z'] | c1 + 32 | c1
-      b2 = c2 ['A'...'Z'] | c2 + 32 | c2
+      b1 = c1 ['A...'Z] | c1 + 32 | c1
+      b2 = c2 ['A...'Z] | c2 + 32 | c2
       b1 != b2 | (diff' = <+>; -->)
    !diff'
 
@@ -58,7 +58,7 @@ serialize_into = res, head_opt, out =>
       has_server' = has_server' || str_eq_ci(h.name, "server")
       has_conn' = has_conn' || str_eq_ci(h.name, "connection")
 
-   !has_server' | out += "Server: Edvin/0.1.0\r\n"
+   !has_server' | out += "Server: Edvin/0.2.0\r\n"
 
    !has_conn'
       |

@@ -8,13 +8,13 @@
 #use sys
 #use test
 #use uring
-#use "../src/http"
-#use "../src/router"
-#use "../src/handler"
-#use "../src/config"
+#use ../src/http
+#use ../src/router
+#use ../src/handler
+#use ../src/config
 #use net
-#use "../src/conn"
-#use "../src/worker"
+#use ../src/conn
+#use ../src/worker
 
 #foreign "c"
    sleep : (seconds: Int) => Int
@@ -145,9 +145,7 @@ main = !=>
          assert(uring::prep_nop(w.ring, id), "overflow NOP queued")
       submitted = uring::submit(w.ring)
       assert(submitted !< 0, "overflow batch submitted")
-   cq_head = Int(@[w.ring.cq_ptr + w.ring.cq_head_off u32])
-   cq_tail = Int(@[w.ring.cq_ptr + w.ring.cq_tail_off u32])
-   assert(cq_tail - cq_head == w.ring.cq_entries, "real completion ring is full")
+   assert(uring::cq_ready(w.ring) == w.ring.cq_entries, "real completion ring is full")
    // Exercise the same recovery entry point used after EBUSY, with real CQEs.
    assert(worker::submit_after_error(w, 0, 8, worker::EBUSY) !< 0, "busy recovery succeeds")
    assert(w.cqe_tail > w.cqe_head, "busy recovery buffered real completions")
@@ -157,13 +155,14 @@ main = !=>
       w.cqe_tail - w.cqe_head == overflow_nops | -->
       worker::pause_briefly!
    assert(w.cqe_tail - w.cqe_head == overflow_nops, "all overflow completions recovered")
-   seen = {overflow_nops}
+   seen = u8{}
+   overflow_nops @ i => seen += 0u8
    overflow_nops @ i =>
       slot = w.cqe_buf((w.cqe_head + i) % worker::cqe_capacity!)!!
       id = slot.ud
       assert(0 < id !> overflow_nops, "completion ID in range")
-      assert(@[&seen + id - 1 u8] == 0u8, "completion ID occurs once")
-      @[&seen + id - 1] = 1u8
+      assert(seen(id - 1)!! == 0u8, "completion ID occurs once")
+      seen(id - 1) = 1u8
       assert(slot.res == 0, "buffered NOP result preserved")
    assert(worker::worker_drain(w) == overflow_nops, "buffered completions dispatched once")
    assert(worker::worker_drain(w) == 0, "no duplicate completions remain")
@@ -190,7 +189,7 @@ main = !=>
    // Client reads response
    res1 = client_read_str(cfd)
    assert(str_starts_with(res1, "HTTP/1.1 200 OK\r\n"), "200 OK response")
-   assert(str_contains(res1, "Server: Edvin/0.1.0\r\n"), "Server header present")
+   assert(str_contains(res1, "Server: Edvin/0.2.0\r\n"), "Server header present")
    assert(str_contains(res1, "Content-Length: 13\r\n"), "Content-Length header present")
    assert(str_ends_with(res1, "\r\n\r\nHello, world!"), "Response body matches")
 
@@ -237,7 +236,7 @@ main = !=>
 
    // Large decoded bodies and IPC responses cross both ring and builder limits.
    large_builder = {200000}
-   200000 @ large_builder += 'a'
+   200000 @ large_builder += 'a
    large = +large_builder
    client_send_str(cfd, "POST /submit HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n" + large)
    reply = {201024}

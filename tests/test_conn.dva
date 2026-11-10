@@ -3,10 +3,10 @@
 #use io
 #use sys
 #use test
-#use "../src/ring_buf"
-#use "../src/http"
-#use "../src/parser"
-#use "../src/conn"
+#use ../src/ring_buf
+#use ../src/http
+#use ../src/parser
+#use ../src/conn
 
 assert: <>, String => ()
 assert = condition, message =>

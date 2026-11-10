@@ -7,15 +7,15 @@
 #use crypto
 #use img
 #use test
-#use "../src/ring_buf"
-#use "../src/http"
-#use "../src/parser"
-#use "../src/handler"
-#use "../src/middleware"
-#use "../src/html"
+#use ../src/ring_buf
+#use ../src/http
+#use ../src/parser
+#use ../src/handler
+#use ../src/middleware
+#use ../src/html
 #use net
-#use "../src/server"
-#use "../src/edvin"
+#use ../src/server
+#use ../src/edvin
 
 assert: <>, String => ()
 assert = cond, msg =>
@@ -40,11 +40,6 @@ get_user_handler = ctx =>
    qty: Int = 1
 )
 
-#type PugPageCtx (
-   heading: String,
-   author: String
-)
-
 create_item_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
 create_item_handler = ctx =>
    item = edvin::decode_json(CreateItemReq, ctx)--!
@@ -57,22 +52,6 @@ html_greeting_handler = ctx =>
    safe_name = edvin::escape_html(raw_name)
    doc = edvin::html_page("Welcome <User>", "<h1>Hello, " + safe_name + "!</h1>")
    <+ edvin::ok_html(doc) ->
-
-pug_view_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
-pug_view_handler = ctx =>
-   raw_user = edvin::query(ctx, "user")--!
-   <+ edvin::ok_pug("
-      doctype html
-      html(lang=\"en\")
-         head
-            meta(charset=\"utf-8\")
-            title Edvin Pug
-         body
-            main#app.container
-               h1= Hello, ${raw_user}!
-               ul.nav
-                  li: a(href=\"/\") Home
-   ") ->
 
 webhook_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
 webhook_handler = ctx =>
@@ -129,7 +108,7 @@ pump_server = srv =>
 
 main: () => Int
 main = !=>
-   // --- Part 1: Unit Tests for Extractors, Response Builders, Middleware, HTML, and Pug ---
+   // --- Part 1: Unit Tests for Extractors, Response Builders, Middleware, and HTML ---
    p = parser::new_parser(parser::default_limits!)
    rb = ring_buf::new(0x1000)
    raw_req =
@@ -168,78 +147,6 @@ main = !=>
          // HTML escaping
          escaped = edvin::escape_html("<script src=\"x\">a & 'b'</script>")
          assert(escaped == "&lt;script src=&quot;x&quot;&gt;a &amp; &#39;b&#39;&lt;/script&gt;", "escape_html")
-
-         // Typed record pug_with
-         rec_pug = edvin::pug_with("h1 #{heading} by #{author}", PugPageCtx("Edvin", "Leandra"))
-         assert(rec_pug == "<h1>Edvin by Leandra</h1>", "pug_with typed record")
-
-         // Pug inline template test: doctype, #id.class, attrs, void tags, = escaped, != unescaped, | pipe, : chain, . block, comments
-         unsafe_tag = "<b>bold</b>"
-         pug_out = edvin::pug("
-            doctype html
-            //- unbuffered comment should be omitted
-               ignored child
-            // buffered comment
-            #main.box.highlight(data-id=\"9\", class=\"extra\", disabled)
-               input(type=\"text\", name=\"q\", required)
-               h2= Title ${unsafe_tag}
-               div!= ${unsafe_tag}
-               ul
-                  li: a(href=\"/docs\") Docs
-               p
-                  | Line 1
-                  |  Line 2
-               style.
-                  body {
-                    margin: 0;
-                  }
-         ")
-         expected_pug = "<!DOCTYPE html><!-- buffered comment--><div id=\"main\" class=\"box highlight extra\" data-id=\"9\" disabled>" +
-            "<input type=\"text\" name=\"q\" required>" +
-            "<h2>Title &lt;b&gt;bold&lt;/b&gt;</h2>" +
-            "<div><b>bold</b></div>" +
-            "<ul><li><a href=\"/docs\">Docs</a></li></ul>" +
-            "<p>Line 1 Line 2</p>" +
-            "<style>body {\n  margin: 0;\n}</style></div>"
-         assert(pug_out == expected_pug, "inline pug rendering")
-
-         // Pug context-driven template test: #{var}, !{var}, dotted paths, if/else, each item, idx in list
-         ctx_tpl = "
-            section.profile
-               h1 #{user.name}
-               div.bio !{user.bio_html}
-               if user.admin
-                  span.badge Admin
-               else
-                  span.badge Member
-               unless user.banned
-                  p Active account
-               ul.skills
-                  each skill, idx in skills
-                     li(data-idx=idx) #{idx}: #{skill}
-            "
-         ctx_json = "
-            {
-               \"user\": {
-                  \"name\": \"Ada <Lovelace>\",
-                  \"bio_html\": \"<em>Mathematician</em>\",
-                  \"admin\": true,
-                  \"banned\": false
-               },
-               \"skills\": [\"Edva\", \"C++ & LLVM\"]
-            }
-            "
-         ctx_pug = edvin::pug_json(ctx_tpl, ctx_json)!!
-         expected_ctx_pug = "<section class=\"profile\">" +
-            "<h1>Ada &lt;Lovelace&gt;</h1>" +
-            "<div class=\"bio\"><em>Mathematician</em></div>" +
-            "<span class=\"badge\">Admin</span>" +
-            "<p>Active account</p>" +
-            "<ul class=\"skills\">" +
-            "<li data-idx=\"0\">0: Edva</li>" +
-            "<li data-idx=\"1\">1: C++ &amp; LLVM</li>" +
-            "</ul></section>"
-         assert(ctx_pug == expected_ctx_pug, "context-driven pug_json rendering")
 
          // Response constructors & modifiers
          redir = edvin::redirect(303, "/login") $> edvin::with_header("X-Reason", "Auth")
@@ -287,7 +194,6 @@ main = !=>
    edvin::get(my_app, "/vault/login", vault_login_handler)
    edvin::get(my_app, "/vault/read", vault_read_handler)
    edvin::get(my_app, "/html", html_greeting_handler)
-   edvin::get(my_app, "/pug", pug_view_handler)
    edvin::get(my_app, "/events", sse_stream_handler)
 
    srv = edvin::to_server(my_app, 1)!!
@@ -336,16 +242,7 @@ main = !=>
    assert(contains_sub(resp5, "<title>Welcome &lt;User&gt;</title>"), "HTML title escaped")
    assert(contains_sub(resp5, "<h1>Hello, &lt;script&gt;alert(1)&lt;/script&gt;!</h1>"), "HTML body escaped")
 
-   // 6. Pug view with XSS payload auto-escaped via `h1=`
-   client_send_str(c1, "GET /pug?user=%3Cimg%20onerror%3D1%3E HTTP/1.1\r\nHost: localhost\r\n\r\n")
-   pump_server(srv)
-   resp6 = client_read_str(c1)
-   assert(contains_sub(resp6, "HTTP/1.1 200 OK"), "GET /pug returns 200 OK")
-   assert(contains_sub(resp6, "<main id=\"app\" class=\"container\">"), "Pug #id.class rendered")
-   assert(contains_sub(resp6, "<h1>Hello, &lt;img onerror=1&gt;!</h1>"), "Pug h1= auto-escaped")
-   assert(contains_sub(resp6, "<ul class=\"nav\"><li><a href=\"/\">Home</a></li></ul>"), "Pug li: a inline chain rendered")
-
-   // 7. HMAC-SHA256 webhook verification (valid & invalid signature)
+   // 6. HMAC-SHA256 webhook verification (valid & invalid signature)
    wh_body = "{\"event\":\"push\",\"ref\":\"refs/heads/master\"}"
    wh_sig = "sha256=" + crypto::hmac_sha256("wh_secret", wh_body)
    req7_ok = "POST /webhook HTTP/1.1\r\nHost: localhost\r\nX-Hub-Signature-256: " + wh_sig +

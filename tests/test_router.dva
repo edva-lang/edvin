@@ -1,9 +1,9 @@
 // tests/test_router.dva - Unit tests for router, pattern parsing, matching, and ambiguity checks.
 
 #use test
-#use "../src/ring_buf"
-#use "../src/http"
-#use "../src/router"
+#use ../src/ring_buf
+#use ../src/http
+#use ../src/router
 
 assert: <>, String => ()
 assert = cond, msg =>

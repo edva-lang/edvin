@@ -5,9 +5,9 @@
 #use io
 #use str
 #use test
-#use "../src/ring_buf"
-#use "../src/http"
-#use "../src/parser"
+#use ../src/ring_buf
+#use ../src/http
+#use ../src/parser
 
 assert: <>, String => ()
 assert = cond, msg =>

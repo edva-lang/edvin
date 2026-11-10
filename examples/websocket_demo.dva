@@ -14,8 +14,8 @@
 #use libc
 #use kv
 #use img
-#use "../src/server"
-#use "../src/edvin"
+#use ../src/server
+#use ../src/edvin
 
 ::msg_count = 0
 db_path = "/tmp/edvin_ws_demo.kv"
@@ -35,28 +35,26 @@ badge_handler = ctx =>
 // Serves a browser UI with a live WebSocket client at GET /.
 home_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
 home_handler = ctx =>
-   <+ edvin::ok_pug("""
-      doctype html
-      html(lang="en")
-         head
-            meta(charset="utf-8")
-            title Edvin WebSocket Demo
-         body
-            main#app
-               h1 Edvin Real-Time WebSocket Demo
-               img(src="/badge.png", alt="status badge")
-               div
-                  input#msg(type="text", value="Hello from browser!")
-                  button#send(onclick="ws.send(document.getElementById('msg').value)") Send
-                  button#inc(onclick="ws.send('inc')") Increment Counter
-               pre#log Connecting...
-               script.
-                  const log = document.getElementById('log');
-                  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
-                  ws.onopen = () => { log.textContent = 'Connected to /ws\n'; ws.send('status'); };
-                  ws.onmessage = (e) => { log.textContent += '<- ' + e.data + '\n'; };
-                  ws.onclose = () => { log.textContent += '[closed]\n'; };
-      """) ->
+   body = """
+      <main id="app">
+        <h1>Edvin Real-Time WebSocket Demo</h1>
+        <img src="/badge.png" alt="status badge">
+        <div>
+          <input id="msg" type="text" value="Hello from browser!">
+          <button id="send" onclick="ws.send(document.getElementById('msg').value)">Send</button>
+          <button id="inc" onclick="ws.send('inc')">Increment Counter</button>
+        </div>
+        <pre id="log">Connecting...</pre>
+        <script>
+          const log = document.getElementById('log');
+          const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+          ws.onopen = () => { log.textContent = 'Connected to /ws\n'; ws.send('status'); };
+          ws.onmessage = (e) => { log.textContent += '<- ' + e.data + '\n'; };
+          ws.onclose = () => { log.textContent += '[closed]\n'; };
+        </script>
+      </main>
+      """
+   <+ edvin::ok_html(edvin::html_page("Edvin WebSocket Demo", body)) ->
 
 bump_counter: () => Int
 bump_counter = !=>
@@ -120,7 +118,7 @@ main = !=>
    opts = cli::Opts(
       cli::opt("s:serve", <->, "Run continuously on http://127.0.0.1:8080")
    )
-   p = cli::parse(opts, "Edvin RFC 6455 WebSocket + std/kv + std/img demo", "0.1.0")
+   p = cli::parse(opts, "Edvin RFC 6455 WebSocket + std/kv + std/img demo", "0.2.0")
    cli::flag(p, "serve")
       |
          a = edvin::app("127.0.0.1", 8080)

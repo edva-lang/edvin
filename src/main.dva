@@ -1,17 +1,17 @@
 // src/main.dva - Standalone CLI executable for Edvin HTTP/1.1 web server.
 
 #use libc
-#use "cabi"
+#use ./cabi
 #use cli
 #use io
 #use log
 #use str
-#use "edvin"
-#use "http"
-#use "router"
-#use "handler"
-#use "config"
-#use "process_workers"
+#use ./edvin
+#use ./http
+#use ./router
+#use ./handler
+#use ./config
+#use ./process_workers
 
 greeting_handler: handler::RequestContext => handler::FastOutcome
 greeting_handler = ctx =>

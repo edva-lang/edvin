@@ -6,9 +6,9 @@
 #use os
 #use time
 #use mem
-#use "ring_buf"
-#use "parser"
-#use "http"
+#use ./ring_buf
+#use ./parser
+#use ./http
 
 #public
 

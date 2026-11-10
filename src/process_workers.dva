@@ -1,16 +1,16 @@
 // Standalone process supervisor. Each child owns one independent server/ring.
 #use libc
-#use "cabi"
+#use ./cabi
 #use log
 #use str
 #use sys
-#use "config"
-#use "handler"
+#use ./config
+#use ./handler
 #use net
 #use os
-#use "server"
-#use "worker"
-#use "conn"
+#use ./server
+#use ./worker
+#use ./conn
 
 stopping: <>
 stopping = <->
@@ -21,18 +21,29 @@ stop_signal = sig => stopping ::= <+>
 child_signal: Int => ()
 child_signal = sig => unused = sig
 
+#type ClosurePair #packed (
+   fn_ptr:  Addr,
+   env_ptr: Addr
+)
+
+fn_code_ptr: (Int => ()) => Addr
+fn_code_ptr = f =>
+   pair = ClosurePair(sys::addr_null, sys::addr_null)
+   libc::memcpy(&pair, &f, #size ClosurePair)
+   pair.fn_ptr
+
 install_signals: () => ()
 install_signals = !=>
    libc::signal(13, Addr(1))
-   stop_ptr = @[&stop_signal Addr]
+   stop_ptr = fn_code_ptr(stop_signal)
    libc::signal(2, stop_ptr)
    libc::signal(15, stop_ptr)
-   child_ptr = @[&child_signal Addr]
+   child_ptr = fn_code_ptr(child_signal)
    libc::signal(17, child_ptr)
 
 announce: config::Config, Int => ()
 announce = cfg, count =>
-   log::info $ "edvin 0.1.0 listening on http://" +
+   log::info $ "edvin 0.2.0 listening on http://" +
       cfg.listen.address + ":" + str::from_int(cfg.listen.port) +
       " (" + str::from_int(count) + " worker process" + (count == 1 | "" | "es") + ")"
 
@@ -72,7 +83,7 @@ reap_children = children =>
                   exited' = <+>
             rc < 0
                |
-                  err = @[libc::__errno_location! i32]
+                  err = libc::errno!
                   err != 4
                      |
                         // ECHILD means it has already been reaped; other errors
@@ -105,7 +116,7 @@ stop_children = children =>
             // After SIGKILL, reap without leaving zombies in a live supervisor.
             0.. @
                rc = cabi::c_int(libc::waitpid(child.pid, sys::addr_null, 0))
-               rc == child.pid || rc < 0 && @[libc::__errno_location! i32] != 4 | -->
+               rc == child.pid || rc < 0 && libc::errno! != 4 | -->
             child.pid = 0
 
 close_roots: config::Config => ()
@@ -134,7 +145,7 @@ await_ready = children =>
                      child.ready = <+>
                   |
                      n == 0 | --| <->
-                     err = Int(@[libc::__errno_location! i32])
+                     err = libc::errno!
                      err ![11, 4] | --| <->
                      all_ready' = <->
       all_ready' | --| <+>
@@ -159,7 +170,7 @@ run_child = cfg, reg, control, owner =>
             |
                0.. @
                   go' = libc::recv(control, &byte, 1, 0)
-                  go' !< 0 || @[libc::__errno_location! i32] != 4 || stopping | -->
+                  go' !< 0 || libc::errno! != 4 || stopping | -->
          libc::close(control)
          go' != 1 || byte(0) != 71 || stopping
             |

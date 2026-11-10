@@ -1,6 +1,6 @@
 // src/ws.dva - RFC 6455 WebSocket frame parser and encoder for Edvin.
 
-#use "ring_buf"
+#use ./ring_buf
 
 #public
 

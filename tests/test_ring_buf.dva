@@ -1,7 +1,7 @@
 // tests/test_ring_buf.dva - Unit tests for circular ring buffer.
 
 #use test
-#use "../src/ring_buf"
+#use ../src/ring_buf
 
 assert: <>, String => ()
 assert = cond, msg =>

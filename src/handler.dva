@@ -4,8 +4,8 @@
 #use json
 #use base64
 #use crypto
-#use "ring_buf"
-#use "http"
+#use ./ring_buf
+#use ./http
 
 #public
 
@@ -134,7 +134,7 @@ parse_int_strict: String => < Int | >
 parse_int_strict = s =>
    slen = ?s
    slen == 0 |-->
-   neg = s(0) == '-'
+   neg = s(0) == '-
    digits = neg | s(1..) | s
    ?digits == 0 |-->
    str::to_int(digits)
@@ -233,11 +233,11 @@ basic_auth = ctx =>
                (prefix == "Basic " || prefix == "basic ")
                   |
                      raw_b64 = str::trim(auth(6..))
-                     base64::decode(raw_b64)
+                     base64::decode(raw_b64, base64::Flavor(Std))
                         | decoded =>
                            colon' = -1
                            ?decoded @ i =>
-                              decoded(i) == ':' && colon' < 0 | colon' = i
+                              decoded(i) == ': && colon' < 0 | colon' = i
                            colon' !< 0
                               | <+ (decoded(0..colon'), decoded(colon' + 1..)) ->
                               | <- (401, "Invalid Basic credentials format") +>

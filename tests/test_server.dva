@@ -6,13 +6,13 @@
 #use str
 #use sys
 #use test
-#use "../src/http"
-#use "../src/router"
-#use "../src/handler"
-#use "../src/config"
+#use ../src/http
+#use ../src/router
+#use ../src/handler
+#use ../src/config
 #use net
-#use "../src/conn"
-#use "../src/server"
+#use ../src/conn
+#use ../src/server
 
 assert: <>, String => ()
 assert = cond, msg =>

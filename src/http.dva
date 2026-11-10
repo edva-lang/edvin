@@ -5,7 +5,7 @@
 #use base64
 #use crypto
 #use img
-#use "ring_buf"
+#use ./ring_buf
 
 #public
 
@@ -215,11 +215,11 @@ parse_urlencoded = raw =>
       0.. @
          idx' !< rlen | -->
          ch = raw(idx')
-         ch == '&'
+         ch == '&
             |
                amp' = idx'
                -->
-         ch == '=' && eq' < 0 | eq' = idx'
+         ch == '= && eq' < 0 | eq' = idx'
          idx' = idx' + 1
       amp' > start'
          |
@@ -259,7 +259,7 @@ parse_cookie = cookie_hdr, target =>
       0.. @
          i' !< clen | -->
          ch = cookie_hdr(i')
-         ch [' ', '\t', ';'] | (i' = i' + 1) | -->
+         ch ['\s, '\t, ';] | (i' = i' + 1) | -->
       i' !< clen | -->
       semi' = clen
       eq' = -1
@@ -267,11 +267,11 @@ parse_cookie = cookie_hdr, target =>
       0.. @
          j' !< clen | -->
          ch = cookie_hdr(j')
-         ch == ';'
+         ch == ';
             |
                semi' = j'
                -->
-         ch == '=' && eq' < 0 | eq' = j'
+         ch == '= && eq' < 0 | eq' = j'
          j' = j' + 1
       eq' > i'
          |
@@ -364,7 +364,7 @@ with_cookie = res, name, value, attrs =>
 sign_cookie_val: String, String, String => String
 sign_cookie_val = secret, name, value =>
    mac = crypto::hmac_sha256_bytes(secret, name + "=" + value)
-   value + "." + base64::encode_url(mac)
+   value + "." + base64::encode(mac, base64::Flavor(Url))
 
 // Verifies and extracts a cookie value signed by `sign_cookie_val` in constant time.
 verify_cookie_val: String, String, String => < String | >
@@ -373,7 +373,7 @@ verify_cookie_val = secret, name, signed =>
       | dot =>
          val = signed(0..dot)
          sig_b64 = signed((dot + 1)..)
-         expected_sig = base64::encode_url(crypto::hmac_sha256_bytes(secret, name + "=" + val))
+         expected_sig = base64::encode(crypto::hmac_sha256_bytes(secret, name + "=" + val), base64::Flavor(Url))
          crypto::ct_eq(sig_b64, expected_sig)
             | <+ val +>
             | <-->
@@ -389,14 +389,14 @@ encrypt_cookie_val = key, name, value =>
    crypto::random_bytes(12)
       | nonce =>
          crypto::aead_seal(key, nonce, name, value)
-            | sealed => <+ base64::encode_url(nonce + sealed) +>
+            | sealed => <+ base64::encode(nonce + sealed, base64::Flavor(Url)) +>
             | <-->
       | <-->
 
 // Decrypts and authenticates a cookie value sealed by `encrypt_cookie_val`.
 decrypt_cookie_val: String, String, String => < String | >
 decrypt_cookie_val = key, name, token =>
-   base64::decode_url(token)
+   base64::decode(token, base64::Flavor(Url))
       | raw =>
          ?raw < 28
             | <-->

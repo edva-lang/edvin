@@ -7,9 +7,9 @@
 #use str
 #use sys
 #use test
-#use "../src/http"
-#use "../src/ring_buf"
-#use "../src/fs"
+#use ../src/http
+#use ../src/ring_buf
+#use ../src/fs
 
 #foreign "c"
    calloc : (count: Int, size: Int) => Addr

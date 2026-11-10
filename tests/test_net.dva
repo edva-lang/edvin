@@ -6,7 +6,7 @@
 #use sys
 #use test
 #use net
-#use "../src/cabi"
+#use ../src/cabi
 
 assert: <>, String => ()
 assert = cond, msg =>

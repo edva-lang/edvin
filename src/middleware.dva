@@ -2,8 +2,8 @@
 
 #use str
 #use crypto
-#use "http"
-#use "handler"
+#use ./http
+#use ./handler
 
 #public
 

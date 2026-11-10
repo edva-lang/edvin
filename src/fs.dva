@@ -2,17 +2,64 @@
 
 #use const
 #use libc
-#use "cabi"
+#use ./cabi
 #use path
 #use str
 #use sys
 #use time
-#use "http"
-#use "router"
-#use "ring_buf"
+#use ./http
+#use ./router
+#use ./ring_buf
 
 #foreign "c"
    calloc : (count: Int, size: Int) => Addr
+   memcmp : (s1: Addr, s2: Addr, n: Int) => i32
+
+#private
+
+#type OpenHow #packed (
+   flags:   u64,
+   mode:    u64,
+   resolve: u64
+)
+
+#type StatRaw #packed (
+   st_dev:     Int,
+   st_ino:     Int,
+   st_nlink:   u64,
+   st_mode:    u32,
+   st_uid:     u32,
+   st_gid:     u32,
+   pad0:       u32,
+   st_rdev:    u64,
+   st_size:    Int,
+   st_blksize: i64,
+   st_blocks:  i64,
+   atime_sec:  Int,
+   atime_nsec: Int,
+   mtime_sec:  Int,
+   mtime_nsec: Int,
+   ctime_sec:  Int,
+   ctime_nsec: Int,
+   resv1:      i64,
+   resv2:      i64,
+   resv3:      i64
+)
+
+#type CacheSlotHeader #packed (
+   key_len:      Int,
+   root_fd:      Int,
+   size:         Int,
+   mtime:        Int,
+   mtime_nsec:   Int,
+   ctime:        Int,
+   ctime_nsec:   Int,
+   inode:        Int,
+   device:       Int,
+   etag_len:     Int,
+   modified_len: Int,
+   mime_len:     Int
+)
 
 #public
 
@@ -93,15 +140,11 @@ open_beneath = dir_fd, rel_path =>
          c_path += rel_path
          c_path += 0
 
-         how = {24}
-         hraw = &how
          flags = O_RDONLY .|. O_CLOEXEC .|. O_NONBLOCK
          resolve = RESOLVE_BENEATH .|. RESOLVE_NO_MAGICLINKS
-         @[hraw + 0] = flags
-         @[hraw + 8] = 0
-         @[hraw + 16] = resolve
+         how = OpenHow(u64(flags), 0u64, u64(resolve))
 
-         fd = libc::syscall(SYS_OPENAT2, Addr(dir_fd), &c_path, hraw, Addr(24),
+         fd = libc::syscall(SYS_OPENAT2, Addr(dir_fd), &c_path, &how, Addr(#size OpenHow),
             sys::addr_null, sys::addr_null)
          fd < 0
             | <- "File not found or resolution rejected" +>
@@ -112,23 +155,20 @@ fstat_file = fd =>
    fd < 0
       | <- "Invalid descriptor" +>
       |
-         stat_buf = {144}
-         rc = cabi::c_int(libc::fstat(fd, &stat_buf))
+         st = StatRaw(0, 0, 0u64, 0u32, 0u32, 0u32, 0u32, 0u64, 0, 0i64, 0i64, 0, 0, 0, 0, 0, 0, 0i64, 0i64, 0i64)
+         rc = cabi::c_int(libc::fstat(fd, &st))
          rc < 0
             | <- "fstat failed" +>
             |
-               raw = &stat_buf
-               mode = Int(@[raw + 24 u32])
-               size = @[raw + 48 Int]
-               mtime = @[raw + 88 Int]
+               mode = Int(st.st_mode)
                kind = mode .&. 0o170000
                kind ![0o100000, 0o040000]
                   | --| <- "Not a regular file or directory" +>
                is_dir = kind == 0o040000
-               <+ (size = size, mtime = mtime, is_dir = is_dir,
-                  mtime_nsec = @[raw + 96 Int], ctime = @[raw + 104 Int],
-                  ctime_nsec = @[raw + 112 Int], inode = @[raw + 8 Int],
-                  device = @[raw Int]) ->
+               <+ (size = st.st_size, mtime = st.mtime_sec, is_dir = is_dir,
+                  mtime_nsec = st.mtime_nsec, ctime = st.ctime_sec,
+                  ctime_nsec = st.ctime_nsec, inode = st.st_ino,
+                  device = st.st_dev) ->
 
 read_file_range: Int, Int, Int => < String | String >
 read_file_range = fd, offset, length =>
@@ -151,7 +191,7 @@ read_file_range = fd, offset, length =>
                      n = libc::read(fd, raw + total', rem)
                      n < 0
                         |
-                           err_no = @[libc::__errno_location! i32]
+                           err_no = libc::errno!
                            err_no == 4 | --^
                            err' = <+>
                            -->
@@ -182,8 +222,7 @@ read_text_file = path =>
 
 // Fixed native slots own their bytes independently of request arenas. Every
 // lookup uses freshly obtained fstat metadata; no stale size or descriptor is reused.
-// Layout: key length, root fd, seven stat fields (72 bytes), path (4096),
-// then length-prefixed ETag (256), HTTP date (64), and MIME (128).
+// Layout: packed CacheSlotHeader (96 bytes), path (4096), ETag (256), HTTP date (64), MIME (128).
 CACHE_SLOT_SIZE = 4640
 #type MetaCache: (slots: Addr, capacity: Int, hits: Int, misses: Int)
 #type ResponseMeta: (etag: String, modified: String, content_type: String)
@@ -200,18 +239,12 @@ meta_cache_close = cache =>
    cache.slots = sys::addr_null
    cache.capacity = 0
 
-cache_string_read: Addr => String
-cache_string_read = raw =>
-   length = @[raw Int]
+cache_string_read: Addr, Int => String
+cache_string_read = raw, length =>
    out = {length}
-   libc::memcpy(&out, raw + 8, length)
+   libc::memcpy(&out, raw, length)
    ?out = length
    +out
-
-cache_string_write: Addr, String => ()
-cache_string_write = raw, value =>
-   @[raw] = ?value
-   libc::memcpy(raw + 8, &value, ?value)
 
 response_meta_new: String, FileMeta => ResponseMeta
 response_meta_new = path, meta =>
@@ -228,36 +261,30 @@ response_meta_cached = cache, root_fd, path, meta =>
    hash' = root_fd .&. const::max_i32
    ?path @ i => hash' = (hash' * 31 + Int(path(i))) .&. const::max_i32
    slot = cache.slots + (hash' % cache.capacity) * CACHE_SLOT_SIZE
-   same' = @[slot Int] == ?path + 1 && @[slot + 8 Int] == root_fd &&
-      @[slot + 16 Int] == meta.size && @[slot + 24 Int] == meta.mtime &&
-      @[slot + 32 Int] == meta.mtime_nsec && @[slot + 40 Int] == meta.ctime &&
-      @[slot + 48 Int] == meta.ctime_nsec && @[slot + 56 Int] == meta.inode &&
-      @[slot + 64 Int] == meta.device
-   same'
-      |
-         ?path @ i =>
-            @[slot + 72 + i u8] != path(i) | (same' = <->; -->)
-   same'
+   hdr = CacheSlotHeader(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+   libc::memcpy(&hdr, slot, #size CacheSlotHeader)
+   same = hdr.key_len == ?path + 1 && hdr.root_fd == root_fd &&
+      hdr.size == meta.size && hdr.mtime == meta.mtime &&
+      hdr.mtime_nsec == meta.mtime_nsec && hdr.ctime == meta.ctime &&
+      hdr.ctime_nsec == meta.ctime_nsec && hdr.inode == meta.inode &&
+      hdr.device == meta.device &&
+      memcmp(slot + 96, &path, ?path) == 0i32
+   same
       |
          cache.hits = cache.hits + 1
-         --| (etag = cache_string_read(slot + 4168),
-            modified = cache_string_read(slot + 4432),
-            content_type = cache_string_read(slot + 4504))
+         --| (etag = cache_string_read(slot + 4192, hdr.etag_len),
+            modified = cache_string_read(slot + 4448, hdr.modified_len),
+            content_type = cache_string_read(slot + 4512, hdr.mime_len))
    cache.misses = cache.misses + 1
    result = response_meta_new(path, meta)
-   @[slot] = ?path + 1
-   @[slot + 8] = root_fd
-   @[slot + 16] = meta.size
-   @[slot + 24] = meta.mtime
-   @[slot + 32] = meta.mtime_nsec
-   @[slot + 40] = meta.ctime
-   @[slot + 48] = meta.ctime_nsec
-   @[slot + 56] = meta.inode
-   @[slot + 64] = meta.device
-   libc::memcpy(slot + 72, &path, ?path)
-   cache_string_write(slot + 4168, result.etag)
-   cache_string_write(slot + 4432, result.modified)
-   cache_string_write(slot + 4504, result.content_type)
+   new_hdr = CacheSlotHeader(?path + 1, root_fd, meta.size, meta.mtime,
+      meta.mtime_nsec, meta.ctime, meta.ctime_nsec, meta.inode, meta.device,
+      ?result.etag, ?result.modified, ?result.content_type)
+   libc::memcpy(slot, &new_hdr, #size CacheSlotHeader)
+   libc::memcpy(slot + 96, &path, ?path)
+   libc::memcpy(slot + 4192, &result.etag, ?result.etag)
+   libc::memcpy(slot + 4448, &result.modified, ?result.modified)
+   libc::memcpy(slot + 4512, &result.content_type, ?result.content_type)
    result
 
 mime_type: String => String
@@ -300,7 +327,7 @@ parse_byte_range = range_hdr, total_size =>
    spec = range_hdr(6..)
    dash' = -1
    ?spec @ i =>
-      spec(i) == '-' | (dash' = i; -->)
+      spec(i) == '- | (dash' = i; -->)
    dash' < 0 | --| RangeOutcome(None)
    dash' == 0
       |
@@ -325,7 +352,7 @@ normalize_etag = etag =>
    s' = etag
    ?s' !< 2 && s'(0..2) == "W/" | s' = s'(2..)
    slen = ?s'
-   slen !< 2 && s'(0) == '"' && s'(slen - 1) == '"' | s'(1..slen - 1) | s'
+   slen !< 2 && s'(0) == '" && s'(slen - 1) == '" | s'(1..slen - 1) | s'
 
 // Unrepresentable four-digit years omit Last-Modified instead of inventing a date.
 format_http_date: Int => String
@@ -389,9 +416,9 @@ etag_list_matches = value, etag =>
    quoted' = <->
    matched' = <->
    (?value + 1) @ i =>
-      i < ?value && value(i) == '"' | quoted' = !quoted'
+      i < ?value && value(i) == '" | quoted' = !quoted'
       at_end = i == ?value
-      separator = !at_end && value(i) == ',' && !quoted'
+      separator = !at_end && value(i) == ', && !quoted'
       at_end || separator
          |
             candidate = trim_ows(value(start'..i))

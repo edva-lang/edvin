@@ -11,11 +11,11 @@ escape = s =>
    ?s @ i =>
       c = s(i)
       c
-         ['&'] out += "&amp;"
-         ['<'] out += "&lt;"
-         ['>'] out += "&gt;"
-         ['"'] out += "&quot;"
-         ['\''] out += "&#39;"
+         ['&] out += "&amp;"
+         ['<] out += "&lt;"
+         ['>] out += "&gt;"
+         ['"] out += "&quot;"
+         [''] out += "&#39;"
          | out += c
    +out
 
