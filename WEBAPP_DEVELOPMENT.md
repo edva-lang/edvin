@@ -524,7 +524,92 @@ See [`examples/websocket_demo.dva`](examples/websocket_demo.dva) for a complete 
 
 ---
 
-## 10. Persistent Key-Value Storage (`std/kv`) & Dynamic Images (`std/img`)
+## 10. Typed End-to-End HTTP/JSON RPC with `@vid/fetch`
+
+[`@vid/fetch`](../vid/README.md#6-async-http--typed-jsonrpc-client-vidfetch) (`#use @vid/fetch`) and [`@vid/browser`](../vid/README.md#56-async-http-fetch--typed-json-rpc-wrappers) (`#use @vid/browser`) pair directly with `@edvin` REST/JSON endpoints (`edvin::parse_json_as`, `edvin::ok_json_val`, `edvin::created_json_val`, `edvin::HttpError`) so backend routes and WebAssembly client actions share a single `#type` schema definition.
+
+### Shared `#type` Contract (`src/api.dva`)
+```dva
+#use @vid/fetch
+
+#public
+
+#type CreateUserReq (
+   name: String,
+   role: String
+)
+
+#type UserResp (
+   id: Int,
+   name: String,
+   role: String,
+   active: <>
+)
+
+#type UserState <
+   Idle
+   Loading
+   Ok(UserResp)
+   Err(fetch::HttpError)
+>
+```
+
+### `@edvin` Server Route (`src/main.dva`)
+```dva
+#use(import) @edvin
+#use ./api
+
+create_user: RequestContext => < Response | HttpError >
+create_user = ctx =>
+   tok = bearer_token(ctx)?
+   req = parse_json_as(api::CreateUserReq, ctx)?
+   <+ created_json_val(api::UserResp(1, req.name, req.role, <+>)) ->
+
+get_user: RequestContext => < Response | HttpError >
+get_user = ctx =>
+   id = param_int(ctx, "id")?
+   id == 1
+      | <+ ok_json_val(api::UserResp(1, "Ada Lovelace", "admin", <+>)) ->
+      | <- err_not_found("User not found") +>
+```
+
+### `@vid` Client Action (`src/client.dva`)
+```dva
+#use @vid
+#use @vid/browser
+#use @vid/fetch
+#use ./api
+
+::user_state: api::UserState
+user_state = fetch::idle(api::UserState)
+
+load_user: () => ()
+load_user = !=>
+   // Immediately dispatches `Loading` inside `vid::with_scope`, then `Ok(UserResp)` or `Err(HttpError)`
+   req_id = browser::fetch_remote(api::UserState, "/api/users/1", (st =>
+      user_state = st
+      render_view!
+   ))
+
+submit_user: String, String, String => ()
+submit_user = token, name, role =>
+   req_id = browser::rpc_with_bearer(
+      api::UserResp,
+      "/api/users",
+      token,
+      api::CreateUserReq(name, role),
+      (res =>
+         res
+            | u => user_state = fetch::ok(api::UserState, u)
+            | e => user_state = fetch::err(api::UserState, e)
+         render_view!
+      )
+   )
+```
+
+---
+
+## 11. Persistent Key-Value Storage (`std/kv`) & Dynamic Images (`std/img`)
 
 - **Persistent Key-Value Store (`#use kv`)**: Use `std/kv` (`kv::open`, `kv::put`, `kv::get`, `kv::put_val`, `kv::get_val`, `kv::compact`) to persist state across requests and restarts with an append-only Bitcask log and CRC-32 integrity checks.
 - **Dynamic PNG & QOI Image Generation (`#use img`)**: Rasterize 2D RGBA images with `img::from_fn(w, h, fn)` or `img::from_sampler(w, h, sampler)` and return them directly from any handler with `ok_png(im)` (`image/png`) or `ok_qoi(im)` (`image/qoi`).
@@ -543,7 +628,7 @@ badge_handler = ctx =>
 
 ---
 
-## 11. Multi-Worker Architecture Notes
+## 12. Multi-Worker Architecture Notes
 
 - **Share-Nothing Workers**: When `serve(a, n)` runs with `n > 1`, each worker runs in its own OS process with an independent `io_uring` ring and memory space. In-memory globals are private to each worker process; persist shared application state in `std/kv` or an external database.
 - **Per-Request Arena Reset**: Each connection resets its request arena after sending a response (or WebSocket frame), so strings, builders, and JSON values allocated inside a handler are reclaimed in $O(1)$ time with zero garbage collection pauses.
