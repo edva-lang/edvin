@@ -296,12 +296,11 @@ upgrade_websocket = ctx, protocol =>
    ws_key = header_opt(ctx, "Sec-WebSocket-Key") | k => str::trim(k) | ""
    ?ws_key == 0 | --| <- (400, "Missing Sec-WebSocket-Key header") +>
    accept = crypto::websocket_accept_key(ws_key)
-   res0 = http::response_empty(101)
-   res1 = http::with_header(res0, "Upgrade", "websocket")
-   res2 = http::with_header(res1, "Connection", "Upgrade")
-   res3 = http::with_header(res2, "Sec-WebSocket-Accept", accept)
-   res4 = ?protocol > 0 | http::with_header(res3, "Sec-WebSocket-Protocol", protocol) | res3
-   <+ res4 ->
+   res = http::response_empty(101)
+      $> http::with_header("Upgrade", "websocket")
+      $> http::with_header("Connection", "Upgrade")
+      $> http::with_header("Sec-WebSocket-Accept", accept)
+   <+ (?protocol > 0 | http::with_header(res, "Sec-WebSocket-Protocol", protocol) | res) ->
 
 // Body & JSON field extractors
 json_body: RequestContext => < json::Value | HttpError >
@@ -385,4 +384,3 @@ decode_json = ctx =>
             | err =>
                sc = err.code == 400 | 400 | 422
                <- (sc, err.msg) +>
-

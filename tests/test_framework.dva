@@ -64,10 +64,10 @@ ws_upgrade_handler = ctx =>
 vault_login_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
 vault_login_handler = ctx =>
    aead_key = "0123456789abcdef0123456789abcdef"
-   res0 = edvin::ok_text("logged_in")
-   res1 = edvin::with_signed_cookie(res0, "hmac_secret_key", "role", "admin", "Path=/; HttpOnly")
-   res2 = edvin::with_encrypted_cookie(res1, aead_key, "vault", "top_secret_42", "Path=/; HttpOnly")
-   <+ res2 ->
+   res = edvin::ok_text("logged_in")
+      $> edvin::with_signed_cookie("hmac_secret_key", "role", "admin", "Path=/; HttpOnly")
+      $> edvin::with_encrypted_cookie(aead_key, "vault", "top_secret_42", "Path=/; HttpOnly")
+   <+ res ->
 
 vault_read_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
 vault_read_handler = ctx =>
@@ -186,15 +186,15 @@ main = !=>
    // --- Part 2: End-to-End Live Server Tests via edvin::app ---
    port = 19098
    my_app = edvin::app("127.0.0.1", port)
-   edvin::get(my_app, "/users/:id", (edvin::with_security_headers, edvin::with_cors("*"), get_user_handler))
-   edvin::post(my_app, "/items", (edvin::with_bearer_token("secret123"), create_item_handler))
-   edvin::post(my_app, "/webhook", (edvin::with_hmac_sha256("wh_secret", "X-Hub-Signature-256"), webhook_handler))
-   edvin::get(my_app, "/ws", ws_upgrade_handler)
-   edvin::ws(my_app, "/ws-echo", msg => <+ "echo:" + msg +>)
-   edvin::get(my_app, "/vault/login", vault_login_handler)
-   edvin::get(my_app, "/vault/read", vault_read_handler)
-   edvin::get(my_app, "/html", html_greeting_handler)
-   edvin::get(my_app, "/events", sse_stream_handler)
+      $> edvin::get("/users/:id", (edvin::with_security_headers, edvin::with_cors("*"), get_user_handler))
+      $> edvin::post("/items", (edvin::with_bearer_token("secret123"), create_item_handler))
+      $> edvin::post("/webhook", (edvin::with_hmac_sha256("wh_secret", "X-Hub-Signature-256"), webhook_handler))
+      $> edvin::get("/ws", ws_upgrade_handler)
+      $> edvin::ws("/ws-echo", msg => <+ "echo:" + msg +>)
+      $> edvin::get("/vault/login", vault_login_handler)
+      $> edvin::get("/vault/read", vault_read_handler)
+      $> edvin::get("/html", html_greeting_handler)
+      $> edvin::get("/events", sse_stream_handler)
 
    srv = edvin::to_server(my_app, 1)!!
 
@@ -219,7 +219,7 @@ main = !=>
    // 3. Protected POST /items without valid Bearer token -> 401 Unauthorized
    bad_body = "{\"name\":\"widget\",\"qty\":5}"
    req3 = "POST /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong_token\r\nContent-Length: " +
-      str::from_int(?bad_body) + "\r\n\r\n" + bad_body
+     str::from_int(?bad_body) + "\r\n\r\n" + bad_body
    client_send_str(c1, req3)
    pump_server(srv)
    resp3 = client_read_str(c1)
@@ -227,7 +227,7 @@ main = !=>
 
    // 4. Protected POST /items with valid Bearer token and JSON body -> 201 Created
    req4 = "POST /items HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret123\r\nContent-Length: " +
-      str::from_int(?bad_body) + "\r\n\r\n" + bad_body
+     str::from_int(?bad_body) + "\r\n\r\n" + bad_body
    client_send_str(c1, req4)
    pump_server(srv)
    resp4 = client_read_str(c1)
@@ -246,7 +246,7 @@ main = !=>
    wh_body = "{\"event\":\"push\",\"ref\":\"refs/heads/master\"}"
    wh_sig = "sha256=" + crypto::hmac_sha256("wh_secret", wh_body)
    req7_ok = "POST /webhook HTTP/1.1\r\nHost: localhost\r\nX-Hub-Signature-256: " + wh_sig +
-      "\r\nContent-Length: " + str::from_int(?wh_body) + "\r\n\r\n" + wh_body
+     "\r\nContent-Length: " + str::from_int(?wh_body) + "\r\n\r\n" + wh_body
    client_send_str(c1, req7_ok)
    pump_server(srv)
    resp7_ok = client_read_str(c1)
@@ -254,7 +254,7 @@ main = !=>
    assert(contains_sub(resp7_ok, "webhook_ok:" + wh_body), "valid HMAC webhook body echoed")
 
    req7_bad = "POST /webhook HTTP/1.1\r\nHost: localhost\r\nX-Hub-Signature-256: sha256=0000000000000000000000000000000000000000000000000000000000000000" +
-      "\r\nContent-Length: " + str::from_int(?wh_body) + "\r\n\r\n" + wh_body
+     "\r\nContent-Length: " + str::from_int(?wh_body) + "\r\n\r\n" + wh_body
    client_send_str(c1, req7_bad)
    pump_server(srv)
    resp7_bad = client_read_str(c1)
@@ -338,4 +338,3 @@ main = !=>
    0
 
 main!
-

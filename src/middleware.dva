@@ -13,7 +13,7 @@ identity: (handler::RequestContext => < http::Response | http::HttpError >) => (
 identity = next => ctx => next(ctx)
 
 compose: Middleware, Middleware => Middleware
-compose = outer, inner => next => ctx => outer(inner(next))(ctx)
+compose = outer, inner => inner .> outer
 
 noop_handler: handler::RequestContext => < http::Response | http::HttpError >
 noop_handler = ctx => <- http::err_internal("uninitialized route handler") +>
@@ -23,19 +23,19 @@ noop_handler = ctx => <- http::err_internal("uninitialized route handler") +>
 with_cors: String => Middleware
 with_cors = allow_origin => next => ctx =>
    res = next(ctx)--!
-   r1 = http::with_header(res, "Access-Control-Allow-Origin", allow_origin)
-   r2 = http::with_header(r1, "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
-   r3 = http::with_header(r2, "Access-Control-Allow-Headers", "Content-Type, Authorization")
-   <+ r3 ->
+      $> http::with_header("Access-Control-Allow-Origin", allow_origin)
+      $> http::with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS")
+      $> http::with_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+   <+ res ->
 
 // Attaches standard security headers (X-Content-Type-Options, X-Frame-Options) to successful responses.
 // Usage in route record: `get(a, "/", (with_security_headers, home_handler))`
 with_security_headers: (handler::RequestContext => < http::Response | http::HttpError >) => (handler::RequestContext => < http::Response | http::HttpError >)
 with_security_headers = next => ctx =>
    res = next(ctx)--!
-   r1 = http::with_header(res, "X-Content-Type-Options", "nosniff")
-   r2 = http::with_header(r1, "X-Frame-Options", "DENY")
-   <+ r2 ->
+      $> http::with_header("X-Content-Type-Options", "nosniff")
+      $> http::with_header("X-Frame-Options", "DENY")
+   <+ res ->
 
 // Enforces Authorization: Bearer <token> validation before invoking `next`.
 // Usage in route record: `post(a, "/items", (with_bearer_auth(check_token), create_item))`
