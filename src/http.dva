@@ -347,7 +347,7 @@ redirect = status, location =>
 
 with_status: Response, Int => Response
 with_status = res, status =>
-   (status, res.headers, res.body)
+   res(status = status)
 
 with_header: Response, String, String => Response
 with_header = res, name, value =>
@@ -403,9 +403,7 @@ decrypt_cookie_val = key, name, token =>
             |
                nonce = raw(0..12)
                sealed = raw(12..)
-               crypto::aead_open(key, nonce, name, sealed)
-                  | plain => <+ plain +>
-                  | <-->
+               crypto::aead_open(key, nonce, name, sealed) | plain => <+ plain +> | <-->
       | <-->
 
 with_encrypted_cookie: Response, String, String, String, String => Response

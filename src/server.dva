@@ -86,12 +86,7 @@ server_poll = srv => server_step(srv, 0)
 server_step: Server, Int => Int
 server_step = srv, wait_nr =>
    !srv.is_running | --| 0
-   total_cqes' = 0
-   ?srv.workers @ i =>
-      w = srv.workers(i)!!
-      cqes = worker::worker_step(w, wait_nr)
-      total_cqes' = total_cqes' + cqes
-   total_cqes'
+   (0, srv.workers) @> total_cqes, w => total_cqes + worker::worker_step(w, wait_nr)
 
 // Earliest pending deadline across all workers, or -1 if none.
 server_next_deadline: Server, Int => Int
@@ -119,21 +114,12 @@ server_wait_deadline = srv, now =>
 // Checks timeouts and deadlines across all worker connection tables.
 server_check_timeouts: Server, Int => Int
 server_check_timeouts = srv, now =>
-   total_closed' = 0
-   ?srv.workers @ i =>
-      w = srv.workers(i)!!
-      closed = worker::worker_check_timeouts(w, now)
-      total_closed' = total_closed' + closed
-   total_closed'
+   (0, srv.workers) @> total_closed, w => total_closed + worker::worker_check_timeouts(w, now)
 
 // Active connection count across all workers.
 server_active_conns: Server => Int
 server_active_conns = srv =>
-   tot' = 0
-   ?srv.workers @ i =>
-      w = srv.workers(i)!!
-      tot' = tot' + w.conns.active_count
-   tot'
+   (0, srv.workers) @> tot, w => tot + w.conns.active_count
 
 // Gracefully shuts down the server: stops accepting, closes active connections,
 // releases io_uring rings, and closes listening sockets.

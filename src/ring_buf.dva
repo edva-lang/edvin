@@ -105,14 +105,12 @@ find_byte = rb, from, target_byte =>
    first_chunk = rb.cap - start
    rem !> first_chunk
       |
-         mem::index_byte(raw + start, target_byte, rem)
-            | i => <+ from + i +>
+         mem::index_byte(raw + start, target_byte, rem) $+> (+ from)
       |
          mem::index_byte(raw + start, target_byte, first_chunk)
             | i => <+ from + i +>
             |
-               mem::index_byte(raw, target_byte, rem - first_chunk)
-                  | i => <+ from + first_chunk + i +>
+               mem::index_byte(raw, target_byte, rem - first_chunk) $+> i => from + first_chunk + i
 
 // Extract string of length len starting at logical offset relative to r_head.
 // Handles wrapping around ring buffer capacity transparently.

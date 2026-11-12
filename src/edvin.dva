@@ -384,14 +384,11 @@ html_page = title, body_html => html::page(title, body_html)
 
 html_file: String => < String | http::HttpError >
 html_file = path =>
-   fs::read_text_file(path)
-      | src => <+ src ->
-      | err => <- http::err_internal(err) +>
+   fs::read_text_file(path) $-> http::err_internal
 
 ok_html_file: String => < http::Response | http::HttpError >
 ok_html_file = path =>
-   rendered = html_file(path)--!
-   <+ http::ok_html(rendered) ->
+   html_file(path) $+> http::ok_html
 
 // --- Server-Sent Events (SSE) Helpers ---
 

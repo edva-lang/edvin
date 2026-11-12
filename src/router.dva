@@ -155,7 +155,7 @@ bind_handlers = router, reg =>
          [Blocking]
             b_opt = handler::get_blocking(reg, r.handler_name)
             b_opt | b => (bcb' = <+ b +>)
-      router(i) = Route(r.name, r.method, r.pattern, r.segments, r.handler_name, r.mode, fcb', bcb') !| _
+      router(i) = r(fast_cb = fcb', blocking_cb = bcb') !| _
 
 // Matches a method and path against registered routes.
 // Literal segments take precedence over parameters.
@@ -196,9 +196,7 @@ match_route = router, method, path =>
                   best_route' = <+ r +>
                   best_params' = params
 
-   best_route'
-      | r => <+ (r, best_params') +>
-      | <-->
+   best_route' $+> r => (r, best_params')
 
 get_param: RouteParams, String => < String | >
 get_param = params, name =>
