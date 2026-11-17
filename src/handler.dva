@@ -373,8 +373,8 @@ form_body = ctx =>
       | ps => <+ ps ->
       | <- (400, "Malformed form body") +>
 
-// Decodes the JSON request body into a typed target `T` using `#!` structural introspection.
-decode_json: #! T: Type, RequestContext => < T | HttpError >
+// Decodes the JSON request body into a typed target `T` using `#param` structural introspection.
+decode_json: #param T: Type, RequestContext => < T | HttpError >
 decode_json = ctx =>
    ?ctx.body == 0
       | <- (400, "Empty JSON request body") +>

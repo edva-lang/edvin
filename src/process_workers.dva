@@ -21,7 +21,7 @@ stop_signal = sig => stopping ::= <+>
 child_signal: Int => ()
 child_signal = sig => unused = sig
 
-#type ClosurePair #packed (
+#type(packed) ClosurePair (
    fn_ptr:  Addr,
    env_ptr: Addr
 )

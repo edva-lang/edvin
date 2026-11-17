@@ -11,19 +11,19 @@
 #use ./router
 #use ./ring_buf
 
-#foreign "c"
+#foreign("c")
    calloc : (count: Int, size: Int) => Addr
    memcmp : (s1: Addr, s2: Addr, n: Int) => i32
 
 #private
 
-#type OpenHow #packed (
+#type(packed) OpenHow (
    flags:   u64,
    mode:    u64,
    resolve: u64
 )
 
-#type StatRaw #packed (
+#type(packed) StatRaw (
    st_dev:     Int,
    st_ino:     Int,
    st_nlink:   u64,
@@ -46,7 +46,7 @@
    resv3:      i64
 )
 
-#type CacheSlotHeader #packed (
+#type(packed) CacheSlotHeader (
    key_len:      Int,
    root_fd:      Int,
    size:         Int,

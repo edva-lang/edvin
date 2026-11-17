@@ -76,7 +76,7 @@ add_app_route = a, method, pattern, h =>
    router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Fast))
    a
 
-add_app_route_spec: #! T: Type, App, Method, String, T => App
+add_app_route_spec: #param T: Type, App, Method, String, T => App
 add_app_route_spec = a, method, pattern, spec =>
    idx = ?a.router
    rname = "route_" + str::from_int(idx)
@@ -85,10 +85,10 @@ add_app_route_spec = a, method, pattern, spec =>
       [type::is_record]
          mw' = middleware::identity
          h' = middleware::noop_handler
-         0..?T @ i =>
-            i + 1 < ?T
-               | mw' = middleware::compose(mw', spec.(i))
-               | h' = mw'(spec.(i))
+         0..(#arity T) @ i =>
+            i + 1 < #arity T
+               | mw' = middleware::compose(mw', (#member spec, i))
+               | h' = mw'((#member spec, i))
          handler::register_app(a.registry, hname, h')
          router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Fast))
          a
@@ -97,23 +97,23 @@ add_app_route_spec = a, method, pattern, spec =>
          router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Fast))
          a
 
-get: #! T: Type, App, String, T => App
+get: #param T: Type, App, String, T => App
 get = a, pattern, spec =>
    add_app_route_spec(a, http::Method(Get), pattern, spec)
 
-post: #! T: Type, App, String, T => App
+post: #param T: Type, App, String, T => App
 post = a, pattern, spec =>
    add_app_route_spec(a, http::Method(Post), pattern, spec)
 
-put: #! T: Type, App, String, T => App
+put: #param T: Type, App, String, T => App
 put = a, pattern, spec =>
    add_app_route_spec(a, http::Method(Put), pattern, spec)
 
-delete: #! T: Type, App, String, T => App
+delete: #param T: Type, App, String, T => App
 delete = a, pattern, spec =>
    add_app_route_spec(a, http::Method(Delete), pattern, spec)
 
-patch: #! T: Type, App, String, T => App
+patch: #param T: Type, App, String, T => App
 patch = a, pattern, spec =>
    add_app_route_spec(a, http::Method(Patch), pattern, spec)
 
@@ -283,7 +283,7 @@ json_bool = val, key => handler::json_bool(val, key)
 form_body: handler::RequestContext => < http::RouteParams | http::HttpError >
 form_body = ctx => handler::form_body(ctx)
 
-decode_json: #! T: Type, handler::RequestContext => < T | http::HttpError >
+decode_json: #param T: Type, handler::RequestContext => < T | http::HttpError >
 decode_json = ctx => handler::decode_json(T, ctx)
 
 get_param: http::RouteParams, String => < String | >
@@ -300,13 +300,13 @@ ok_html = body => http::ok_html(body)
 ok_json: String => http::Response
 ok_json = body => http::ok_json(body)
 
-ok_json_val: #! T: Type, T => http::Response
+ok_json_val: #param T: Type, T => http::Response
 ok_json_val = val => http::ok_json(json::encode(T, val))
 
 created_json: String => http::Response
 created_json = body => http::created_json(body)
 
-created_json_val: #! T: Type, T => http::Response
+created_json_val: #param T: Type, T => http::Response
 created_json_val = val => http::created_json(json::encode(T, val))
 
 ok_png: img::Image => http::Response
@@ -416,7 +416,7 @@ ok_sse = stream_body => http::ok_sse(stream_body)
 ok_sse_events: http::SseEvents => http::Response
 ok_sse_events = evs => http::ok_sse_events(evs)
 
-ok_sse_json: #! T: Type, String, T => http::Response
+ok_sse_json: #param T: Type, String, T => http::Response
 ok_sse_json = event, val =>
    ev = http::sse_event(event, json::encode(val))
    http::ok_sse(http::sse_encode_event(ev))

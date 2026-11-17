@@ -151,7 +151,7 @@ Header lookups are case-insensitive and zero-copy against the connection's ring 
 
 ### Request Bodies (JSON & Form URL-Encoded)
 The bounded request body is available directly on `ctx.body: String` in fast handlers:
-- `decode_json: #! T: Type, RequestContext => < T | HttpError >` — Decodes `ctx.body` directly into a typed Edva record `T` using compile-time `#!` structural introspection (`400 Bad Request` on empty/malformed JSON, `422 Unprocessable Entity` on missing/mismatched fields).
+- `decode_json: #param T: Type, RequestContext => < T | HttpError >` — Decodes `ctx.body` directly into a typed Edva record `T` using compile-time `#param` structural introspection (`400 Bad Request` on empty/malformed JSON, `422 Unprocessable Entity` on missing/mismatched fields).
 - `json_body: RequestContext => < json::Value | HttpError >` — Parses `ctx.body` using `std/json` (`400 Bad Request` if empty or invalid JSON).
 - `json_field: json::Value, String => < json::Value | HttpError >` — Looks up a key on a JSON object (`422 Unprocessable Entity` if not an object or field is missing).
 - `json_str: json::Value, String => < String | HttpError >` — Extracts a string field (`422` on missing/wrong type).
@@ -170,9 +170,9 @@ The bounded request body is available directly on `ctx.body: String` in fast han
 | `ok_text` | `String => Response` | `200 OK` (`text/plain; charset=utf-8`) |
 | `ok_html` | `String => Response` | `200 OK` (`text/html; charset=utf-8`) |
 | `ok_json` | `String => Response` | `200 OK` (`application/json`) |
-| `ok_json_val` | `#! T: Type, T => Response` | `200 OK` (`application/json`, serializes `val` via `json::encode`) |
+| `ok_json_val` | `#param T: Type, T => Response` | `200 OK` (`application/json`, serializes `val` via `json::encode`) |
 | `created_json` | `String => Response` | `201 Created` (`application/json`) |
-| `created_json_val` | `#! T: Type, T => Response` | `201 Created` (`application/json`, serializes `val` via `json::encode`) |
+| `created_json_val` | `#param T: Type, T => Response` | `201 Created` (`application/json`, serializes `val` via `json::encode`) |
 | `ok_png` | `img::Image => Response` | `200 OK` (`image/png`, encodes `im` via `img::encode_png`) |
 | `ok_qoi` | `img::Image => Response` | `200 OK` (`image/qoi`, encodes `im` via `img::encode_qoi`) |
 | `no_content` | `() => Response` | `204 No Content` (empty body) |
@@ -241,7 +241,7 @@ Edvin provides built-in zero-dependency HTML escaping and document helpers (`esc
 | `html_file` | `String => < String | HttpError >` | Reads an HTML file from disk (`500` on I/O error). |
 | `ok_html_file` | `String => < Response | HttpError >` | Reads an HTML file from disk and returns `200 OK` HTML. |
 | `web::render` | `String => String` | (`@vid/web`) Renders an inline `.vid` template string into HTML. |
-| `web::render_with` | `#! T: Type, String, T => String` | (`@vid/web`) Renders a `.vid` template with any Edva record or `json::Value` context. |
+| `web::render_with` | `#param T: Type, String, T => String` | (`@vid/web`) Renders a `.vid` template with any Edva record or `json::Value` context. |
 | `web::render_json` | `String, String => < String | WebError >` | (`@vid/web`) Parses a JSON context string and renders a `.vid` template. |
 | `web::compile` | `String => String` | (`@vid/web`) Compiles a `.vid` template into an Edva (`.dva`) module (`render`, `bind`, `events`). |
 

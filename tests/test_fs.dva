@@ -4,18 +4,13 @@
 #use const
 #use libc
 #use io
+#use mem
 #use str
 #use sys
 #use test
 #use ../src/http
 #use ../src/ring_buf
 #use ../src/fs
-
-#foreign "c"
-   calloc : (count: Int, size: Int) => Addr
-   dva_arena_init : (arena: Addr, capacity: Int) => ()
-   dva_arena_set_current : (arena: Addr) => Addr
-   dva_arena_destroy : (arena: Addr) => ()
 
 assert: <>, String => ()
 assert = cond, msg =>
@@ -79,16 +74,14 @@ main = !=>
    assert(first.content_type == "text/plain; charset=utf-8", "eviction preserves prior response")
    fs::response_meta_cached(cache, 11, "page.html", meta)
    assert(cache.misses == 4, "document roots have separate keys")
-   scratch = calloc(1, 131632)
-   dva_arena_init(scratch, 65536)
-   previous = dva_arena_set_current(scratch)
-   path_builder = {32}
-   path_builder += "temporary.txt"
-   temporary_path = +path_builder
-   fs::response_meta_cached(cache, 10, temporary_path, meta)
-   dva_arena_set_current(previous)
-   dva_arena_destroy(scratch)
-   libc::free(scratch)
+   scratch = mem::arena(65536)
+   mem::with(scratch, !=>
+      path_builder = {32}
+      path_builder += "temporary.txt"
+      temporary_path = +path_builder
+      ignored = fs::response_meta_cached(cache, 10, temporary_path, meta)
+   )
+   mem::destroy(scratch)
    retained = fs::response_meta_cached(cache, 10, "temporary.txt", meta)
    assert(cache.hits == 2 && retained.etag == changed.etag, "cache survives request arena destruction")
    fs::meta_cache_close(cache)

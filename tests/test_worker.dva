@@ -16,7 +16,7 @@
 #use ../src/conn
 #use ../src/worker
 
-#foreign "c"
+#foreign("c")
    sleep : (seconds: Int) => Int
 
 assert: <>, String => ()
