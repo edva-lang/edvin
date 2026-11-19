@@ -1,0 +1,467 @@
+// tests/test_hardening_backpressure.dva - End-to-end tests for DVA-88:
+// 1. Bounded streaming uploads (`post_upload`, chunked & Content-Length, early/mid-stream rejection)
+// 2. Bounded streaming responses (`ok_stream` & `ok_sse_stream`) under slow consumers
+// 3. WebSocket send buffer high-water mark backpressure
+// 4. Overload admission limits (`503` + `Retry-After`), `ServerStats`, and bounded `server_drain` under stalled peers
+// 5. Trusted reverse-proxy resolution (`X-Forwarded-*`, RFC 7239 `Forwarded`) and CSRF / Cookie / Auth boundaries
+
+#use libc
+#use net
+#use os
+#use str
+#use time
+#use test
+#use ../src/cabi
+#use ../src/edvin
+#use ../src/http
+#use ../src/handler
+#use ../src/config
+#use ../src/server
+#use ../src/conn
+
+CSRF_SECRET = "edvin-dva88-csrf-hmac-secret-key-32b"
+SESSION_KEY = "0123456789abcdef0123456789abcdef"
+
+upload_chunks_seen: Int
+upload_chunks_seen = 0
+
+upload_bytes_seen: Int
+upload_bytes_seen = 0
+
+stream_produced_chunks: Int
+stream_produced_chunks = 0
+
+assert: <>, String => ()
+assert = cond, msg =>
+   test::check(cond, msg)
+
+connect_nonblock: Int => Int
+connect_nonblock = port =>
+   s = cabi::c_int(libc::socket(net::AF_INET, net::SOCK_STREAM .|. 0o4000, net::IPPROTO_TCP))
+   s < 0 | --| -1
+   addr = net::SockAddrIn(net::sin_fam_inet!, u16(net::htons(port)), net::InAddr(127u8, 0u8, 0u8, 1u8), 0u64)
+   libc::connect(s, &addr, 16)
+   s
+
+send_all: Int, String => ()
+send_all = fd, data =>
+   pos' = 0
+   0..200 @
+      pos' !< ?data | -->
+      rem = data(pos'..)
+      n = cabi::c_int(libc::send(fd, rem, ?rem, 0x4000))
+      n > 0
+         | pos' = pos' + n
+         | time::sleep_ms(2)
+
+pump_until_substr: server::Server, Int, String, Int => String
+pump_until_substr = srv, cfd, marker, max_ticks =>
+   acc = {4096}
+   tmp = {4096}
+   0..max_ticks @
+      server::server_step(srv, 0)
+      n = cabi::c_int(libc::recv(cfd, &tmp, 4096, 0x40))
+      n > 0
+         |
+            ?tmp = n
+            acc += tmp(0..n)
+            cur = acc(0..?acc)
+            str::contains(cur, marker) | --| +acc
+         | time::sleep_ms(2)
+   +acc
+
+// --- Route Handlers ---
+
+ping_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+ping_handler = ctx =>
+   <+ edvin::ok_text("pong") ->
+
+// Streaming upload route: rejects header `X-Reject-Head: 1` immediately (before reading body),
+// rejects chunk containing `"FORBIDDEN"` mid-stream with 422, and otherwise streams chunks in O(1) memory.
+stream_upload_handler: edvin::RequestContext => < edvin::BodyConsumer | edvin::HttpError >
+stream_upload_handler = ctx =>
+   (edvin::header_opt(ctx, "X-Reject-Head") |_| "") == "1"
+      | --| <- edvin::err_unauthorized("Upload rejected at header check") +>
+   upload_chunks_seen ::= 0
+   upload_bytes_seen ::= 0
+   <+ (
+      on_chunk = (chunk =>
+         str::contains(chunk, "FORBIDDEN")
+            | <- http::response_error(422, "Chunk rejected mid-stream") ->
+            |
+               upload_chunks_seen ::= upload_chunks_seen + 1
+               upload_bytes_seen ::= upload_bytes_seen + ?chunk
+               <++>
+      ),
+      on_end = (!=>
+         edvin::ok_text("uploaded=${str::from_int(upload_bytes_seen)};chunks=${str::from_int(upload_chunks_seen)}")
+      )
+   ) ->
+
+// Streaming response route: yields 64 chunks of 8192 bytes (`512 KiB` total).
+// Exceeds `SO_RCVBUF = 4096` + `max_stream_buf = 12288`, so producer MUST pause under backpressure!
+stream_download_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+stream_download_handler = ctx =>
+   stream_produced_chunks ::= 0
+   block = str::repeat("S", 8192)
+   <+ edvin::ok_stream("application/octet-stream", (!=>
+      stream_produced_chunks !< 64 | --| <-->
+      stream_produced_chunks ::= stream_produced_chunks + 1
+      <+ block +>
+   )) ->
+
+sse_live_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+sse_live_handler = ctx =>
+   evs = edvin::SseEvents()
+   evs += edvin::sse_event_id("1", "tick", "msg-1")
+   evs += edvin::sse_event_id("2", "tick", "msg-2")
+   evs += edvin::sse_event_id("3", "tick", "msg-3")
+   <+ edvin::ok_sse_event_stream(evs) ->
+
+ws_echo_big: String => < String | >
+ws_echo_big = msg =>
+   <+ "echo:" + msg + ":" + str::repeat("W", 2048) +>
+
+slow_blocking_handler: edvin::OwnedRequest => edvin::Response
+slow_blocking_handler = req =>
+   time::sleep_ms(250)
+   edvin::ok_text("blocking-done")
+
+stalled_task_handler: Int => (edvin::RequestContext => handler::TaskStep)
+stalled_task_handler = up_port => ctx =>
+   req = edvin::outbound_get("127.0.0.1", up_port, "/never")
+      $> edvin::with_outbound_timeout(5000)
+   edvin::task_await_http(req, (outc =>
+      edvin::task_done(http::response_error(504, "Upstream timed out"))
+   ))
+
+csrf_issue_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+csrf_issue_handler = ctx =>
+   tok = edvin::mint_csrf_token! |_| "fallback-csrf-token-1234"
+   res = edvin::ok_text(tok)
+      $> edvin::with_csrf_cookie(CSRF_SECRET, tok, <->)
+      $> edvin::with_encrypted_cookie(SESSION_KEY, "sess", "uid:alice", edvin::cookie_attrs_strict(<->, 3600))
+   <+ res ->
+
+csrf_mutate_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+csrf_mutate_handler = ctx =>
+   <+ edvin::ok_text("mutated-ok") ->
+
+proxy_inspect_handler: edvin::TrustedProxies => (edvin::RequestContext => < edvin::Response | edvin::HttpError >)
+proxy_inspect_handler = proxies => ctx =>
+   ip = edvin::client_ip(ctx, proxies)
+   proto = edvin::client_proto(ctx, proxies)
+   <+ edvin::ok_text("${ip}|${proto}") ->
+
+main: () => Int
+main = !=>
+   // --- 1. Unit checks: Trusted proxy CIDR traversal & cookie prefix invariants ---
+   assert(edvin::validate_cookie_prefix("__Host-sid", "Path=/; HttpOnly; SameSite=Strict; Secure"), "__Host- valid")
+   assert(!edvin::validate_cookie_prefix("__Host-sid", "Path=/; HttpOnly; SameSite=Strict"), "__Host- requires Secure")
+   assert(!edvin::validate_cookie_prefix("__Host-sid", "Path=/; Domain=example.com; Secure"), "__Host- forbids Domain")
+   assert(edvin::validate_cookie_prefix("__Secure-sid", "Path=/app; Secure"), "__Secure- valid with Secure")
+   assert(!edvin::validate_cookie_prefix("__Secure-sid", "Path=/app; HttpOnly"), "__Secure- requires Secure")
+
+   proxies = edvin::parse_trusted_proxies_csv("127.0.0.0/8, 10.0.0.0/8")!!
+
+   // Spin up a silent TCP listener to act as a stalled upstream dependency
+   up_lfd = net::tcp_listen(0, 16)!!
+   net::set_nonblocking(up_lfd, <+>)
+   up_sa = net::SockAddrIn(0u16, 0u16, net::in_addr_any!, 0u64)
+   up_len = 16i32
+   libc::getsockname(up_lfd, &up_sa, &up_len)
+   up_port = net::ntohs(Int(up_sa.sin_port))
+
+   // Pick free server port
+   probe_fd = net::tcp_listen(0, 16)!!
+   srv_sa = net::SockAddrIn(0u16, 0u16, net::in_addr_any!, 0u64)
+   srv_len = 16i32
+   libc::getsockname(probe_fd, &srv_sa, &srv_len)
+   srv_port = net::ntohs(Int(srv_sa.sin_port))
+   libc::close(probe_fd)
+
+   lim = config::default_limits!(
+      max_stream_buf = 12288,
+      max_blocking_jobs = 1,
+      max_outbound_tasks = 1,
+      drain_timeout = 1
+   )
+
+   allowed_origins: String{}
+   allowed_origins += "https://app.example.test"
+
+   mutate_route = (
+      edvin::with_encrypted_cookie_auth(SESSION_KEY, "sess", (v => v == "uid:alice")),
+      edvin::with_csrf_protection(CSRF_SECRET, allowed_origins),
+      csrf_mutate_handler
+   )
+
+   a = edvin::app("127.0.0.1", srv_port)
+      $> edvin::with_limits(lim)
+      $> edvin::with_trusted_proxies(proxies)
+      $> edvin::get("/ping", ping_handler)
+      $> edvin::post_upload("/upload", stream_upload_handler)
+      $> edvin::get("/stream-bytes", stream_download_handler)
+      $> edvin::get("/stream-sse", sse_live_handler)
+      $> edvin::ws("/ws-heavy", ws_echo_big)
+      $> edvin::get_blocking("/slow-block", slow_blocking_handler)
+      $> edvin::get_task("/slow-upstream", stalled_task_handler(up_port))
+      $> edvin::get("/auth/csrf", csrf_issue_handler)
+      $> edvin::post("/auth/mutate", mutate_route)
+      $> edvin::get("/proxy-info", proxy_inspect_handler(proxies))
+      $> edvin::get("/secure-only", (edvin::with_require_https(proxies), ping_handler))
+
+   srv = edvin::to_server(a, 1)!!
+
+   // --- 2. Streaming Uploads (Chunked + Early Header Reject + Mid-Stream Reject) ---
+   c_up = connect_nonblock(srv_port)
+   chunk_part = str::repeat("U", 3000)
+   hex_3000 = "bb8"
+   send_all(c_up, "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+   0..4 @
+      send_all(c_up, "${hex_3000}\r\n${chunk_part}\r\n")
+      server::server_step(srv, 0)
+   send_all(c_up, "0\r\n\r\n")
+   up_resp = pump_until_substr(srv, c_up, "uploaded=12000", 100)
+   assert(str::contains(up_resp, "HTTP/1.1 200 OK\r\n"), "streaming chunked upload returned 200 OK")
+   assert(str::contains(up_resp, "uploaded=12000;chunks="), "streaming upload consumed all 12000 bytes")
+
+   // Reuse same keep-alive socket for a follow-up request!
+   send_all(c_up, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   ping_after_up = pump_until_substr(srv, c_up, "pong", 50)
+   assert(str::contains(ping_after_up, "pong"), "keep-alive preserved after streaming upload")
+   libc::close(c_up)
+
+   // Early rejection at HeadReady (unread body does not need to be buffered)
+   c_up_rej = connect_nonblock(srv_port)
+   send_all(c_up_rej, "POST /upload HTTP/1.1\r\nHost: localhost\r\nX-Reject-Head: 1\r\nContent-Length: 1000000\r\n\r\nAAAA")
+   rej_head_resp = pump_until_substr(srv, c_up_rej, "Upload rejected", 80)
+   assert(str::contains(rej_head_resp, "HTTP/1.1 401 Unauthorized\r\n"), "early upload header rejection returned 401")
+   assert(str::contains(rej_head_resp, "Connection: close\r\n"), "early upload rejection closes connection")
+   libc::close(c_up_rej)
+
+   // Mid-stream rejection on forbidden chunk content
+   c_up_mid = connect_nonblock(srv_port)
+   send_all(c_up_mid, "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n9\r\nFORBIDDEN\r\n")
+   rej_mid_resp = pump_until_substr(srv, c_up_mid, "Chunk rejected", 80)
+   assert(str::contains(rej_mid_resp, "HTTP/1.1 422 Unprocessable Entity\r\n"), "mid-stream upload rejection returned 422")
+   libc::close(c_up_mid)
+
+   // --- 3. Bounded Streaming Response Backpressure Under Slow Consumer ---
+   c_slow_dl = connect_nonblock(srv_port)
+   send_all(c_slow_dl, "GET /stream-bytes HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   // Pump until `/stream-bytes` request head is dispatched and first chunk batch is queued
+   0..20 @
+      server::server_step(srv, 0)
+      stream_produced_chunks > 0 | -->
+
+   // Producer has 64 chunks (512 KiB) total, while `max_stream_buf = 12288` bounds the initial batch to 2 chunks!
+   assert(stream_produced_chunks > 0 && stream_produced_chunks !> 4,
+      "streaming response producer bounded by max_stream_buf high-water mark")
+
+   // Fast concurrent client is completely unblocked while slow download is paused
+   c_fast_peer = connect_nonblock(srv_port)
+   send_all(c_fast_peer, "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   fast_peer_resp = pump_until_substr(srv, c_fast_peer, "pong", 50)
+   assert(str::contains(fast_peer_peer_ok(fast_peer_resp), "pong"), "fast peer unblocked during slow stream")
+   libc::close(c_fast_peer)
+
+   // Even while serving `c_fast_peer` (without `c_slow_dl` reading a single byte yet),
+   // `c_slow_dl` only advances as the kernel socket buffer accepts batches, and drains cleanly once read:
+   saw_chunked_hdr' = <->
+   saw_final_chunk' = <->
+   total_dl_bytes' = 0
+   tail_win' = ++""
+   drain_tmp = {32768}
+   0..1000 @
+      server::server_step(srv, 0)
+      got_any' = <->
+      0..16 @
+         n = cabi::c_int(libc::recv(c_slow_dl, &drain_tmp, 32768, 0x40))
+         n !> 0 | -->
+         got_any' = <+>
+         total_dl_bytes' = total_dl_bytes' + n
+         ?drain_tmp = n
+         piece = drain_tmp(0..n)
+         !saw_chunked_hdr' && str::contains(piece, "Transfer-Encoding: chunked\r\n")
+            | saw_chunked_hdr' = <+>
+         comb = tail_win' + piece
+         str::contains(comb, "\r\n0\r\n\r\n")
+            |
+               saw_final_chunk' = <+>
+               -->
+         keep_from = %max(0, ?comb - 16)
+         tail_win' = ++comb(keep_from..)
+      saw_final_chunk' | -->
+      !got_any' | time::sleep_ms(1)
+   assert(stream_produced_chunks == 64, "all 64 stream chunks produced once consumer drained")
+   assert(total_dl_bytes' > 524288, "received full 512 KiB chunked payload")
+   assert(saw_chunked_hdr', "chunked header on stream response")
+   assert(saw_final_chunk', "terminating 0 CRLF CRLF chunk received")
+
+   // Streaming SSE check on same keep-alive connection
+   send_all(c_slow_dl, "GET /stream-sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   sse_raw = pump_until_substr(srv, c_slow_dl, "0\r\n\r\n", 100)
+   assert(str::contains(sse_raw, "Content-Type: text/event-stream"), "SSE content-type header")
+   assert(str::contains(sse_raw, "id: 3\nevent: tick\ndata: msg-3\n\n"), "SSE streamed events arrived")
+   libc::close(c_slow_dl)
+
+   // --- 4. WebSocket Send High-Water Mark Backpressure ---
+   c_ws = connect_nonblock(srv_port)
+   ws_upg = "GET /ws-heavy HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+   send_all(c_ws, ws_upg)
+   ws_hs = pump_until_substr(srv, c_ws, "\r\n\r\n", 80)
+   assert(str::contains(ws_hs, "101 Switching Protocols"), "WebSocket upgrade 101")
+
+   // Pipeline 12 frames at once (~2 KB reply each -> ~25 KB > 12 KB max_stream_buf)
+   ws_batch = {512}
+   12 @ idx =>
+      ws_batch += edvin::ws_encode_client_text("f${str::from_int(idx)}")
+   ws_batch += edvin::ws_encode_client_close!
+   send_all(c_ws, +ws_batch)
+   ws_replies = pump_until_substr(srv, c_ws, "echo:f11:", 250)
+   assert(str::contains(ws_replies, "echo:f0:") && str::contains(ws_replies, "echo:f11:"),
+      "all 12 pipelined WebSocket replies delivered across backpressure turns")
+   libc::close(c_ws)
+
+   // --- 5.Trusted Proxy & Cookie / CSRF / Auth Boundaries ---
+   c_sec = connect_nonblock(srv_port)
+   // Forwarded chain: client-spoofed 1.1.1.1 -> real client 198.51.100.25 -> internal proxy 10.0.0.9 -> loopback
+   send_all(c_sec, "GET /proxy-info HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 1.1.1.1, 198.51.100.25, 10.0.0.9\r\nX-Forwarded-Proto: https\r\n\r\n")
+   pinfo = pump_until_substr(srv, c_sec, "|https", 80)
+   assert(str::contains(pinfo, "198.51.100.25|https"), "right-to-left X-Forwarded-For strips trusted hops and rejects spoofed prefix")
+
+   // Untrusted peer check on direct RequestContext
+   untrusted_ctx = (
+      head = (
+         method = http::Method(Get),
+         raw_target = "/proxy-info",
+         path = "/proxy-info",
+         query = "",
+         version = http::Version(Http11),
+         headers = http::HeaderSpans(),
+         content_length = 0,
+         is_chunked = <->,
+         is_keep_alive = <+>,
+         peer_ip = "203.0.113.55"
+      ),
+      params = http::RouteParams(),
+      raw_buf = srv.workers(0)!!.conns.conns(0)!!.in_buf,
+      body = ""
+   )
+   assert(edvin::client_ip(untrusted_ctx, proxies) == "203.0.113.55", "untrusted peer ignores X-Forwarded-For")
+   assert(!edvin::is_https(untrusted_ctx, proxies), "untrusted peer cannot spoof https")
+
+   // Require HTTPS middleware: without X-Forwarded-Proto: https -> 403, with https -> 200
+   send_all(c_sec, "GET /secure-only HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   sec_403 = pump_until_substr(srv, c_sec, "HTTPS required", 80)
+   assert(str::contains(sec_403, "HTTP/1.1 403 Forbidden\r\n"), "with_require_https blocks cleartext HTTP")
+
+   send_all(c_sec, "GET /secure-only HTTP/1.1\r\nHost: localhost\r\nForwarded: for=198.51.100.25;proto=https\r\n\r\n")
+   sec_200 = pump_until_substr(srv, c_sec, "pong", 80)
+   assert(str::contains(sec_200, "HTTP/1.1 200 OK\r\n"), "with_require_https allows RFC 7239 proto=https from trusted proxy")
+
+   // Mint CSRF + encrypted session cookies
+   send_all(c_sec, "GET /auth/csrf HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   csrf_resp = pump_until_substr(srv, c_sec, "\r\n\r\n", 80)
+   0..20 @ server::server_step(srv, 0)
+   // Extract Set-Cookie values and body token
+   csrf_cookie' = ++""
+   sess_cookie' = ++""
+   csrf_tok' = ++""
+   lines = str::split(csrf_resp, "\r\n")
+   in_body' = <->
+   lines @ ln =>
+      in_body'
+         | (?ln > 0 | csrf_tok' = ln)
+         |
+            ?ln == 0
+               | in_body' = <+>
+               |
+                  str::starts_with(ln, "Set-Cookie: csrf_token=")
+                     |
+                        rest = ln(23..)
+                        semi = str::find(rest, ";") |_| ?rest
+                        csrf_cookie' = rest(0..semi)
+                  str::starts_with(ln, "Set-Cookie: sess=")
+                     |
+                        rest = ln(17..)
+                        semi = str::find(rest, ";") |_| ?rest
+                        sess_cookie' = rest(0..semi)
+
+   cookie_hdr = "Cookie: csrf_token=${csrf_cookie'}; sess=${sess_cookie'}"
+
+   // Cross-site Fetch Metadata rejected (403)
+   send_all(c_sec, "POST /auth/mutate HTTP/1.1\r\nHost: localhost\r\n${cookie_hdr}\r\nX-CSRF-Token: ${csrf_tok'}\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\n\r\n")
+   sfs_403 = pump_until_substr(srv, c_sec, "Fetch Metadata", 80)
+   assert(str::contains(sfs_403, "HTTP/1.1 403 Forbidden\r\n"), "Sec-Fetch-Site: cross-site blocked with 403")
+
+   // Disallowed Origin rejected (403)
+   send_all(c_sec, "POST /auth/mutate HTTP/1.1\r\nHost: localhost\r\n${cookie_hdr}\r\nX-CSRF-Token: ${csrf_tok'}\r\nOrigin: https://evil.example\r\nContent-Length: 0\r\n\r\n")
+   orig_403 = pump_until_substr(srv, c_sec, "Cross-origin", 80)
+   assert(str::contains(orig_403, "HTTP/1.1 403 Forbidden\r\n"), "untrusted Origin blocked with 403")
+
+   // Mismatched X-CSRF-Token rejected (403)
+   send_all(c_sec, "POST /auth/mutate HTTP/1.1\r\nHost: localhost\r\n${cookie_hdr}\r\nX-CSRF-Token: wrong-token\r\nOrigin: https://app.example.test\r\nContent-Length: 0\r\n\r\n")
+   tok_403 = pump_until_substr(srv, c_sec, "CSRF token", 80)
+   assert(str::contains(tok_403, "HTTP/1.1 403 Forbidden\r\n"), "mismatched CSRF token blocked with 403")
+
+   // Valid session + Same-Origin + matching signed CSRF double-submit -> 200 OK
+   send_all(c_sec, "POST /auth/mutate HTTP/1.1\r\nHost: localhost\r\n${cookie_hdr}\r\nX-CSRF-Token: ${csrf_tok'}\r\nOrigin: https://app.example.test\r\nSec-Fetch-Site: same-origin\r\nContent-Length: 0\r\n\r\n")
+   mut_200 = pump_until_substr(srv, c_sec, "mutated-ok", 80)
+   assert(str::contains(mut_200, "HTTP/1.1 200 OK\r\n"), "valid CSRF + AEAD session cookie succeeds with 200 OK")
+   libc::close(c_sec)
+
+   // --- 6. Overload Limits (`503` + `Retry-After`), `ServerStats`, & Bounded `server_drain` ---
+   c_blk1 = connect_nonblock(srv_port)
+   c_blk2 = connect_nonblock(srv_port)
+   send_all(c_blk1, "GET /slow-block HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   0..10 @ server::server_step(srv, 0)
+   send_all(c_blk2, "GET /slow-block HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   blk_503 = pump_until_substr(srv, c_blk2, "Retry-After: 1", 80)
+   assert(str::contains(blk_503, "HTTP/1.1 503 Service Unavailable\r\n"), "blocking pool saturation returns 503")
+   assert(str::contains(blk_503, "Retry-After: 1\r\n"), "blocking 503 includes Retry-After header")
+   blk_200 = pump_until_substr(srv, c_blk1, "blocking-done", 200)
+   assert(str::contains(blk_200, "blocking-done"), "admitted blocking job completed")
+   libc::close(c_blk1)
+   libc::close(c_blk2)
+
+   // Outbound saturation + stalled dependency during graceful drain
+   c_stalled_up = connect_nonblock(srv_port)
+   c_over_up = connect_nonblock(srv_port)
+   send_all(c_stalled_up, "GET /slow-upstream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   0..15 @ server::server_step(srv, 0)
+   send_all(c_over_up, "GET /slow-upstream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   out_503 = pump_until_substr(srv, c_over_up, "Retry-After: 1", 80)
+   assert(str::contains(out_503, "HTTP/1.1 503 Service Unavailable\r\n"), "outbound saturation returns 503")
+   libc::close(c_over_up)
+
+   st = edvin::server_stats(srv)
+   assert(st.rejected_blocking_jobs !< 1, "ServerStats recorded rejected_blocking_jobs")
+   assert(st.rejected_outbound_tasks !< 1, "ServerStats recorded rejected_outbound_tasks")
+
+   // Also open a stalled slowloris client before draining
+   c_slowloris = connect_nonblock(srv_port)
+   send_all(c_slowloris, "GET /ping HTTP/1.1\r\nHost: local")
+   0..10 @ server::server_step(srv, 0)
+
+   // Verify `server_drain` enforces its 150ms deadline despite stalled upstream & slowloris client,
+   // followed by `server_close` completing promptly without hanging!
+   drain_start = conn::monotonic_ms!
+   rem_stalled = edvin::server_drain(srv, 150)
+   server::server_close(srv)
+   drain_elapsed = conn::monotonic_ms! - drain_start
+   assert(rem_stalled !< 1, "stalled connections detected at drain deadline")
+   assert(drain_elapsed < 1500, "server_drain + server_close completed within bounded deadline under stalled dependencies")
+
+   libc::close(c_stalled_up)
+   libc::close(c_slowloris)
+   libc::close(up_lfd)
+
+   test::finish!
+   0
+
+fast_peer_peer_ok: String => String
+fast_peer_peer_ok = s => s
+
+main!

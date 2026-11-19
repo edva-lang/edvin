@@ -21,7 +21,12 @@
    time_to_complete_headers: Int,
    body_no_progress_timeout: Int,
    blocking_handler_deadline: Int,
-   requests_per_connection: Int
+   requests_per_connection: Int,
+   max_connections: Int,
+   max_blocking_jobs: Int,
+   max_outbound_tasks: Int,
+   max_stream_buf: Int,
+   drain_timeout: Int
 )
 
 #type ListenConfig: (
@@ -42,7 +47,8 @@
    listen: ListenConfig,
    limits: ServerLimits,
    sites: Sites,
-   log_file: String
+   log_file: String,
+   trusted_proxies: handler::TrustedProxies
 )
 
 default_limits: () => ServerLimits
@@ -55,7 +61,12 @@ default_limits = !=> (
    10,
    30,
    30,
-   100000
+   100000,
+   10000,
+   32,
+   64,
+   65536,
+   5
 )
 
 default_config: () => Config
@@ -63,7 +74,8 @@ default_config = !=> (
    ("127.0.0.1", 8080),
    default_limits!,
    Sites(),
-   ""
+   "",
+   handler::trusted_proxies_none!
 )
 
 // Configures std/log for this server instance: routes to cfg.log_file if set,
@@ -145,6 +157,7 @@ parse_method =
 parse_handler_mode: String => < router::HandlerMode | >
 parse_handler_mode =
    ["fast"] <+ router::HandlerMode(Fast) +>
+   ["stream"] <+ router::HandlerMode(Stream) +>
    ["blocking"] <+ router::HandlerMode(Blocking) +>
    | <-->
 
@@ -169,6 +182,19 @@ parse_config = src, filename =>
                         | --| <- "Invalid listen port in config: " + port_str +>
                      cfg'.listen = (addr, port_val)
                   | --| <- "Invalid non-integer port in config: " + port_str +>
+               ccl::get(ldoc, "trusted_proxies")
+                  | tp_csv =>
+                     tp_parsed = handler::parse_trusted_proxies_csv(tp_csv)
+                     tp_parsed
+                        | tp => cfg'.trusted_proxies = tp
+                        | tp_err => --| <- "Invalid trusted_proxies in listen section: " + tp_err +>
+
+         ccl::get(doc, "trusted_proxies")
+            | tp_csv =>
+               tp_parsed = handler::parse_trusted_proxies_csv(tp_csv)
+               tp_parsed
+                  | tp => cfg'.trusted_proxies = tp
+                  | tp_err => --| <- "Invalid trusted_proxies in config: " + tp_err +>
 
          // 1b. Optional log configuration (scalar `log = path` / `log_file = path`
          // or block `log =\n  file = path`)
@@ -209,6 +235,16 @@ parse_config = src, filename =>
                   "blocking_handler_deadline", cfg'.limits.blocking_handler_deadline)
                cfg'.limits.requests_per_connection = get_limit(lim_doc,
                   "requests_per_connection", cfg'.limits.requests_per_connection)
+               cfg'.limits.max_connections = get_limit(lim_doc,
+                  "max_connections", cfg'.limits.max_connections)
+               cfg'.limits.max_blocking_jobs = get_limit(lim_doc,
+                  "max_blocking_jobs", cfg'.limits.max_blocking_jobs)
+               cfg'.limits.max_outbound_tasks = get_limit(lim_doc,
+                  "max_outbound_tasks", cfg'.limits.max_outbound_tasks)
+               cfg'.limits.max_stream_buf = get_limit(lim_doc,
+                  "max_stream_buf", cfg'.limits.max_stream_buf)
+               cfg'.limits.drain_timeout = get_limit(lim_doc,
+                  "drain_timeout", cfg'.limits.drain_timeout)
 
          // 3. Sites section
          sites_sec = ccl::get_section(doc, "sites")
@@ -300,7 +336,7 @@ validate_with_registry = cfg, reg =>
    cfg.sites @ site =>
       site.router @ r =>
          r.mode
-            [Fast]
+            [Fast, Stream]
                !handler::has_fast(reg, r.handler_name)
                   |
                      err' = "Site '" + site.host + "' route '" + r.name +

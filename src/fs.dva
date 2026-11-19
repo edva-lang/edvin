@@ -14,6 +14,17 @@
 #foreign("c")
    calloc : (count: Int, size: Int) => Addr
    memcmp : (s1: Addr, s2: Addr, n: Int) => i32
+   pread  : (fd: Int, buf: Addr, count: Int, offset: Int) => Int
+
+#private #type(packed) IoVec (
+   iov_base: Addr,
+   iov_len:  Int
+)
+
+#private #type(packed) ProbeWord (
+   b0: u8,
+   b1: u8
+)
 
 #private #type(packed) OpenHow (
    flags:   u64,
@@ -67,6 +78,8 @@ O_RDONLY = 0
 O_NONBLOCK = 0o4000
 O_DIRECTORY = 0o200000
 O_CLOEXEC = 0o2000000
+SYS_PREADV2 = 327
+RWF_NOWAIT = 8
 SYS_OPENAT2 = 437
 
 #type FileMeta: (
@@ -175,32 +188,63 @@ read_file_range = fd, offset, length =>
       | length == 0
          | <+ "" ->
          |
-            seek_rc = libc::lseek(fd, offset, 0)
-            seek_rc < 0
-               | <- "lseek failed" +>
+            out_b = {length}
+            raw = &out_b
+            total' = 0
+            err' = <->
+            0.. @
+               total' !< length | -->
+               rem = length - total'
+               n = pread(fd, raw + total', rem, offset + total')
+               n < 0
+                  |
+                     err_no = libc::errno!
+                     err_no == 4 | --^
+                     err' = <+>
+                     -->
+                  |
+                     n == 0 | -->
+                     total' = total' + n
+            err'
+               | <- "pread failed" +>
                |
-                  out_b = {length}
-                  raw = &out_b
-                  total' = 0
-                  err' = <->
-                  0.. @
-                     total' !< length | -->
-                     rem = length - total'
-                     n = libc::read(fd, raw + total', rem)
-                     n < 0
-                        |
-                           err_no = libc::errno!
-                           err_no == 4 | --^
-                           err' = <+>
-                           -->
-                        |
-                           n == 0 | -->
-                           total' = total' + n
-                  err'
-                     | <- "read failed" +>
-                     |
-                        ?out_b = total'
-                        <+ +out_b ->
+                  ?out_b = total'
+                  <+ +out_b ->
+
+// Attempts a nonblocking page-cache read via Linux `preadv2(..., RWF_NOWAIT)`.
+// - Warm page cache hit: returns `<+ String ->` in a single syscall (no `lseek`).
+// - Cold page cache miss (`EAGAIN == 11`): returns `<- 11 +>` immediately without blocking.
+// - Unsupported filesystem or partial read: falls back to synchronous `read_file_range` (`pread`),
+//   returning `<- -1 +>` only on hard I/O failure.
+try_read_range_nowait: Int, Int, Int => < String | Int >
+try_read_range_nowait = fd, offset, length =>
+   fd < 0 || length < 0 | --| <- -1 +>
+   length == 0 | --| <+ "" ->
+   out_b = {length}
+   raw = &out_b
+   iov = IoVec(raw, length)
+   n = libc::syscall(SYS_PREADV2, Addr(fd), &iov, Addr(1), Addr(offset), Addr(0), Addr(RWF_NOWAIT))
+   n == length
+      |
+         ?out_b = length
+         --| <+ +out_b ->
+   n < 0
+      |
+         err_no = libc::errno!
+         err_no == 11 | --| <- 11 +>
+   read_file_range(fd, offset, length)
+      | s => <+ s ->
+      | <- -1 +>
+
+// Probes whether the page at `offset` in `fd` is resident in kernel page cache via `RWF_NOWAIT`.
+// Returns `<->` ONLY when the kernel reports `-EAGAIN` (genuinely cold page on storage).
+is_page_resident_nowait: Int, Int => <>
+is_page_resident_nowait = fd, offset =>
+   fd < 0 | --| <+>
+   probe_b = ProbeWord(0u8, 0u8)
+   iov = IoVec(&probe_b, 1)
+   n = libc::syscall(SYS_PREADV2, Addr(fd), &iov, Addr(1), Addr(offset), Addr(0), Addr(RWF_NOWAIT))
+   !(n < 0 && libc::errno! == 11)
 
 read_text_file: String => < String | String >
 read_text_file = path =>
@@ -558,10 +602,10 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                      payload = (file_path, r.start, rlen, fd)
                      (status = 206, headers = hdrs206, body = http::ResponseBody(File, payload))
                   |
-                     read_res = read_file_range(fd, r.start, rlen)
-                     libc::close(fd)
-                     read_res
+                     nw_res = try_read_range_nowait(fd, r.start, rlen)
+                     nw_res
                         | body_chunk =>
+                           libc::close(fd)
                            hdrs206 = http::Headers()
                            hdrs206 += http::new_header("Content-Type", content_type)
                            cr_val = "bytes " + str::from_int(r.start) + "-" +
@@ -572,7 +616,23 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                            hdrs206 += http::new_header("ETag", etag_val)
                            ?mtime_str > 0 | hdrs206 += http::new_header("Last-Modified", mtime_str)
                            (status = 206, headers = hdrs206, body = http::ResponseBody(Bytes, body_chunk))
-                        | http::response_error(500, _)
+                        | code =>
+                           code == 11
+                              |
+                                 hdrs206 = http::Headers()
+                                 hdrs206 += http::new_header("Content-Type", content_type)
+                                 cr_val = "bytes " + str::from_int(r.start) + "-" +
+                                    str::from_int(r.end) + "/" + str::from_int(meta.size)
+                                 hdrs206 += http::new_header("Content-Range", cr_val)
+                                 hdrs206 += http::new_header("Content-Length", str::from_int(rlen))
+                                 hdrs206 += http::new_header("Accept-Ranges", "bytes")
+                                 hdrs206 += http::new_header("ETag", etag_val)
+                                 ?mtime_str > 0 | hdrs206 += http::new_header("Last-Modified", mtime_str)
+                                 payload = (file_path, r.start, rlen, fd)
+                                 (status = 206, headers = hdrs206, body = http::ResponseBody(File, payload))
+                              |
+                                 libc::close(fd)
+                                 http::response_error(500, "pread failed")
       |
          // Normal 200 OK
          is_head = head.method [Head]
@@ -598,10 +658,10 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                      payload = (file_path, 0, meta.size, fd)
                      (status = 200, headers = hdrs200, body = http::ResponseBody(File, payload))
                   |
-                     read_res = read_file_range(fd, 0, meta.size)
-                     libc::close(fd)
-                     read_res
+                     nw_res = try_read_range_nowait(fd, 0, meta.size)
+                     nw_res
                         | file_bytes =>
+                           libc::close(fd)
                            hdrs200 = http::Headers()
                            hdrs200 += http::new_header("Content-Type", content_type)
                            hdrs200 += http::new_header("Content-Length", str::from_int(meta.size))
@@ -609,5 +669,18 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                            hdrs200 += http::new_header("ETag", etag_val)
                            ?mtime_str > 0 | hdrs200 += http::new_header("Last-Modified", mtime_str)
                            (status = 200, headers = hdrs200, body = http::ResponseBody(Bytes, file_bytes))
-                        | http::response_error(500, _)
+                        | code =>
+                           code == 11
+                              |
+                                 hdrs200 = http::Headers()
+                                 hdrs200 += http::new_header("Content-Type", content_type)
+                                 hdrs200 += http::new_header("Content-Length", str::from_int(meta.size))
+                                 hdrs200 += http::new_header("Accept-Ranges", "bytes")
+                                 hdrs200 += http::new_header("ETag", etag_val)
+                                 ?mtime_str > 0 | hdrs200 += http::new_header("Last-Modified", mtime_str)
+                                 payload = (file_path, 0, meta.size, fd)
+                                 (status = 200, headers = hdrs200, body = http::ResponseBody(File, payload))
+                              |
+                                 libc::close(fd)
+                                 http::response_error(500, "pread failed")
 

@@ -99,7 +99,7 @@ serialize_into = res, head_opt, out =>
                      out += "\r\n"
          out += "\r\n"
          !is_head' | out += body_str
-      [Stream]
+      [Stream, Streamed]
          !has_te' | out += "Transfer-Encoding: chunked\r\n"
          out += "\r\n"
       [File fp]
@@ -110,13 +110,27 @@ serialize_into = res, head_opt, out =>
                out += "\r\n"
          out += "\r\n"
 
+// Appends a single chunk in chunked transfer encoding directly into `out`.
+serialize_chunk_into: String, Builder => ()
+serialize_chunk_into = chunk, out =>
+   clen = ?chunk
+   clen == 0
+      |
+         out += "0\r\n\r\n"
+         --|
+   out += hex_lower(clen)
+   out += "\r\n"
+   out += chunk
+   out += "\r\n"
+
 // Format a single chunk in chunked transfer encoding.
 serialize_chunk: String => String
 serialize_chunk = chunk =>
    clen = ?chunk
    clen == 0 | --| "0\r\n\r\n"
-   hex = hex_lower(clen)
-   hex + "\r\n" + chunk + "\r\n"
+   out = {clen + 24}
+   serialize_chunk_into(chunk, out)
+   +out
 
 // Format end of chunked stream.
 serialize_last_chunk: () => String

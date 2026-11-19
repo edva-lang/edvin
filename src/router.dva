@@ -17,6 +17,7 @@
 
 #type HandlerMode <
    Fast,
+   Stream,
    Blocking
 >
 
@@ -28,7 +29,8 @@
    handler_name: String,
    mode: HandlerMode,
    fast_cb: < (handler::RequestContext => handler::FastOutcome) | >,
-   blocking_cb: < (handler::OwnedRequest => http::Response) | >
+   blocking_cb: < (handler::OwnedRequest => http::Response) | >,
+   stream_body: <>
 )
 
 #type Routes Route{}
@@ -135,7 +137,8 @@ add_route = router, name, method, pattern, handler_name, mode =>
          ?ambig_err' > 0
             | <- ambig_err' ->
             |
-               r = Route(name, method, pattern, segs, handler_name, mode, <-->, <-->)
+               is_stream = mode [Stream]
+               r = Route(name, method, pattern, segs, handler_name, mode, <-->, <-->, is_stream)
                router += r
                <++>
       | err => <- err ->
@@ -147,14 +150,16 @@ bind_handlers = router, reg =>
       r = router(i)!!
       fcb' = r.fast_cb
       bcb' = r.blocking_cb
+      sb' = r.stream_body
       r.mode
-         [Fast]
+         [Fast, Stream]
             h_opt = handler::get_fast(reg, r.handler_name)
             h_opt | h => (fcb' = <+ h +>)
+            sb' = sb' || handler::is_stream_fast(reg, r.handler_name)
          [Blocking]
             b_opt = handler::get_blocking(reg, r.handler_name)
             b_opt | b => (bcb' = <+ b +>)
-      router(i) = r(fast_cb = fcb', blocking_cb = bcb') !| _
+      router(i) = r(fast_cb = fcb', blocking_cb = bcb', stream_body = sb') !| _
 
 // Matches a method and path against registered routes.
 // Literal segments take precedence over parameters.

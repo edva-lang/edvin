@@ -44,7 +44,8 @@
    headers: HeaderSpans,
    content_length: Int,
    is_chunked: <>,
-   is_keep_alive: <>
+   is_keep_alive: <>,
+   peer_ip: String
 )
 
 #type Header: (
@@ -68,10 +69,13 @@
    fd: Int
 )
 
+#type StreamProducer (() => < String | >)
+
 #type ResponseBody <
    Empty,
    Bytes(String),
    Stream,
+   Streamed(StreamProducer),
    File(FilePayload)
 >
 
@@ -184,6 +188,46 @@ get_header = rb, spans, name =>
 has_header: ring_buf::RingBuf, HeaderSpans, String => <>
 has_header = rb, spans, name =>
    <>(get_header(rb, spans, name))
+
+// Checks whether an ASCII string equals `target` case-insensitively without allocation.
+ascii_eq_ci: String, String => <>
+ascii_eq_ci = s, target =>
+   ?s != ?target | --| <->
+   ?target @ i =>
+      c1 = s(i) ['A...'Z] | s(i) + 32 | s(i)
+      c2 = target(i) ['A...'Z] | target(i) + 32 | target(i)
+      c1 != c2 | --| <->
+   <+>
+
+// Checks whether a comma-separated HTTP header value (such as `Connection`) contains `token`
+// case-insensitively with optional whitespace trimmed around each list element (RFC 9110 §5.6.1).
+header_has_token_ci: String, String => <>
+header_has_token_ci = raw, token =>
+   rlen = ?raw
+   rlen == 0 | --| <->
+   start' = 0
+   0.. @
+      start' !< rlen | -->
+      comma' = rlen
+      idx' = start'
+      0.. @
+         idx' !< rlen | -->
+         raw(idx') == ',
+            |
+               comma' = idx'
+               -->
+         idx' = idx' + 1
+      lo' = start'
+      0.. @
+         lo' !< comma' | -->
+         raw(lo') ['\s, '\t] | (lo' = lo' + 1) | -->
+      hi' = comma'
+      0.. @
+         hi' !> lo' | -->
+         raw(hi' - 1) ['\s, '\t] | (hi' = hi' - 1) | -->
+      hi' > lo' && ascii_eq_ci(raw(lo'..hi'), token) | --| <+>
+      start' = comma' + 1
+   <->
 
 // Percent-decodes a string via std/url. Rejects invalid escapes or embedded NUL bytes.
 percent_decode: String => < String | >
@@ -412,6 +456,92 @@ with_encrypted_cookie = res, key, name, value, attrs =>
    encrypt_cookie_val(key, name, value)
       | enc => with_cookie(res, name, enc, attrs)
       | res
+
+// Builds RFC 6265bis `SameSite=Strict; HttpOnly; Path=/` cookie attributes.
+cookie_attrs_strict: <>, Int => String
+cookie_attrs_strict = secure, max_age_sec =>
+   b = {96}
+   b += "Path=/; HttpOnly; SameSite=Strict"
+   secure | b += "; Secure"
+   max_age_sec > 0 | b += "; Max-Age=${str::from_int(max_age_sec)}"
+   +b
+
+// Builds RFC 6265bis `SameSite=Lax; HttpOnly; Path=/` cookie attributes.
+cookie_attrs_lax: <>, Int => String
+cookie_attrs_lax = secure, max_age_sec =>
+   b = {96}
+   b += "Path=/; HttpOnly; SameSite=Lax"
+   secure | b += "; Secure"
+   max_age_sec > 0 | b += "; Max-Age=${str::from_int(max_age_sec)}"
+   +b
+
+// Validates RFC 6265bis `__Host-` and `__Secure-` cookie prefix invariants against `attrs`:
+// - `__Host-` requires `Secure`, `Path=/`, and forbids `Domain=`.
+// - `__Secure-` requires `Secure`.
+validate_cookie_prefix: String, String => <>
+validate_cookie_prefix = name, attrs =>
+   low = str::lower(attrs)
+   has_secure = str::contains(low, "secure")
+   has_domain = str::contains(low, "domain=")
+   has_root_path = str::contains(low, "path=/") && !str::contains(low, "path=/_")
+   str::starts_with(name, "__Host-")
+      | --| (has_secure && has_root_path && !has_domain)
+   str::starts_with(name, "__Secure-")
+      | --| has_secure
+   <+>
+
+// Generates a fresh 128-bit cryptographic CSRF token encoded as URL-safe Base64.
+mint_csrf_token: () => < String | >
+mint_csrf_token = !=>
+   crypto::random_bytes(16)
+      | raw => <+ base64::encode(raw, base64::Flavor(Url)) +>
+      | <-->
+
+// Attaches a signed double-submit CSRF cookie (`csrf_token`) with `SameSite=Lax; HttpOnly; Path=/`.
+with_csrf_cookie: Response, String, String, <> => Response
+with_csrf_cookie = res, secret, token, secure =>
+   with_signed_cookie(res, secret, "csrf_token", token, cookie_attrs_lax(secure, 0))
+
+// Constructs a bounded chunked streaming HTTP response (`200 OK`) driven incrementally by `producer`.
+// Each invocation of `producer!` yields `<+ chunk +>` or `<-->` at end-of-stream.
+ok_stream: String, (() => < String | >) => Response
+ok_stream = ctype, producer =>
+   hdrs = Headers()
+   hdrs += ("Content-Type", ctype)
+   (200, hdrs, ResponseBody(Streamed, producer))
+
+// Constructs a bounded streaming Server-Sent Events (`text/event-stream`) response driven by `producer`.
+ok_sse_stream: (() => < String | >) => Response
+ok_sse_stream = producer =>
+   hdrs = Headers()
+   hdrs += ("Content-Type", "text/event-stream; charset=utf-8")
+   hdrs += ("Cache-Control", "no-cache")
+   hdrs += ("X-Accel-Buffering", "no")
+   (200, hdrs, ResponseBody(Streamed, producer))
+
+// Streams a list of chunks incrementally via bounded chunked transfer encoding.
+ok_stream_chunks: String, String{} => Response
+ok_stream_chunks = ctype, chunks =>
+   cur = Int{}()
+   cur += 0
+   ok_stream(ctype, (!=>
+      idx = cur(0)!!
+      idx !< ?chunks | --| <-->
+      cur(0) = idx + 1 !| _
+      <+ chunks(idx)!! +>
+   ))
+
+// Streams a list of `SseEvent` frames incrementally via bounded `text/event-stream` chunked transfer.
+ok_sse_event_stream: SseEvents => Response
+ok_sse_event_stream = evs =>
+   cur = Int{}()
+   cur += 0
+   ok_sse_stream(!=>
+      idx = cur(0)!!
+      idx !< ?evs | --| <-->
+      cur(0) = idx + 1 !| _
+      <+ sse_encode_event(evs(idx)!!) +>
+   )
 
 err_bad_request: String => HttpError
 err_bad_request = msg => (400, msg)

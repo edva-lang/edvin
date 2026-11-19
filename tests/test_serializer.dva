@@ -35,7 +35,8 @@ main = !=>
       headers = http::HeaderSpans(),
       content_length = 0,
       is_chunked = <->,
-      is_keep_alive = <+>
+      is_keep_alive = <+>,
+      peer_ip = "127.0.0.1"
    )
    s_head = serializer::serialize_response(res1, <+ head_req +>)
    assert(contains_str(s_head, "HTTP/1.1 200 OK\r\n"), "HEAD status line")

@@ -1,7 +1,6 @@
 // src/parser.dva - Incremental HTTP/1.1 request head, body, and trailer parser.
 
 #use const
-#use libc
 #use str
 #use ./ring_buf
 #use ./http
@@ -56,7 +55,8 @@ empty_head = !=> (
    http::HeaderSpans(),
    -1,
    <->,
-   <+>
+   <+>,
+   ""
 )
 
 new_parser: ParserLimits => Parser
@@ -92,6 +92,14 @@ reset_for_next = p =>
    p.trailer_bytes = 0
    p.trailer_count = 0
 
+// RFC 9110 §5.6.2 token character (`tchar`).
+is_tchar: Int => <>
+is_tchar = [48...57, 65...90, 97...122, 33, 35...39, 42, 43, 45, 46, 94...96, 124, 126]
+
+// Valid field-content / extension byte (VCHAR / obs-text / SP / HTAB; rejects NUL, CR, LF, CTL, DEL).
+is_field_vchar_or_ws: Int => <>
+is_field_vchar_or_ws = ch => (ch !< 32 && ch != 127) || ch == 9
+
 // Finds index of next newline '\n' in rb starting at logical offset `from`.
 // Returns <+ pos +> or <--> using SIMD-accelerated find_byte.
 find_newline: ring_buf::RingBuf, Int => < Int | >
@@ -122,29 +130,33 @@ step_req_line = p, rb =>
                p.phase = ParserPhase(Failed)
                --| http::ParseOutcome(Error, (414, "Request-URI Too Long"))
 
-         // Strip trailing \r if present
-         end_pos' = nl_pos
-         end_pos' > 0
+         // RFC 9112 §2.2: strict CRLF required; reject bare LF to prevent proxy desync.
+         has_cr = nl_pos > 0 && ((ring_buf::peek(rb, nl_pos - 1) |_| 0) == 13)
+         !has_cr
             |
-               prev = ring_buf::peek(rb, end_pos' - 1)
-               prev | pv =>
-                  pv == 13 | end_pos' = end_pos' - 1
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (400, "Bare LF in request line"))
 
-         line_str = ring_buf::extract_string(rb, 0, end_pos')
-         // Parse method, target, version separated by single spaces
+         end_pos = nl_pos - 1
+         line_str = ring_buf::extract_string(rb, 0, end_pos)
+
+         // Parse method, target, version separated by single SP (0x20) with no extra spaces or CTLs.
          sp1' = -1
          sp2' = -1
-         llen = ?line_str
-         llen @ i =>
-            line_str(i) == '\s
+         extra_sp' = <->
+         bad_ctl' = <->
+         line_str @ ch, i =>
+            ch == '\s
                |
                   sp1' < 0
                      | sp1' = i
                      | sp2' < 0
                         | sp2' = i
-                        | -->
+                        | extra_sp' = <+>
+               |
+                  (ch < 33 || ch == 127) | bad_ctl' = <+>
 
-         sp1' !> 0 || sp2' !> sp1'
+         extra_sp' || bad_ctl' || sp1' !> 0 || sp2' !> (sp1' + 1) || sp2' + 1 !< ?line_str
             |
                p.phase = ParserPhase(Failed)
                --| http::ParseOutcome(Error, (400, "Malformed Request Line"))
@@ -153,21 +165,41 @@ step_req_line = p, rb =>
          target_str = line_str((sp1' + 1)..sp2')
          ver_str = line_str((sp2' + 1)..)
 
-         method = http::str_to_method(m_str)
+         // Validate method token (`1*tchar`).
+         m_str @ mc =>
+            !is_tchar(mc)
+               |
+                  p.phase = ParserPhase(Failed)
+                  --| http::ParseOutcome(Error, (400, "Invalid HTTP Method Token"))
+
+         // Validate origin-form (`/path`) or asterisk-form (`OPTIONS *`).
+         valid_target = target_str(0) == '/ || (target_str == "*" && m_str == "OPTIONS")
+         !valid_target
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (400, "Invalid Request Target"))
+
+         // Distinguish syntactically valid unsupported HTTP/d.d (505) from malformed version (400).
          ver = ver_str
             ["HTTP/1.1"] http::Version(Http11)
             ["HTTP/1.0"] http::Version(Http10)
             | http::Version(Unknown)
 
          ver [Unknown]
-            p.phase = ParserPhase(Failed)
-            --| http::ParseOutcome(Error, (505, "HTTP Version Not Supported"))
+            |
+               is_http_ver_shape = ?ver_str == 8 && ver_str(0..5) == "HTTP/" &&
+                  str::is_digit(ver_str(5)) && ver_str(6) == '. && str::is_digit(ver_str(7))
+               p.phase = ParserPhase(Failed)
+               is_http_ver_shape
+                  | --| http::ParseOutcome(Error, (505, "HTTP Version Not Supported"))
+                  | --| http::ParseOutcome(Error, (400, "Malformed HTTP Version"))
+
+         method = http::str_to_method(m_str)
 
          // Split target into path and query
          q_pos' = -1
-         tlen = ?target_str
-         tlen @ i =>
-            target_str(i) == '? | (q_pos' = i; -->)
+         target_str @ tc, i =>
+            tc == '? | (q_pos' = i; -->)
 
          path = q_pos' < 0 | target_str | target_str(0..q_pos')
          query = q_pos' < 0 | "" | target_str((q_pos' + 1)..)
@@ -179,7 +211,7 @@ step_req_line = p, rb =>
          p.head.version = ver
          p.head.headers = http::HeaderSpans()
 
-         // Advance bytes_scanned past newline
+         // Advance bytes_scanned past CRLF
          p.bytes_scanned = nl_pos + 1
          p.headers_start = p.bytes_scanned
          p.scan_cursor = p.bytes_scanned
@@ -210,19 +242,24 @@ step_headers = p, rb =>
                   res' = http::ParseOutcome(Error, (431, "Request Header Fields Too Large"))
                   -->
 
-            // Check if empty line (end of headers)
-            prev_cr = ring_buf::peek(rb, line_start) | v => v == 13 | <->
-            is_empty = line_len == 0 || (line_len == 1 && prev_cr)
-            is_empty
+            // Require strict CRLF on every header line and empty terminator line.
+            has_cr = line_len > 0 && ((ring_buf::peek(rb, nl_pos - 1) |_| 0) == 13)
+            !has_cr
                |
-                  // Advance past newline
+                  p.phase = ParserPhase(Failed)
+                  res' = http::ParseOutcome(Error, (400, "Bare LF in header section"))
+                  -->
+
+            line_len == 1
+               |
+                  // Empty `\r\n` terminates headers
                   p.bytes_scanned = nl_pos + 1
                   p.scan_cursor = p.bytes_scanned
                   res' = finish_headers(p, rb)
                   -->
                |
-                  // Parse single header line: Name: Value
-                  status = parse_header_line(p, rb, line_start, nl_pos)
+                  // Parse single header line: Name: Value\r\n (rejects obs-fold and space before ':')
+                  status = parse_header_line(p, rb, line_start, nl_pos - 1)
                   status != 0
                      |
                         p.phase = ParserPhase(Failed)
@@ -233,7 +270,6 @@ step_headers = p, rb =>
                         p.scan_cursor = p.bytes_scanned
          |
             p.scan_cursor = ring_buf::count(rb)
-            // No newline yet
             (ring_buf::count(rb) - p.headers_start) > p.limits.max_headers_size
                |
                   p.phase = ParserPhase(Failed)
@@ -243,93 +279,154 @@ step_headers = p, rb =>
             -->
    res'
 
+// Parses a single CRLF-stripped header line `[start_pos..val_end)` into `p.head.headers`.
 parse_header_line: Parser, ring_buf::RingBuf, Int, Int => Int
-parse_header_line = p, rb, start_pos, end_pos =>
+parse_header_line = p, rb, start_pos, val_end =>
    ?p.head.headers !< p.limits.max_headers_count
       | --| 431
 
-   // Strip trailing \r
-   val_end' = end_pos
-   val_end' > start_pos
-      |
-         pv = ring_buf::peek(rb, val_end' - 1)
-         pv | v =>
-            v == 13 | val_end' = val_end' - 1
+   val_end' = val_end
 
-   // Find colon ':'
+   // Find colon ':' within `[start_pos..val_end')`
    colon_opt = ring_buf::find_byte(rb, start_pos, 58)
-   colon_pos = colon_opt | c => c | -1
-   colon_pos < 0 || colon_pos !< val_end' | --| 400
+   colon_pos = colon_opt |_| -1
+   colon_pos !> start_pos || colon_pos !< val_end' | --| 400
 
    name_len = colon_pos - start_pos
-   name_len == 0 | --| 400
 
-   invalid_name' = <->
+   // Field name must be `1*tchar` (automatically rejects obs-fold leading SP/HTAB and BWS before ':')
    name_len @ i =>
       ch = rb.buf((rb.r_head + start_pos + i) % rb.cap)
-      ch ![48...57, 65...90, 97...122, 33, 35...39, 42, 43, 45, 46, 94...96, 124, 126]
-         | (invalid_name' = <+>; -->)
-   invalid_name' | --| 400
-   invalid_value' = <->
+      !is_tchar(ch) | --| 400
+
+   // Field value must not contain bare CR, NUL, or control chars other than HTAB
    (val_end' - colon_pos - 1) @ i =>
       ch = rb.buf((rb.r_head + colon_pos + 1 + i) % rb.cap)
-      (ch < 32 && ch != 9) || ch == 127 | (invalid_value' = <+>; -->)
-   invalid_value' | --| 400
+      !is_field_vchar_or_ws(ch) | --| 400
 
-   // Trim leading whitespace from value
+   // Trim leading OWS (`SP` / `HTAB`) from value
    val_start' = colon_pos + 1
    0.. @
       val_start' !< val_end' | -->
       c = ring_buf::peek(rb, val_start')!!
       c [32, 9] (val_start' = val_start' + 1) | -->
 
-   // Trim trailing whitespace from value
+   // Trim trailing OWS (`SP` / `HTAB`) from value
    0.. @
       val_end' !> val_start' | -->
       c = ring_buf::peek(rb, val_end' - 1)!!
       c [32, 9] (val_end' = val_end' - 1) | -->
 
-   val_len = val_end' - val_start'
-   val_len < 0 | val_len = 0
-
-   span = (start_pos, name_len, val_start', val_len)
-   p.head.headers += span
+   val_len = %max(0, val_end' - val_start')
+   p.head.headers += (start_pos, name_len, val_start', val_len)
    0
 
 str_eq_ci: String, String => <>
-str_eq_ci = s, target =>
-   ?s != ?target | --| <->
-   diff' = <->
-   ?target @ i =>
-      c1 = s(i)
-      c2 = target(i)
-      b1 = c1 ['A...'Z] | c1 + 32 | c1
-      b2 = c2 ['A...'Z] | c2 + 32 | c2
-      b1 != b2 | (diff' = <+>; -->)
-   !diff'
+str_eq_ci = s, target => http::ascii_eq_ci(s, target)
+
+// Validates RFC 9112 §3.2 `Host` header span directly in `rb` without allocating a `String`.
+is_valid_host_span: ring_buf::RingBuf, http::HeaderSpan => <>
+is_valid_host_span = rb, sp =>
+   hlen = sp.val_len
+   hlen == 0 | --| <+>
+   vstart = sp.val_start
+   first_c = rb.buf((rb.r_head + vstart) % rb.cap)
+   colon' = -1
+   multi_colon' = <->
+   close_br' = -1
+   hlen @ i =>
+      c = rb.buf((rb.r_head + vstart + i) % rb.cap)
+      c ['\s, '\t, '/, '\\, '@] || c < 33 || c == 127 | --| <->
+      c == '] && close_br' < 0 | close_br' = i
+      c == ':
+         |
+            colon' < 0 | (colon' = i) | (multi_colon' = <+>)
+   first_c == '[
+      |
+         close_br' < 2 | --| <->
+         close_br' + 1 == hlen | --| <+>
+         rb.buf((rb.r_head + vstart + close_br' + 1) % rb.cap) != ': | --| <->
+         p_start = close_br' + 2
+         p_start !< hlen | --| <->
+         port_val' = 0
+         p_start..hlen @ pi =>
+            pc = rb.buf((rb.r_head + vstart + pi) % rb.cap)
+            !str::is_digit(pc) | --| <->
+            port_val' = port_val' * 10 + (pc - '0)
+            port_val' > 65535 | --| <->
+         port_val' !< 1
+      |
+         multi_colon' || colon' == 0 | --| <->
+         colon' < 0 | --| <+>
+         p_start = colon' + 1
+         p_start !< hlen | --| <->
+         port_val' = 0
+         p_start..hlen @ pi =>
+            pc = rb.buf((rb.r_head + vstart + pi) % rb.cap)
+            !str::is_digit(pc) | --| <->
+            port_val' = port_val' * 10 + (pc - '0)
+            port_val' > 65535 | --| <->
+         port_val' !< 1
 
 finish_headers: Parser, ring_buf::RingBuf => http::ParseOutcome
 finish_headers = p, rb =>
-   // Reject duplicate framing fields before looking up their values. Never
-   // let the choice of first/last header determine request boundaries.
+   // Single-pass header classification: detect duplicates and locate Host, Content-Length,
+   // Transfer-Encoding, and Connection spans without scanning `p.head.headers` four times.
    cl_count' = 0
    te_count' = 0
-   p.head.headers @ h =>
-      h.name_len == 14 && ring_buf::match_case_insensitive(rb, h.name_start, "content-length")
-         | cl_count' = cl_count' + 1
-      h.name_len == 17 && ring_buf::match_case_insensitive(rb, h.name_start, "transfer-encoding")
-         | te_count' = te_count' + 1
+   host_count' = 0
+   cl_idx' = -1
+   te_idx' = -1
+   host_idx' = -1
+   conn_idx' = -1
+   p.head.headers @ h, idx =>
+      h.name_len
+         [4]
+            ring_buf::match_case_insensitive(rb, h.name_start, "host")
+               |
+                  host_count' = host_count' + 1
+                  host_idx' = idx
+         [10]
+            conn_idx' < 0 && ring_buf::match_case_insensitive(rb, h.name_start, "connection")
+               | conn_idx' = idx
+         [14]
+            ring_buf::match_case_insensitive(rb, h.name_start, "content-length")
+               |
+                  cl_count' = cl_count' + 1
+                  cl_idx' = idx
+         [17]
+            ring_buf::match_case_insensitive(rb, h.name_start, "transfer-encoding")
+               |
+                  te_count' = te_count' + 1
+                  te_idx' = idx
+         | _
+
    cl_count' > 1 || te_count' > 1
       |
          p.phase = ParserPhase(Failed)
          --| http::ParseOutcome(Error, (400, "Duplicate framing header"))
-   p.head_end = p.bytes_scanned
-   // Validate framing: Content-Length and Transfer-Encoding
-   te_opt = http::get_header(rb, p.head.headers, "transfer-encoding")
-   cl_opt = http::get_header(rb, p.head.headers, "content-length")
 
-   has_te = <>(te_opt)
-   has_cl = <>(cl_opt)
+   host_count' > 1
+      |
+         p.phase = ParserPhase(Failed)
+         --| http::ParseOutcome(Error, (400, "Duplicate Host header"))
+
+   (p.head.version [Http11]) && host_count' == 0
+      |
+         p.phase = ParserPhase(Failed)
+         --| http::ParseOutcome(Error, (400, "Missing Host header in HTTP/1.1 request"))
+
+   host_idx' !< 0
+      |
+         !is_valid_host_span(rb, p.head.headers(host_idx')!!)
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (400, "Invalid Host header value"))
+
+   p.head_end = p.bytes_scanned
+
+   has_te = te_idx' !< 0
+   has_cl = cl_idx' !< 0
 
    has_te && has_cl
       |
@@ -338,19 +435,27 @@ finish_headers = p, rb =>
 
    has_te
       |
-         te_val = te_opt | s => s | ""
-         is_ch = str_eq_ci(te_val, "chunked")
+         te_sp = p.head.headers(te_idx')!!
+         is_ch = te_sp.val_len == 7 && ring_buf::match_case_insensitive(rb, te_sp.val_start, "chunked")
          !is_ch
             |
+               te_val = ring_buf::extract_string(rb, te_sp.val_start, te_sp.val_len)
                p.phase = ParserPhase(Failed)
-               --| http::ParseOutcome(Error, (501, "Unsupported Transfer-Encoding"))
+               te_low = str::lower(te_val)
+               single_token' = ?te_val > 0
+               te_val @ tc =>
+                  !is_tchar(tc) | single_token' = <->
+               (!single_token' || str::contains(te_low, "chunked") || str_eq_ci(te_val, "identity"))
+                  | --| http::ParseOutcome(Error, (400, "Ambiguous or malformed Transfer-Encoding"))
+                  | --| http::ParseOutcome(Error, (501, "Unsupported Transfer-Encoding"))
          p.head.is_chunked = <+>
          p.head.content_length = -1
          p.phase = ParserPhase(BodyChunkHeader)
 
    !has_te && has_cl
       |
-         cl_val = cl_opt | s => s | ""
+         cl_sp = p.head.headers(cl_idx')!!
+         cl_val = ring_buf::extract_string(rb, cl_sp.val_start, cl_sp.val_len)
          parsed = parse_positive_int(cl_val)
          parsed
             | cl_int =>
@@ -374,18 +479,22 @@ finish_headers = p, rb =>
          p.head.is_chunked = <->
          p.phase = ParserPhase(Completed)
 
-   is_http11' = <->
-   p.head.version [Http11] is_http11' = <+>
-   is_ka' = is_http11'
-   conn_opt = http::get_header(rb, p.head.headers, "connection")
-   conn_val = conn_opt | cv => cv | ""
-   ?conn_val > 0
+   is_http11 = p.head.version [Http11]
+   is_ka' = is_http11
+   conn_idx' !< 0
       |
-         is_close = str_eq_ci(conn_val, "close")
-         is_keep = str_eq_ci(conn_val, "keep-alive")
-         is_http11'
-            | is_ka' = !is_close
-            | is_ka' = is_keep
+         conn_sp = p.head.headers(conn_idx')!!
+         conn_sp.val_len == 10 && ring_buf::match_case_insensitive(rb, conn_sp.val_start, "keep-alive")
+            | is_ka' = <+>
+            | conn_sp.val_len == 5 && ring_buf::match_case_insensitive(rb, conn_sp.val_start, "close")
+               | is_ka' = <->
+               |
+                  conn_val = ring_buf::extract_string(rb, conn_sp.val_start, conn_sp.val_len)
+                  has_close = http::header_has_token_ci(conn_val, "close")
+                  has_keep = http::header_has_token_ci(conn_val, "keep-alive")
+                  has_close
+                     | is_ka' = <->
+                     | !is_http11 | is_ka' = has_keep
    p.head.is_keep_alive = is_ka'
 
    http::ParseOutcome(HeadReady, p.head)
@@ -395,8 +504,7 @@ parse_positive_int = s =>
    slen = ?s
    slen == 0 | --| <-->
    val' = 0
-   slen @ i =>
-      c = s(i)
+   s @ c =>
       !str::is_digit(c) | --| <-->
       digit = c - '0
       val' > (const::max_i64 - digit) / 10 | --| <-->
@@ -413,7 +521,7 @@ step_body_identity = p, rb =>
    avail = ring_buf::count(rb) - p.bytes_scanned
    avail !> 0 | --| http::ParseOutcome(NeedMore)
 
-   take = avail < p.body_remaining | avail | p.body_remaining
+   take = %min(avail, p.body_remaining)
    chunk_start = p.bytes_scanned
    p.body_remaining = p.body_remaining - take
    p.body_consumed = p.body_consumed + take
@@ -433,19 +541,25 @@ step_chunk_header = p, rb =>
             |
                p.phase = ParserPhase(Failed)
                --| http::ParseOutcome(Error, (400, "Chunk Header Too Long"))
-         line_end' = nl_pos
-         line_end' > p.bytes_scanned
-            |
-               pv = ring_buf::peek(rb, line_end' - 1)
-               pv | v =>
-                  v == 13 | line_end' = line_end' - 1
 
-         line_str = ring_buf::extract_string(rb, p.bytes_scanned, line_end' - p.bytes_scanned)
-         // Cut off chunk extensions after ';'
+         // Require strict CRLF on chunk header line
+         has_cr = nl_pos > p.bytes_scanned && ((ring_buf::peek(rb, nl_pos - 1) |_| 0) == 13)
+         !has_cr
+            |
+               p.phase = ParserPhase(Failed)
+               --| http::ParseOutcome(Error, (400, "Bare LF in chunk header"))
+
+         line_end = nl_pos - 1
+         line_str = ring_buf::extract_string(rb, p.bytes_scanned, line_end - p.bytes_scanned)
+
+         // Cut off chunk extensions after ';' and reject control chars inside extensions
          semi' = -1
-         llen = ?line_str
-         llen @ i =>
-            line_str(i) == '; | (semi' = i; -->)
+         line_str @ ch, i =>
+            !is_field_vchar_or_ws(ch)
+               |
+                  p.phase = ParserPhase(Failed)
+                  --| http::ParseOutcome(Error, (400, "Invalid character in chunk header"))
+            ch == '; && semi' < 0 | semi' = i
 
          hex_str = semi' < 0 | line_str | line_str(0..semi')
          csize_opt = parse_hex_chunk_size(hex_str)
@@ -460,7 +574,6 @@ step_chunk_header = p, rb =>
                p.scan_cursor = p.bytes_scanned
                csz == 0
                   |
-                     // Last chunk
                      p.phase = ParserPhase(Trailers)
                      step_trailers(p, rb)
                   |
@@ -484,13 +597,12 @@ parse_hex_chunk_size = s =>
    slen = ?s
    slen == 0 |-->
    val' = 0
-   slen @ i =>
-      c = s(i)
+   s @ c =>
       !str::is_hex(c) |-->
       d = c
          ['0...'9] c - '0
          ['A...'F] c - 'A + 10
-         |           c - 'a + 10
+         |         c - 'a + 10
       val' > (const::max_i64 - d) / 16 | --| <-->
       val' = (val' .<. 4) + d
    <+ val' +>
@@ -500,7 +612,7 @@ step_chunk_data = p, rb =>
    avail = ring_buf::count(rb) - p.bytes_scanned
    avail !> 0 | --| http::ParseOutcome(NeedMore)
 
-   take = avail < p.chunk_remaining | avail | p.chunk_remaining
+   take = %min(avail, p.chunk_remaining)
    chunk_start = p.bytes_scanned
    p.chunk_remaining = p.chunk_remaining - take
    p.body_consumed = p.body_consumed + take
@@ -528,6 +640,27 @@ step_chunk_crlf = p, rb =>
    p.phase = ParserPhase(BodyChunkHeader)
    step_chunk_header(p, rb)
 
+// Validates a non-empty trailer line `[line_start..val_end)` (RFC 9110 §6.5.1).
+validate_trailer_line: ring_buf::RingBuf, Int, Int => Int
+validate_trailer_line = rb, start_pos, val_end =>
+   colon_pos = ring_buf::find_byte(rb, start_pos, 58) |_| -1
+   colon_pos !> start_pos || colon_pos !< val_end | --| 400
+   name_len = colon_pos - start_pos
+   name_len @ i =>
+      ch = rb.buf((rb.r_head + start_pos + i) % rb.cap)
+      !is_tchar(ch) | --| 400
+   // Forbidden framing/routing/auth trailer fields (RFC 9110 §6.5.1)
+   (name_len == 14 && ring_buf::match_case_insensitive(rb, start_pos, "content-length")) ||
+      (name_len == 17 && ring_buf::match_case_insensitive(rb, start_pos, "transfer-encoding")) ||
+      (name_len == 4 && ring_buf::match_case_insensitive(rb, start_pos, "host")) ||
+      (name_len == 13 && ring_buf::match_case_insensitive(rb, start_pos, "authorization")) ||
+      (name_len == 6 && ring_buf::match_case_insensitive(rb, start_pos, "cookie"))
+      | --| 400
+   (val_end - colon_pos - 1) @ i =>
+      ch = rb.buf((rb.r_head + colon_pos + 1 + i) % rb.cap)
+      !is_field_vchar_or_ws(ch) | --| 400
+   0
+
 step_trailers: Parser, ring_buf::RingBuf => http::ParseOutcome
 step_trailers = p, rb =>
    res' = http::ParseOutcome(NeedMore)
@@ -543,17 +676,28 @@ step_trailers = p, rb =>
                |
                   p.phase = ParserPhase(Failed)
                   --| http::ParseOutcome(Error, (431, "Trailers Too Large"))
-            prev_cr = ring_buf::peek(rb, line_start) | v => v == 13 | <->
-            is_empty = line_len == 0 || (line_len == 1 && prev_cr)
-            p.bytes_scanned = nl_pos + 1
-            p.scan_cursor = p.bytes_scanned
-            is_empty
+
+            has_cr = line_len > 0 && ((ring_buf::peek(rb, nl_pos - 1) |_| 0) == 13)
+            !has_cr
                |
+                  p.phase = ParserPhase(Failed)
+                  --| http::ParseOutcome(Error, (400, "Bare LF in trailers"))
+
+            line_len == 1
+               |
+                  p.bytes_scanned = nl_pos + 1
+                  p.scan_cursor = p.bytes_scanned
                   p.phase = ParserPhase(Completed)
                   res' = http::ParseOutcome(EndOfBody)
                   -->
                |
-                  // Ignore trailer headers for v1
+                  t_status = validate_trailer_line(rb, line_start, nl_pos - 1)
+                  t_status != 0
+                     |
+                        p.phase = ParserPhase(Failed)
+                        --| http::ParseOutcome(Error, (t_status, "Invalid or forbidden trailer field"))
+                  p.bytes_scanned = nl_pos + 1
+                  p.scan_cursor = p.bytes_scanned
                   --^
          |
             p.scan_cursor = ring_buf::count(rb)

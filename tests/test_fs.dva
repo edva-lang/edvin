@@ -201,7 +201,8 @@ main = !=>
       headers = http::HeaderSpans(),
       content_length = 0,
       is_chunked = <->,
-      is_keep_alive = <+>
+      is_keep_alive = <+>,
+      peer_ip = "127.0.0.1"
    )
 
    live_cache = fs::meta_cache_new(256)
@@ -221,7 +222,8 @@ main = !=>
       headers = http::HeaderSpans(),
       content_length = 0,
       is_chunked = <->,
-      is_keep_alive = <+>
+      is_keep_alive = <+>,
+      peer_ip = "127.0.0.1"
    )
    res_root = fs::serve_static_file_cached(live_cache, dir_fd, "/", head_root, in_rb)
    assert(res_root.status == 200, "200 OK for root index.html")
@@ -239,7 +241,8 @@ main = !=>
       headers = http::HeaderSpans(),
       content_length = 0,
       is_chunked = <->,
-      is_keep_alive = <+>
+      is_keep_alive = <+>,
+      peer_ip = "127.0.0.1"
    )
    res_head = fs::serve_static_file_cached(live_cache, dir_fd, "/hello.txt", head_head, in_rb)
    assert(res_head.status == 200, "200 OK for HEAD")
@@ -260,7 +263,8 @@ main = !=>
       headers = range_spans,
       content_length = 0,
       is_chunked = <->,
-      is_keep_alive = <+>
+      is_keep_alive = <+>,
+      peer_ip = "127.0.0.1"
    )
    res_range = fs::serve_static_file_cached(live_cache, dir_fd, "/hello.txt", head_range, in_rb_range)
    assert(res_range.status == 206, "206 Partial Content")

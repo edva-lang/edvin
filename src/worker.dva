@@ -32,6 +32,8 @@ OP_JOB_TAG = 5
 OP_OUTBOUND_CONNECT_TAG = 6
 OP_OUTBOUND_SEND_TAG = 7
 OP_OUTBOUND_RECV_TAG = 8
+OP_COLD_READ_TAG = 9
+MAX_COLD_READS = 16
 MAX_BLOCKING_RESPONSE = 16777216
 MAX_OUTBOUND_RESPONSE = 16777216
 EINPROGRESS = 115
@@ -65,6 +67,20 @@ get_conn_id = ud => ud .&. 0xFFFFFFFFFFFF
 #type Cqe (ud: Int, res: Int)
 #type Cqes Cqe{}
 
+#type WorkerStats: (
+   active_connections: Int,
+   max_connections: Int,
+   active_blocking_jobs: Int,
+   max_blocking_jobs: Int,
+   active_outbound_tasks: Int,
+   max_outbound_tasks: Int,
+   rejected_connections: Int,
+   rejected_blocking_jobs: Int,
+   rejected_outbound_tasks: Int,
+   timed_out_connections: Int,
+   draining: <>
+)
+
 #type Worker: (
    worker_id: Int,
    cpu_id: Int,
@@ -77,15 +93,38 @@ get_conn_id = ud => ud .&. 0xFFFFFFFFFFFF
    job_count: Int,
    outbound_count: Int,
    max_outbound_tasks: Int,
+   cold_read_count: Int,
    metadata_cache: fs::MetaCache,
    accept_pending: <>,
    accept_retry_at: Int,
+   accept_addr: Builder,
    is_running: <>,
+   draining: <>,
+   rejected_connections: Int,
+   rejected_blocking_jobs: Int,
+   rejected_outbound_tasks: Int,
+   timed_out_connections: Int,
    parser_limits: parser::ParserLimits,
    // Completions copied out of the ring during a transient submission failure.
    cqe_buf: Cqes,
    cqe_head: Int,
-   cqe_tail: Int
+   cqe_tail: Int,
+   scratch_cqe: Cqe
+)
+
+worker_stats: Worker => WorkerStats
+worker_stats = w => (
+   active_connections = w.conns.active_count,
+   max_connections = w.conns.max_conns,
+   active_blocking_jobs = w.job_count,
+   max_blocking_jobs = ?w.jobs,
+   active_outbound_tasks = w.outbound_count,
+   max_outbound_tasks = w.max_outbound_tasks,
+   rejected_connections = w.rejected_connections,
+   rejected_blocking_jobs = w.rejected_blocking_jobs,
+   rejected_outbound_tasks = w.rejected_outbound_tasks,
+   timed_out_connections = w.timed_out_connections,
+   draining = w.draining
 )
 
 worker_new: Int, Int, config::Config, handler::Registry => < Worker | String >
@@ -102,9 +141,14 @@ worker_new = wid, cpuid, cfg, reg =>
             | lfd =>
                cfg.sites @ s =>
                   router::bind_handlers(s.router, reg)
-               tbl = conn::table_new(10000)
+               max_c = cfg.limits.max_connections > 0 | cfg.limits.max_connections | 10000
+               tbl = conn::table_new(max_c)
+               max_j = cfg.limits.max_blocking_jobs > 0 | cfg.limits.max_blocking_jobs | 32
                jobs = Jobs()
-               32 @ jobs += 0
+               max_j @ jobs += 0
+               max_out = cfg.limits.max_outbound_tasks > 0 | cfg.limits.max_outbound_tasks | 64
+               acc_buf = {32}
+               ?acc_buf = 32
                w = (
                   worker_id = wid,
                   cpu_id = cpuid,
@@ -116,11 +160,18 @@ worker_new = wid, cpuid, cfg, reg =>
                   jobs = jobs,
                   job_count = 0,
                   outbound_count = 0,
-                  max_outbound_tasks = 64,
+                  max_outbound_tasks = max_out,
+                  cold_read_count = 0,
                   metadata_cache = fs::meta_cache_new(256),
                   accept_pending = <->,
                   accept_retry_at = 0,
+                  accept_addr = acc_buf,
                   is_running = <+>,
+                  draining = <->,
+                  rejected_connections = 0,
+                  rejected_blocking_jobs = 0,
+                  rejected_outbound_tasks = 0,
+                  timed_out_connections = 0,
                   // Built once: a per-accept tuple would allocate in the worker arena.
                   parser_limits = (
                      cfg.limits.max_req_line,
@@ -130,7 +181,8 @@ worker_new = wid, cpuid, cfg, reg =>
                   ),
                   cqe_buf = cqe_ring,
                   cqe_head = 0,
-                  cqe_tail = 0
+                  cqe_tail = 0,
+                  scratch_cqe = Cqe(0, 0)
                )
                submit_accept(w)
                <+ w ->
@@ -152,6 +204,21 @@ worker_new = wid, cpuid, cfg, reg =>
 cqe_capacity: () => Int
 cqe_capacity = !=> 65536
 
+// Zero-allocation CQE reader: copies `(user_data, res)` directly from the mapped CQ ring into `dst`
+// and advances `cq_head` without allocating a `uring::CQE` record or `< CQE | >` wrapper.
+pop_cqe_into: uring::Ring, Cqe => <>
+pop_cqe_into = ring, dst =>
+   head = @[ring.cq_ptr + ring.cq_head_off u32]
+   tail = @[ring.cq_ptr + ring.cq_tail_off u32]
+   head == tail | --| <->
+   mask = @[ring.cq_ptr + ring.cq_mask_off u32]
+   idx = Int(head .&. mask)
+   cqe_ptr = ring.cq_ptr + ring.cq_cqes_off + idx * 16
+   dst.ud = Int(@[cqe_ptr i64])
+   dst.res = Int(@[cqe_ptr + 8 i32])
+   @[ring.cq_ptr + ring.cq_head_off] = head + 1u32
+   <+>
+
 // Copies ready completions out of the CQ ring into the worker's buffer and
 // advances the ring head, without dispatching anything. Dispatch can submit again,
 // so it must not run inside the submit path. Stops early if the buffer is full;
@@ -161,12 +228,9 @@ buffer_ready_completions = w =>
    ring = w.ring
    0.. @
       w.cqe_tail - w.cqe_head !< cqe_capacity! | -->
-      uring::peek_cqe(ring)
-         | cqe =>
-            slot = w.cqe_buf(w.cqe_tail % cqe_capacity!)!!
-            slot.ud = cqe.user_data
-            slot.res = cqe.res
-            w.cqe_tail = w.cqe_tail + 1
+      slot = w.cqe_buf(w.cqe_tail % cqe_capacity!)!!
+      pop_cqe_into(ring, slot)
+         | w.cqe_tail = w.cqe_tail + 1
          | -->
 
 // Moves completions that the kernel parked in overflow back into the CQ ring.
@@ -230,12 +294,15 @@ reserve_sqe = w =>
 // Submits one accept operation on the worker's SO_REUSEPORT listener.
 submit_accept: Worker => ()
 submit_accept = w =>
-   !w.is_running || w.accept_pending | --|
+   !w.is_running || w.draining || w.accept_pending || w.listen_fd < 0 | --|
    w.accept_retry_at > 0 && conn::monotonic_sec! < w.accept_retry_at | --|
    !reserve_sqe(w) | --|
    ud = make_user_data(OP_ACCEPT_TAG, 0)
+   raw_acc = &w.accept_addr
+   %memset(raw_acc, 0, 32)
+   @[raw_acc + 28] = 16i32
    w.accept_pending = uring::prep_accept(w.ring, w.listen_fd,
-      sys::addr_null, sys::addr_null, 2048, ud)
+      raw_acc, raw_acc + 28, 2048, ud)
 
 // Submits a recv operation on a connection into its receive buffer.
 submit_recv: Worker, conn::Connection => ()
@@ -249,7 +316,9 @@ submit_recv = w, c =>
          max_cap = c.parser.limits.max_req_line + c.parser.limits.max_headers_size + 4096
          next_cap = c.in_buf.cap * 2
          next_cap > max_cap | next_cap = max_cap
-         mem::escape( !=> ring_buf::grow(c.in_buf, next_cap))
+         prev_g = mem::set_current(sys::addr_null)
+         ring_buf::grow(c.in_buf, next_cap)
+         mem::set_current(prev_g)
    avail = ring_buf::available(c.in_buf)
    avail !> 0
       |
@@ -333,11 +402,98 @@ extract_serialized_status = out =>
       | d0 * 100 + d1 * 10 + d2
       | 200
 
+// Pulls chunks from `c.stream_cb` into `c.out_buf` up to `max_stream_buf` high-water mark.
+// Appends the terminating `0\r\n\r\n` chunk and clears `c.stream_active` once `stream_cb` returns `<-->`.
+fill_stream_buffer: Worker, conn::Connection => ()
+fill_stream_buffer = w, c =>
+   !c.stream_active | --|
+   max_buf = %max(4096, w.config.limits.max_stream_buf)
+   0.. @
+      (?c.out_buf - c.out_pos) !< max_buf | -->
+      cb = c.stream_cb
+      cb!
+         | chunk =>
+            ?chunk > 0 | serializer::serialize_chunk_into(chunk, c.out_buf)
+         |
+            c.out_buf += "0\r\n\r\n"
+            c.stream_active = <->
+            c.stream_cb = conn::noop_stream_cb
+            -->
+
+// Serializes `res` into `c.out_buf`, attaches bounded streaming or static-file state if needed,
+// and submits the initial nonblocking send SQE.
+begin_response_send: Worker, conn::Connection, http::Response, < http::RequestHead | > => ()
+begin_response_send = w, c, res, head_opt =>
+   is_head = head_opt | h => (h.method [Head]) | <->
+   serializer::serialize_into(res, head_opt, c.out_buf)
+   res.body
+      [Streamed prod]
+         !is_head
+            |
+               c.stream_active = <+>
+               c.stream_cb = prod
+               fill_stream_buffer(w, c)
+      [File fp]
+         !is_head
+            |
+               c.file_fd = fp.fd
+               c.file_offset = fp.offset
+               c.file_remaining = fp.len
+            |
+               fp.fd !< 0 | libc::close(fp.fd)
+               c.file_fd = -1
+               c.file_remaining = 0
+      |
+         c.file_fd = -1
+         c.file_remaining = 0
+   c.state = conn::state_writing_response
+   c.last_active_ts = conn::monotonic_sec!
+   submit_send(w, c)
+
+// Checks if `head` matches a streaming upload route (`r.stream_body`) on `HeadReady`.
+// Returns `<+>` if handled (either installed `c.upload_active = <+>` or sent an early rejection response).
+try_begin_stream_upload: Worker, conn::Connection, http::RequestHead => <>
+try_begin_stream_upload = w, c, head =>
+   site = find_site(w, c, head)
+   rmatch_opt = router::match_route(site.router, head.method, head.path)
+   rmatch_opt
+      | rmatch =>
+         r = rmatch.route
+         !r.stream_body | --| <->
+         h_opt = r.fast_cb | h => <+ h +> | handler::get_fast(w.registry, r.handler_name)
+         h_opt
+            | h_fn =>
+               limit = w.config.limits.requests_per_connection
+               can_keep = !w.draining && head.is_keep_alive && (c.requests_served + 1 < limit)
+               c.is_keep_alive = can_keep
+               head.is_keep_alive = can_keep
+               ctx = (head = head, params = rmatch.params, raw_buf = c.in_buf, body = "")
+               outc = h_fn(ctx)
+               outc
+                  [Stream cons]
+                     c.upload_active = <+>
+                     c.upload_on_chunk = cons.on_chunk
+                     c.upload_on_end = cons.on_end
+                     c.state = conn::state_reading_body
+                     <+>
+                  [Respond early_res]
+                     // Unread upload bytes remain on wire: respond immediately and close connection.
+                     c.is_keep_alive = <->
+                     head.is_keep_alive = <->
+                     log_access(head.method, head.path, site.host, r.name, early_res.status)
+                     begin_response_send(w, c, early_res, <+ head +>)
+                     <+>
+                  |
+                     <->
+            | <->
+      | <->
+
 // Dispatches a parsed request head through the router and handler registry.
 dispatch_request: Worker, conn::Connection, http::RequestHead => ()
 dispatch_request = w, c, head =>
+   head.peer_ip = c.peer_ip
    limit = w.config.limits.requests_per_connection
-   can_keep = head.is_keep_alive && (c.requests_served + 1 < limit)
+   can_keep = !w.draining && head.is_keep_alive && (c.requests_served + 1 < limit)
    c.is_keep_alive = can_keep
    head.is_keep_alive = can_keep
    site = find_site(w, c, head)
@@ -347,7 +503,7 @@ dispatch_request = w, c, head =>
          r = rmatch.route
          params = rmatch.params
          r.mode
-            [Fast]
+            [Fast, Stream]
                h_opt = r.fast_cb | h => <+ h +> | handler::get_fast(w.registry, r.handler_name)
                h_opt
                   | h_fn =>
@@ -356,9 +512,22 @@ dispatch_request = w, c, head =>
                      outc
                         [Respond res]
                            log_access(head.method, head.path, site.host, r.name, res.status)
-                           serializer::serialize_into(res, <+ head +>, c.out_buf)
-                           c.state = conn::state_writing_response
-                           submit_send(w, c)
+                           begin_response_send(w, c, res, <+ head +>)
+                        [Stream cons]
+                           final_res' = http::response_empty(204)
+                           aborted' = <->
+                           ?ctx.body > 0
+                              |
+                                 on_c = cons.on_chunk
+                                 on_c(ctx.body) !| early_r =>
+                                    final_res' = early_r
+                                    aborted' = <+>
+                           !aborted'
+                              |
+                                 on_e = cons.on_end
+                                 final_res' = on_e!
+                           log_access(head.method, head.path, site.host, r.name, final_res'.status)
+                           begin_response_send(w, c, final_res', <+ head +>)
                         [WebSocket ws_up]
                            log_access(head.method, head.path, site.host, r.name, ws_up.res.status)
                            parser::advance_consumed(c.parser, c.in_buf)
@@ -371,18 +540,10 @@ dispatch_request = w, c, head =>
                         [Suspend step]
                            conn::conn_begin_task(c, <-->)
                            start_task_step(w, c, head, site.host, r.name, step)
-                        |
-                           log_access(head.method, head.path, site.host, r.name, 501)
-                           res_unsupp = http::response_error(501, "Streaming not yet supported")
-                           serializer::serialize_into(res_unsupp, <+ head +>, c.out_buf)
-                           c.state = conn::state_writing_response
-                           submit_send(w, c)
                   |
                      log_access(head.method, head.path, site.host, r.name, 500)
                      res_missing = http::response_error(500, "Handler missing: " + r.handler_name)
-                     serializer::serialize_into(res_missing, <+ head +>, c.out_buf)
-                     c.state = conn::state_writing_response
-                     submit_send(w, c)
+                     begin_response_send(w, c, res_missing, <+ head +>)
             [Blocking]
                b_opt = r.blocking_cb | b => <+ b +> | handler::get_blocking(w.registry, r.handler_name)
                b_opt
@@ -393,33 +554,19 @@ dispatch_request = w, c, head =>
                   |
                      log_access(head.method, head.path, site.host, r.name, 500)
                      res_missing = http::response_error(500, "Handler missing: " + r.handler_name)
-                     serializer::serialize_into(res_missing, <+ head +>, c.out_buf)
-                     c.state = conn::state_writing_response
-                     submit_send(w, c)
+                     begin_response_send(w, c, res_missing, <+ head +>)
       |
          is_get_head = head.method [Get, Head]
          can_serve_static = site.root_fd !< 0 && is_get_head
          can_serve_static
             |
                res_static = fs::serve_static_file_cached(w.metadata_cache, site.root_fd, head.path, head, c.in_buf)
-               res_static.body
-                  [File fp]
-                     c.file_fd = fp.fd
-                     c.file_offset = fp.offset
-                     c.file_remaining = fp.len
-                  |
-                     c.file_fd = -1
-                     c.file_remaining = 0
                log_access(head.method, head.path, site.host, "static", res_static.status)
-               serializer::serialize_into(res_static, <+ head +>, c.out_buf)
-               c.state = conn::state_writing_response
-               submit_send(w, c)
+               begin_response_send(w, c, res_static, <+ head +>)
             |
                log_access(head.method, head.path, site.host, "-", 404)
                res404 = http::response_error(404, "Not Found")
-               serializer::serialize_into(res404, <+ head +>, c.out_buf)
-               c.state = conn::state_writing_response
-               submit_send(w, c)
+               begin_response_send(w, c, res404, <+ head +>)
 
 // Retain the head for header-span consumers; discard parsed body framing/data.
 compact_body: conn::Connection => ()
@@ -432,11 +579,18 @@ compact_body = c =>
    p.bytes_scanned = p.head_end
    p.scan_cursor = p.scan_cursor - consumed
 
-// Advances WebSocket frame state for an upgraded connection.
+// Advances WebSocket frame state for an upgraded connection with bounded `out_buf` backpressure.
 step_websocket: Worker, conn::Connection => ()
 step_websocket = w, c =>
    max_payload = w.config.limits.max_body_size
+   max_send_buf = %max(4096, w.config.limits.max_stream_buf)
    0.. @
+      // Backpressure: pause consuming incoming frames if `out_buf` reached high-water mark.
+      (?c.out_buf - c.out_pos) !< max_send_buf
+         |
+            c.state = conn::state_writing_response
+            submit_send(w, c)
+            -->
       outcome = ws::step(c.in_buf, max_payload)
       outcome
          [NeedMore]
@@ -472,7 +626,7 @@ step_websocket = w, c =>
             submit_send(w, c)
             -->
 
-// Advances parser state for a connection, handling pipelined requests or waiting for more bytes.
+// Advances parser state for a connection, handling pipelined requests, streaming uploads, or waiting for more bytes.
 step_connection: Worker, conn::Connection => ()
 step_connection = w, c =>
    0.. @
@@ -483,25 +637,60 @@ step_connection = w, c =>
             submit_recv(w, c)
             -->
          [HeadReady head]
+            head.peer_ip = c.peer_ip
             c.request_body = {0}
+            c.upload_active = <->
             has_body = head.content_length > 0 || head.is_chunked
             has_body
                |
-                  c.state = conn::state_reading_body
-                  --^
+                  try_begin_stream_upload(w, c, head)
+                     |
+                        c.upload_active
+                           | --^
+                           | -->
+                     |
+                        c.state = conn::state_reading_body
+                        --^
                |
                   dispatch_request(w, c, head)
                   -->
          [BodyChunk chunk]
-            body = c.request_body
             bytes = ring_buf::extract_string(c.in_buf, chunk.offset, chunk.len)
-            body += bytes
             compact_body(c)
-            --^
+            c.upload_active
+               |
+                  on_c = c.upload_on_chunk
+                  aborted_res' = <-->
+                  on_c(bytes) !| early_res =>
+                     aborted_res' = <+ early_res +>
+                  aborted_res'
+                     | early_r =>
+                        c.upload_active = <->
+                        c.is_keep_alive = <->
+                        c.parser.head.is_keep_alive = <->
+                        site = find_site(w, c, c.parser.head)
+                        log_access(c.parser.head.method, c.parser.head.path, site.host, "stream_upload", early_r.status)
+                        begin_response_send(w, c, early_r, <+ c.parser.head +>)
+                        -->
+                     | --^
+               |
+                  body = c.request_body
+                  body += bytes
+                  --^
          [EndOfBody]
             compact_body(c)
-            dispatch_request(w, c, c.parser.head)
-            -->
+            c.upload_active
+               |
+                  c.upload_active = <->
+                  on_e = c.upload_on_end
+                  final_res = on_e!
+                  site = find_site(w, c, c.parser.head)
+                  log_access(c.parser.head.method, c.parser.head.path, site.host, "stream_upload", final_res.status)
+                  begin_response_send(w, c, final_res, <+ c.parser.head +>)
+                  -->
+               |
+                  dispatch_request(w, c, c.parser.head)
+                  -->
          [Error ep]
             log::warn_kv("BAD_REQUEST", log::Fields(
                log::field("status", ep.status),
@@ -514,10 +703,33 @@ step_connection = w, c =>
             submit_send(w, c)
             -->
 
+// Formats the accepted peer IPv4 address from `w.accept_addr` into `c.peer_ip_buf` with zero heap allocation.
+assign_accepted_peer_ip: Worker, conn::Connection => ()
+assign_accepted_peer_ip = w, c =>
+   raw_acc = &w.accept_addr
+   fam = Int(@[raw_acc u16])
+   fam != net::AF_INET
+      |
+         c.peer_ip = "127.0.0.1"
+         --|
+   b0 = Int(@[raw_acc + 4 u8])
+   b1 = Int(@[raw_acc + 5 u8])
+   b2 = Int(@[raw_acc + 6 u8])
+   b3 = Int(@[raw_acc + 7 u8])
+   (b0 == 127 && b1 == 0 && b2 == 0 && b3 == 1)
+      | c.peer_ip = "127.0.0.1"
+      |
+         prev_a = mem::set_current(c.req_arena.raw)
+         pb = c.peer_ip_buf
+         ?pb = 0
+         pb += "${str::from_int(b0)}.${str::from_int(b1)}.${str::from_int(b2)}.${str::from_int(b3)}"
+         c.peer_ip = pb(0..?pb)
+         mem::set_current(prev_a)
+
 handle_accept: Worker, Int => ()
 handle_accept = w, client_fd =>
    w.accept_pending = <->
-   !w.is_running
+   !w.is_running || w.draining
       |
          client_fd !< 0 | libc::close(client_fd)
          --|
@@ -540,8 +752,10 @@ handle_accept = w, client_fd =>
          c_res = conn::table_add(w.conns, client_fd, 8192, w.parser_limits)
          c_res
             | c =>
+               assign_accepted_peer_ip(w, c)
                submit_recv(w, c)
             |
+               w.rejected_connections = w.rejected_connections + 1
                libc::close(client_fd)
                w.accept_retry_at = conn::monotonic_sec! + 1
    submit_accept(w)
@@ -556,11 +770,11 @@ handle_recv = w, cid, bytes_read =>
                conn::table_remove(w.conns, cid)
             |
                conn::conn_feed_recv_bytes(c, bytes_read)
-               mem::with(c.req_arena, !=>
-                  c.is_websocket
-                     | step_websocket(w, c)
-                     | step_connection(w, c)
-               )
+               prev_a = mem::set_current(c.req_arena.raw)
+               c.is_websocket
+                  | step_websocket(w, c)
+                  | step_connection(w, c)
+               mem::set_current(prev_a)
       | --|
 
 // Finishes a file response after all body bytes are sent.
@@ -575,13 +789,15 @@ finish_file_response = w, c =>
    c.last_active_ts = conn::monotonic_sec!
    parser::advance_consumed(c.parser, c.in_buf)
    limit = w.config.limits.requests_per_connection
-   can_keep = c.is_keep_alive && (c.requests_served + 1 < limit)
+   can_keep = !w.draining && c.is_keep_alive && (c.requests_served + 1 < limit)
    can_keep
       |
          conn::conn_reset_for_next(c)
          ring_buf::count(c.in_buf) > 0
             |
-               mem::with(c.req_arena, !=> step_connection(w, c))
+               prev_a = mem::set_current(c.req_arena.raw)
+               step_connection(w, c)
+               mem::set_current(prev_a)
             | submit_recv(w, c)
       |
          conn::table_remove(w.conns, c.conn_id)
@@ -610,6 +826,52 @@ submit_poll_writable = w, c =>
                c.file_fd = -1
          conn::table_remove(w.conns, c.conn_id)
 
+// Submits a bounded `io_uring` `OP_READ` (`OP_COLD_READ_TAG`) when a static file page is cold
+// (`RWF_NOWAIT` returned `-EAGAIN`), avoiding worker-loop stalls on uncached disk reads.
+submit_cold_file_read: Worker, conn::Connection => <>
+submit_cold_file_read = w, c =>
+   !w.is_running || conn::is_closed(c) || c.pending_ops > 0 || c.file_fd < 0 | --| <->
+   w.cold_read_count !< MAX_COLD_READS | --| <->
+   !reserve_sqe(w) | --| <->
+   to_read = %min(4096, c.file_remaining)
+   ud = make_user_data(OP_COLD_READ_TAG, c.conn_id)
+   queued = uring::prep_sqe_flags(w.ring, uring::OP_READ, c.file_fd, c.file_offset, &c.recv_buf, to_read, 0, ud)
+   queued
+      |
+         w.cold_read_count = w.cold_read_count + 1
+         conn::table_begin_io(w.conns, c)
+   queued
+
+handle_cold_read: Worker, Int, Int => ()
+handle_cold_read = w, cid, bytes_read =>
+   w.cold_read_count > 0 | w.cold_read_count = w.cold_read_count - 1
+   c_opt = conn::table_complete(w.conns, cid)
+   c_opt
+      | c =>
+         bytes_read !> 0
+            |
+               c.file_fd !< 0
+                  |
+                     libc::close(c.file_fd)
+                     c.file_fd = -1
+               conn::table_remove(w.conns, cid)
+            |
+               rb = c.recv_buf
+               ?rb = bytes_read
+               out = c.out_buf
+               ?out = 0
+               c.out_pos = 0
+               out += rb(0..bytes_read)
+               c.file_offset = c.file_offset + bytes_read
+               c.file_remaining = c.file_remaining - bytes_read
+               c.file_remaining !> 0 && c.file_fd !< 0
+                  |
+                     libc::close(c.file_fd)
+                     c.file_fd = -1
+               c.last_active_ts = conn::monotonic_sec!
+               submit_send(w, c)
+      | --|
+
 // Transmits file body nonblockingly with bounded turn budget and writable poll resumption.
 transmit_file_chunk: Worker, conn::Connection => ()
 transmit_file_chunk = w, c =>
@@ -617,6 +879,10 @@ transmit_file_chunk = w, c =>
       |
          finish_file_response(w, c)
          --|
+   // Selective bounded cold-file offload: small (`!> 4096`) files that missed the page cache in
+   // `try_read_range_nowait` (`-EAGAIN`) are fetched asynchronously via `io_uring` `OP_READ`
+   // (`MAX_COLD_READS = 16`) without adding any extra probe syscall to warm `sendfile` transfers.
+   (c.file_remaining !> 4096 && submit_cold_file_read(w, c)) | --|
    bytes_sent' = 0
    err' = <->
    0..4 @
@@ -683,6 +949,7 @@ handle_send = w, cid, bytes_sent =>
                conn::table_remove(w.conns, cid)
             |
                c.out_pos = c.out_pos + bytes_sent
+               c.last_active_ts = conn::monotonic_sec!
                c.out_pos < ?c.out_buf
                   | submit_send(w, c)
                   |
@@ -698,24 +965,40 @@ handle_send = w, cid, bytes_sent =>
                                  mem::restore_to(c.req_arena, 0)
                                  ring_buf::count(c.in_buf) > 0
                                     |
-                                       mem::with(c.req_arena, !=> step_websocket(w, c))
+                                       prev_a = mem::set_current(c.req_arena.raw)
+                                       step_websocket(w, c)
+                                       mem::set_current(prev_a)
                                     | submit_recv(w, c)
                         |
-                           c.file_remaining > 0
-                              | transmit_file_chunk(w, c)
+                           c.stream_active
                               |
-                                 parser::advance_consumed(c.parser, c.in_buf)
-                                 limit = w.config.limits.requests_per_connection
-                                 can_keep = c.is_keep_alive && (c.requests_served + 1 < limit)
-                                 can_keep
+                                 out = c.out_buf
+                                 ?out = 0
+                                 c.out_pos = 0
+                                 prev_a = mem::set_current(c.req_arena.raw)
+                                 fill_stream_buffer(w, c)
+                                 mem::set_current(prev_a)
+                                 ?c.out_buf > 0
+                                    | submit_send(w, c)
+                                    | conn::table_remove(w.conns, cid)
+                              |
+                                 c.file_remaining > 0
+                                    | transmit_file_chunk(w, c)
                                     |
-                                       conn::conn_reset_for_next(c)
-                                       ring_buf::count(c.in_buf) > 0
+                                       parser::advance_consumed(c.parser, c.in_buf)
+                                       limit = w.config.limits.requests_per_connection
+                                       can_keep = !w.draining && c.is_keep_alive && (c.requests_served + 1 < limit)
+                                       can_keep
                                           |
-                                             mem::with(c.req_arena, !=> step_connection(w, c))
-                                          | submit_recv(w, c)
-                                    |
-                                       conn::table_remove(w.conns, cid)
+                                             conn::conn_reset_for_next(c)
+                                             ring_buf::count(c.in_buf) > 0
+                                                |
+                                                   prev_a = mem::set_current(c.req_arena.raw)
+                                                   step_connection(w, c)
+                                                   mem::set_current(prev_a)
+                                                | submit_recv(w, c)
+                                          |
+                                             conn::table_remove(w.conns, cid)
       | --|
 
 handle_cqe: Worker, Int, Int => ()
@@ -731,6 +1014,7 @@ handle_cqe = w, ud, res =>
       [6] handle_outbound_connect(w, cid, res)
       [7] handle_outbound_send(w, cid, res)
       [8] handle_outbound_recv(w, cid, res)
+      [9] handle_cold_read(w, cid, res)
       | --|
 
 // Checks connection deadlines (keep-alive idle timeout, header timeout, body timeout,
@@ -780,7 +1064,10 @@ worker_check_timeouts = w, now =>
                       |
                          timed_out' = now - c.job_started_ts !< w.config.limits.blocking_handler_deadline
                 [WritingResponse]
-                   timed_out' = elapsed !< w.config.limits.time_to_complete_headers
+                   w_lim = (c.stream_active || c.file_remaining > 0)
+                      | w.config.limits.body_no_progress_timeout
+                      | w.config.limits.time_to_complete_headers
+                   timed_out' = elapsed !< w_lim
                 [WebSocket]
                    timed_out' = elapsed !< w.config.limits.keep_alive_idle_timeout
             timed_out'
@@ -788,6 +1075,7 @@ worker_check_timeouts = w, now =>
                   c.task_state [Suspended] && w.outbound_count > 0
                      | w.outbound_count = w.outbound_count - 1
                   conn::table_remove(w.conns, c.conn_id)
+                  w.timed_out_connections = w.timed_out_connections + 1
                   closed_count' = closed_count' + 1
    worker_check_pg_waiters(w)
    closed_count'
@@ -816,7 +1104,10 @@ worker_next_deadline = w, now =>
                       |
                          due' = c.job_started_ts + w.config.limits.blocking_handler_deadline
                 [WritingResponse]
-                   due' = c.last_active_ts + w.config.limits.time_to_complete_headers
+                   w_lim = (c.stream_active || c.file_remaining > 0)
+                      | w.config.limits.body_no_progress_timeout
+                      | w.config.limits.time_to_complete_headers
+                   due' = c.last_active_ts + w_lim
                 [WebSocket]
                    due' = c.last_active_ts + w.config.limits.keep_alive_idle_timeout
             next' < 0 | next' = due'
@@ -828,19 +1119,20 @@ worker_next_deadline = w, now =>
 worker_drain: Worker => Int
 worker_drain = w =>
    ring = w.ring
+   sc = w.scratch_cqe
    reaped' = 0
    // Each pass dispatches every buffered completion (copied out of the ring, so older
    // than anything still in it) before reading one more ring entry. Handlers may
    // buffer more during a pass; the next pass dispatches those before newer entries.
    0.. @
       reaped' = reaped' + dispatch_buffered(w)
-      uring::peek_cqe(ring)
-         | cqe =>
-            handle_cqe(w, cqe.user_data, cqe.res)
+      pop_cqe_into(ring, sc)
+         |
+            handle_cqe(w, sc.ud, sc.res)
             reaped' = reaped' + 1
          | -->
    total = reaped' + dispatch_buffered(w)
-   worker_check_pg_waiters(w)
+   w.outbound_count > 0 | worker_check_pg_waiters(w)
    total
 
 // Dispatches buffered completions in order until none remain. Returns the count.
@@ -877,17 +1169,79 @@ worker_step = w, wait_nr =>
          to_submit > 0 | submit_checked(w, 0)
    cqes'
 
+// Begins graceful drain on `w`: stops accepting new connections, closes idle keep-alive
+// connections immediately, and disables keep-alive on in-flight requests so they close cleanly
+// upon completion.
+worker_begin_drain: Worker => ()
+worker_begin_drain = w =>
+   w.draining | --|
+   w.draining = <+>
+   w.listen_fd !< 0 | libc::shutdown(w.listen_fd, 2)
+   w.conns.conns @ c =>
+      c.registered && !conn::is_closed(c)
+         |
+            is_idle = (c.state [ReadingHead]) && ring_buf::count(c.in_buf) == 0 && c.requests_served > 0
+            is_idle
+               | conn::table_remove(w.conns, c.conn_id)
+               | c.is_keep_alive = <->
+
 worker_close: Worker => ()
 worker_close = w =>
-   w.listen_fd < 0 | --|
+   w.listen_fd < 0 && !w.is_running | --|
    w.is_running = <->
+   w.draining = <+>
    // Wake the outstanding accept and socket operations, including queued SQEs.
-   libc::shutdown(w.listen_fd, 2)
+   w.listen_fd !< 0 | libc::shutdown(w.listen_fd, 2)
    w.conns.conns @ c =>
       conn::table_remove(w.conns, c.conn_id)
+   // Bounded CQE drain: never wait forever if a stalled POLL_ADD or dependency fails to wake on shutdown(2).
+   drain_ms = %max(1, w.config.limits.drain_timeout) * 1000
+   start_ms = conn::monotonic_ms!
+   forced_fds' = <->
+   pfd = {8}
+   ?pfd = 8
+   @[&pfd] = i32(w.ring.fd)
+   @[&pfd + 4] = 1i16
+   @[&pfd + 6] = 0i16
    0.. @
       w.conns.pending_count == 0 && !w.accept_pending | -->
-      worker_step(w, 1)
+      worker_step(w, 0)
+      w.conns.pending_count == 0 && !w.accept_pending | -->
+      elapsed_ms = conn::monotonic_ms! - start_ms
+      // After 50 ms, close descriptors whose POLL_ADD did not wake from shutdown(2) alone.
+      (!forced_fds' && elapsed_ms !< 50)
+         |
+            forced_fds' = <+>
+            w.listen_fd !< 0
+               |
+                  net::close_fd(w.listen_fd)
+                  w.listen_fd = -1
+            w.conns.conns @ c =>
+               c.fd !< 0
+                  |
+                     libc::close(c.fd)
+                     c.fd = -1
+               c.outbound_fd !< 0
+                  |
+                     libc::close(c.outbound_fd)
+                     c.outbound_fd = -1
+               c.outbound_stale_fd !< 0
+                  |
+                     libc::close(c.outbound_stale_fd)
+                     c.outbound_stale_fd = -1
+      elapsed_ms !< drain_ms | -->
+      @[&pfd + 6] = 0i16
+      libc::poll(&pfd, 1, 5)
+   // Force-retire any residual slots if the kernel drain deadline expired.
+   w.conns.pending_count > 0
+      |
+         w.conns.conns @ c =>
+            c.pending_ops = 0
+            c.outbound_pending_ops = 0
+            c.outbound_stale_ops = 0
+            !c.registered | conn::conn_close(c)
+         w.conns.pending_count = 0
+   w.accept_pending = <->
    w.outbound_count = 0
    // Children never own the parent's descriptors or arenas. Reap all killed
    // jobs on teardown; ordinary event-loop reaping is strictly nonblocking.
@@ -934,8 +1288,12 @@ job_error = w, c, status =>
    c.parser.head.is_keep_alive = <->
    site = find_site(w, c, c.parser.head)
    log_access(c.parser.head.method, c.parser.head.path, site.host, "blocking", status)
-   res = http::response_error(status, "Blocking handler failed or unavailable")
-   serializer::serialize_into(res, <+ c.parser.head +>, out)
+   res' = http::response_error(status, "Blocking handler failed or unavailable")
+   status == 503
+      |
+         w.rejected_blocking_jobs = w.rejected_blocking_jobs + 1
+         res' = http::with_header(res', "Retry-After", "1")
+   serializer::serialize_into(res', <+ c.parser.head +>, out)
    c.state = conn::state_writing_response
    submit_send(w, c)
 
@@ -989,7 +1347,7 @@ start_blocking = w, c, callback, req =>
          libc::signal(15, Addr(0))
          res = callback(req)
          unsupported' = <->
-         res.body [Stream] unsupported' = <+>
+         res.body [Stream, Streamed] unsupported' = <+>
          res.body [File fp] unsupported' = <+>
          unsupported'
             | res = http::response_error(501, "Blocking handlers must return bytes or an empty body")
@@ -1501,19 +1859,17 @@ start_task_step = w, c, head, site_host, route_name, step =>
          log_access(head.method, head.path, site_host, route_name, res.status)
          out = c.out_buf
          ?out = 0
-         serializer::serialize_into(res, <+ head +>, out)
-         c.state = conn::state_writing_response
-         c.last_active_ts = conn::monotonic_sec!
-         submit_send(w, c)
+         begin_response_send(w, c, res, <+ head +>)
       [AwaitHttp spec]
          w.outbound_count !< w.max_outbound_tasks
             |
+               w.rejected_outbound_tasks = w.rejected_outbound_tasks + 1
                spec.cleanup | cb =>
                   c.task_cleanup = <+ cb +>
                   c.task_cleanup_ran = <->
                conn::conn_cancel_task(c)
                log_access(head.method, head.path, site_host, route_name, 503)
-               res503 = http::response_error(503, "Outbound task concurrency limit reached")
+               res503 = http::with_header(http::response_error(503, "Outbound task concurrency limit reached"), "Retry-After", "1")
                out = c.out_buf
                ?out = 0
                serializer::serialize_into(res503, <+ head +>, out)
@@ -1572,12 +1928,13 @@ start_task_step = w, c, head, site_host, route_name, step =>
       [AwaitPgQuery spec]
          w.outbound_count !< w.max_outbound_tasks
             |
+               w.rejected_outbound_tasks = w.rejected_outbound_tasks + 1
                spec.cleanup | cb =>
                   c.task_cleanup = <+ cb +>
                   c.task_cleanup_ran = <->
                conn::conn_cancel_task(c)
                log_access(head.method, head.path, site_host, route_name, 503)
-               res503 = http::response_error(503, "Outbound task concurrency limit reached")
+               res503 = http::with_header(http::response_error(503, "Outbound task concurrency limit reached"), "Retry-After", "1")
                out = c.out_buf
                ?out = 0
                serializer::serialize_into(res503, <+ head +>, out)
@@ -1623,12 +1980,13 @@ start_task_step = w, c, head, site_host, route_name, step =>
       [AwaitPgTx spec]
          w.outbound_count !< w.max_outbound_tasks
             |
+               w.rejected_outbound_tasks = w.rejected_outbound_tasks + 1
                spec.cleanup | cb =>
                   c.task_cleanup = <+ cb +>
                   c.task_cleanup_ran = <->
                conn::conn_cancel_task(c)
                log_access(head.method, head.path, site_host, route_name, 503)
-               res503 = http::response_error(503, "Outbound task concurrency limit reached")
+               res503 = http::with_header(http::response_error(503, "Outbound task concurrency limit reached"), "Retry-After", "1")
                out = c.out_buf
                ?out = 0
                serializer::serialize_into(res503, <+ head +>, out)
@@ -1816,6 +2174,8 @@ handle_outbound_recv = w, cid, bytes_read =>
                      --|
                rb = c.recv_buf
                ?rb = bytes_read
-               mem::escape( !=> db::pg_feed_recv(pgc, rb(0..bytes_read)))
+               prev_g = mem::set_current(sys::addr_null)
+               db::pg_feed_recv(pgc, rb(0..bytes_read))
+               mem::set_current(prev_g)
                drive_pg_slot(w, c)
       | --|

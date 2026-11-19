@@ -84,3 +84,74 @@ with_hmac_sha256 = secret, header_name => next => ctx =>
    crypto::ct_eq(str::lower(sig_hex), expected_hex)
       | next(ctx)
       | <- http::err_unauthorized("Invalid webhook signature") +>
+
+// Returns `<+>` when `method` is a safe read-only HTTP method (`GET`, `HEAD`, `OPTIONS`).
+is_safe_method: http::Method => <>
+is_safe_method = [Get, Head, Options]
+
+// Checks whether `origin` matches one of `allowed_origins` (or `http(s)://<Host>` when `allowed_origins` is empty).
+origin_matches: handler::RequestContext, String, String{} => <>
+origin_matches = ctx, origin, allowed_origins =>
+   orig_low = str::lower(str::trim(origin))
+   orig_low == "null" || ?orig_low == 0 | --| <->
+   ?allowed_origins > 0
+      |
+         allowed_origins @ ao =>
+            str::lower(str::trim(ao)) == orig_low | --| <+>
+         <->
+      |
+         host = str::lower(str::trim(handler::header_opt(ctx, "Host") |_| ""))
+         ?host == 0 | --| <->
+         orig_low == "https://${host}" || orig_low == "http://${host}"
+
+// Enforces layered CSRF protection on unsafe state-changing methods (`POST`, `PUT`, `DELETE`, `PATCH`):
+// 1. Fetch Metadata (`Sec-Fetch-Site`): rejects cross-site browser requests (`cross-site` / `same-site` unless `same-origin` or `none`).
+// 2. `Origin` verification: when `Origin` is present, requires exact match against `allowed_origins` (or `Host` when empty).
+// 3. Double-submit signed token: verifies HMAC-SHA256 signed `csrf_token` cookie and compares it in constant time
+//    (`crypto::ct_eq`) against the `X-CSRF-Token` request header.
+with_csrf_protection: String, String{} => Middleware
+with_csrf_protection = secret, allowed_origins => next => ctx =>
+   is_safe_method(ctx.head.method) | --| next(ctx)
+
+   // 1. Fetch Metadata (`Sec-Fetch-Site`) check
+   handler::header_opt(ctx, "Sec-Fetch-Site") | sfs_raw =>
+      sfs = str::lower(str::trim(sfs_raw))
+      sfs !["same-origin", "none"]
+         | --| <- http::err_forbidden("Cross-site request blocked by Fetch Metadata") +>
+
+   // 2. `Origin` header boundary check
+   handler::header_opt(ctx, "Origin") | orig =>
+      !origin_matches(ctx, orig, allowed_origins)
+         | --| <- http::err_forbidden("Cross-origin request rejected") +>
+
+   // 3. Signed double-submit CSRF cookie + `X-CSRF-Token` constant-time match
+   cookie_tok = handler::signed_cookie_opt(ctx, secret, "csrf_token") |_| ""
+   hdr_tok = str::trim(handler::header_opt(ctx, "X-CSRF-Token") |_| "")
+   (?cookie_tok == 0 || ?hdr_tok == 0 || !crypto::ct_eq(cookie_tok, hdr_tok))
+      | --| <- http::err_forbidden("Missing or invalid CSRF token") +>
+
+   next(ctx)
+
+// Enforces that the request arrived over HTTPS (as reported by a trusted reverse proxy in `proxies`),
+// rejecting cleartext HTTP requests with `403 Forbidden`.
+with_require_https: handler::TrustedProxies => Middleware
+with_require_https = proxies => next => ctx =>
+   handler::is_https(ctx, proxies)
+      | next(ctx)
+      | <- http::err_forbidden("HTTPS required") +>
+
+// Enforces HMAC-SHA256 signed session cookie authentication (`name`) and passes the verified value to `validate`.
+with_signed_cookie_auth: String, String, (String => <>) => Middleware
+with_signed_cookie_auth = secret, cookie_name, validate => next => ctx =>
+   val = handler::signed_cookie(ctx, secret, cookie_name)--!
+   validate(val)
+      | next(ctx)
+      | <- http::err_unauthorized("Unauthorized session") +>
+
+// Enforces ChaCha20-Poly1305 AEAD encrypted session cookie authentication (`name`) and passes plaintext to `validate`.
+with_encrypted_cookie_auth: String, String, (String => <>) => Middleware
+with_encrypted_cookie_auth = key, cookie_name, validate => next => ctx =>
+   val = handler::encrypted_cookie(ctx, key, cookie_name)--!
+   validate(val)
+      | next(ctx)
+      | <- http::err_unauthorized("Unauthorized session") +>

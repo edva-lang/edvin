@@ -211,25 +211,29 @@ int setsockopt(int fd, int level, int name, const void *value, socklen_t length)
                 "EDVIN_FAILURE_MARKER": str(marker), **faults}
 
     def test_connection_arena_failure_rejects_and_recovers(self):
-        self.assert_connection_failure_recovers(EDVIN_FAIL_CALLOC="131632")
+        self.assert_connection_failure_recovers(EDVIN_FAIL_MALLOC="131632")
 
-    def test_socket_option_allocation_failure_rejects_and_recovers(self):
-        self.assert_connection_failure_recovers(EDVIN_FAIL_MALLOC="4")
+    def test_socket_option_failure_rejects_and_recovers(self):
+        self.assert_connection_failure_recovers(EDVIN_FAIL_NODELAY="1")
 
     def assert_connection_failure_recovers(self, **faults):
         with tempfile.TemporaryDirectory() as root, ExitStack() as cleanup:
             marker = Path(root) / "fail"
-            marker.touch()
             server = TransferIntegrationServer(root, env=self.environment(marker, **faults))
             cleanup.callback(server.stop)
             server.start()
+            # Keep one warm connection open so the readiness probe is drained and
+            # the next client must allocate a fresh connection slot while armed.
+            warm = cleanup.enter_context(socket.create_connection(("127.0.0.1", server.port), timeout=5))
+            self.request(warm)
+            marker.touch()
             with socket.create_connection(("127.0.0.1", server.port), timeout=5) as rejected:
                 try:
                     rejected.sendall(b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n")
                     self.assertEqual(rejected.recv(1), b"")
                 except ConnectionResetError:
                     pass
-            self.assertIsNone(server.proc.poll(), "Failed connection allocation must not crash worker")
+            self.assertIsNone(server.proc.poll(), "Failed connection setup/allocation must not crash worker")
             marker.unlink()
             with socket.create_connection(("127.0.0.1", server.port), timeout=5) as resumed:
                 self.request(resumed)
@@ -366,16 +370,22 @@ int setsockopt(int fd, int level, int name, const void *value, socklen_t length)
                     self.assertEqual(response.read(), b"hello\n")
             self.assertIsNone(server.proc.poll())
 
-    def test_poll_storage_failure_exits_cleanly(self):
-        with tempfile.TemporaryDirectory() as root:
+    def test_metadata_cache_allocation_failure_degrades_cleanly(self):
+        with tempfile.TemporaryDirectory() as root, ExitStack() as cleanup:
+            Path(root, "note.txt").write_text("uncached-ok\n")
             marker = Path(root) / "fail"
             marker.touch()
-            server = TransferIntegrationServer(root, env=self.environment(marker, EDVIN_FAIL_MALLOC="8"))
-            try:
-                with self.assertRaisesRegex(RuntimeError, r"exit=1.*Failed to allocate server poll storage"):
-                    server.start()
-            finally:
-                server.stop()
+            # 256 slots * 4640 bytes = 1187840 bytes in fs::meta_cache_new(256).
+            server = TransferIntegrationServer(root, env=self.environment(marker, EDVIN_FAIL_CALLOC="1187840"))
+            cleanup.callback(server.stop)
+            server.start()
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+                sock.sendall(b"GET /note.txt HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                with http.client.HTTPResponse(sock) as response:
+                    response.begin()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b"uncached-ok\n")
+            self.assertIsNone(server.proc.poll())
 
 
 if __name__ == "__main__":

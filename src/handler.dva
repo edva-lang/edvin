@@ -288,7 +288,8 @@ detach_request = ctx =>
       headers = http::HeaderSpans(),
       content_length = ctx.head.content_length,
       is_chunked = ctx.head.is_chunked,
-      is_keep_alive = ctx.head.is_keep_alive
+      is_keep_alive = ctx.head.is_keep_alive,
+      peer_ip = clone_str(ctx.head.peer_ip)
    )
    (
       head = detached_head,
@@ -312,7 +313,8 @@ owned_param_opt = req, name =>
 
 #type FastEntry: (
    name: String,
-   handler: FastHandler
+   handler: FastHandler,
+   stream_body: <>
 )
 
 #type FastEntries FastEntry{}
@@ -334,7 +336,21 @@ registry_new = !=> (FastEntries(), BlockingEntries())
 
 register_fast: Registry, String, (RequestContext => FastOutcome) => ()
 register_fast = reg, name, h =>
-   reg.fast += (name, h)
+   reg.fast += (name, h, <->)
+
+register_stream_fast: Registry, String, (RequestContext => FastOutcome) => ()
+register_stream_fast = reg, name, h =>
+   reg.fast += (name, h, <+>)
+
+wrap_upload: (RequestContext => < BodyConsumer | HttpError >) => (RequestContext => FastOutcome)
+wrap_upload = up_fn => ctx =>
+   up_fn(ctx)
+      | cons => FastOutcome(Stream, cons)
+      | err => FastOutcome(Respond, http::response_error(err.status, err.message))
+
+register_upload: Registry, String, (RequestContext => < BodyConsumer | HttpError >) => ()
+register_upload = reg, name, up_fn =>
+   register_stream_fast(reg, name, wrap_upload(up_fn))
 
 register_blocking: Registry, String, (OwnedRequest => http::Response) => ()
 register_blocking = reg, name, h =>
@@ -370,13 +386,15 @@ register_task = reg, name, task_fn =>
 
 get_fast: Registry, String => < (RequestContext => FastOutcome) | >
 get_fast = reg, name =>
-   hit' = <-->
    reg.fast @ e =>
-      e.name == name
-         |
-            hit' = <+ e.handler +>
-            -->
-   hit'
+      e.name == name | --| <+ e.handler +>
+   <-->
+
+is_stream_fast: Registry, String => <>
+is_stream_fast = reg, name =>
+   reg.fast @ e =>
+      e.name == name | --| e.stream_body
+   <->
 
 get_blocking: Registry, String => < (OwnedRequest => http::Response) | >
 get_blocking = reg, name =>
@@ -563,8 +581,15 @@ encrypted_cookie = ctx, key, name =>
 // Performs an RFC 6455 WebSocket handshake upgrade response (`101 Switching Protocols`).
 upgrade_websocket: RequestContext, String => < http::Response | HttpError >
 upgrade_websocket = ctx, protocol =>
-   upg = header_opt(ctx, "Upgrade") | u => u | ""
-   str::lower(upg) != "websocket" | --| <- (400, "Missing or invalid Upgrade: websocket header") +>
+   upg = header_opt(ctx, "Upgrade") |_| ""
+   !http::header_has_token_ci(upg, "websocket")
+      | --| <- (400, "Missing or invalid Upgrade: websocket header") +>
+   conn_hdr = header_opt(ctx, "Connection") |_| ""
+   (?conn_hdr > 0 && !http::header_has_token_ci(conn_hdr, "upgrade"))
+      | --| <- (400, "Missing Connection: Upgrade header") +>
+   ws_ver = header_opt(ctx, "Sec-WebSocket-Version") | v => str::trim(v) | ""
+   (?ws_ver > 0 && ws_ver != "13")
+      | --| <- (400, "Unsupported Sec-WebSocket-Version") +>
    ws_key = header_opt(ctx, "Sec-WebSocket-Key") | k => str::trim(k) | ""
    ?ws_key == 0 | --| <- (400, "Missing Sec-WebSocket-Key header") +>
    accept = crypto::websocket_accept_key(ws_key)
@@ -573,6 +598,182 @@ upgrade_websocket = ctx, protocol =>
       $> http::with_header("Connection", "Upgrade")
       $> http::with_header("Sec-WebSocket-Accept", accept)
    <+ (?protocol > 0 | http::with_header(res, "Sec-WebSocket-Protocol", protocol) | res) ->
+
+// --- Trusted Reverse-Proxy Resolution (`X-Forwarded-*` & RFC 7239 `Forwarded`) ---
+
+#type CidrNet: (
+   network: Int,
+   mask: Int
+)
+
+#type TrustedProxies CidrNet{}
+
+trusted_proxies_none: () => TrustedProxies
+trusted_proxies_none = !=> TrustedProxies()
+
+trusted_proxies_loopback: () => TrustedProxies
+trusted_proxies_loopback = !=>
+   out = TrustedProxies()
+   out += (0x7F000000, 0xFF000000)
+   out
+
+// Parses a dotted-decimal IPv4 string ("a.b.c.d") into a 32-bit host-order integer.
+parse_ipv4_host: String => < Int | >
+parse_ipv4_host = raw =>
+   s = str::trim(raw)
+   ?s == 0 | --| <-->
+   octets: Int{}
+   cur' = 0
+   digits' = 0
+   s @ ch =>
+      ch == '.
+         |
+            digits' == 0 || ?octets !< 3 | --| <-->
+            octets += cur'
+            cur' = 0
+            digits' = 0
+         |
+            !str::is_digit(ch) || digits' !< 3 | --| <-->
+            cur' = cur' * 10 + (ch - '0)
+            cur' > 255 | --| <-->
+            digits' = digits' + 1
+   digits' == 0 || ?octets != 3 | --| <-->
+   octets += cur'
+   b0 = octets(0)!!
+   b1 = octets(1)!!
+   b2 = octets(2)!!
+   b3 = octets(3)!!
+   <+ ((b0 .<. 24) .|. (b1 .<. 16) .|. (b2 .<. 8) .|. b3) +>
+
+// Parses an IPv4 address or CIDR range ("127.0.0.1" or "10.0.0.0/8").
+parse_cidr: String => < CidrNet | String >
+parse_cidr = spec =>
+   s = str::trim(spec)
+   ?s == 0 | --| <- "Empty CIDR specification" +>
+   str::split_once(s, "/")
+      | (ip_part, pfx_part) =>
+         parse_ipv4_host(ip_part)
+            | ip_val =>
+               parse_int_strict(pfx_part)
+                  | pfx =>
+                     pfx ![0...32] | --| <- "Invalid CIDR prefix length: ${s}" +>
+                     mask = pfx
+                        [0] 0
+                        [32] 0xFFFFFFFF
+                        | ((0xFFFFFFFF .<. (32 - pfx)) .&. 0xFFFFFFFF)
+                     <+ (network = (ip_val .&. mask), mask = mask) ->
+                  | <- "Invalid CIDR prefix in: ${s}" +>
+            | <- "Invalid IPv4 address in CIDR: ${s}" +>
+      |
+         parse_ipv4_host(s)
+            | ip_val => <+ (network = ip_val, mask = 0xFFFFFFFF) ->
+            | <- "Invalid IPv4 address: ${s}" +>
+
+// Parses a list of IPv4 / CIDR strings into `TrustedProxies`.
+parse_trusted_proxies: String{} => < TrustedProxies | String >
+parse_trusted_proxies = specs =>
+   out = TrustedProxies()
+   specs @ sp =>
+      trimmed = str::trim(sp)
+      ?trimmed > 0
+         |
+            c = parse_cidr(trimmed)--!
+            out += c
+   <+ out ->
+
+// Parses a comma-separated string of IPv4 / CIDR specs ("127.0.0.0/8, 10.0.0.0/8").
+parse_trusted_proxies_csv: String => < TrustedProxies | String >
+parse_trusted_proxies_csv = csv =>
+   parse_trusted_proxies(str::split(csv, ","))
+
+// Returns `<+>` when `ip_str` falls within any configured `TrustedProxies` range.
+is_trusted_ip: TrustedProxies, String => <>
+is_trusted_ip = proxies, ip_str =>
+   ?proxies == 0 | --| <->
+   parse_ipv4_host(ip_str)
+      | ip_val =>
+         proxies @ net =>
+            (ip_val .&. net.mask) == net.network | --| <+>
+         <->
+      | <->
+
+// Strips optional surrounding quotes and `:port` from an `X-Forwarded-For` or `Forwarded` `for=` token.
+clean_forwarded_ip: String => String
+clean_forwarded_ip = raw =>
+   s' = str::trim(raw)
+   ?s' !< 2 && s'(0) == '" && s'(?s' - 1) == '"
+      | s' = s'(1..(?s' - 1))
+   colon' = -1
+   s' @ c, i =>
+      c == ': && colon' < 0 | colon' = i
+   colon' > 0 | s'(0..colon') | s'
+
+// Extracts valid IPv4 client addresses from RFC 7239 `Forwarded` header (`for=198.51.100.17;proto=https, for=10.0.0.2`).
+extract_rfc7239_for_ips: String => String{}
+extract_rfc7239_for_ips = fwd =>
+   hops: String{}
+   elems = str::split(fwd, ",")
+   elems @ el =>
+      parts = str::split(el, ";")
+      parts @ kv =>
+         t = str::trim(kv)
+         (?t > 4 && http::ascii_eq_ci(t(0..4), "for="))
+            |
+               cand = clean_forwarded_ip(t(4..))
+               <>(parse_ipv4_host(cand)) | hops += cand
+   hops
+
+// Resolves the effective client IP address with right-to-left trusted-proxy boundary traversal:
+// - If `ctx.head.peer_ip` is NOT in `proxies`, ignores all forwarding headers and returns `peer_ip`.
+// - If `ctx.head.peer_ip` IS in `proxies`, evaluates `Forwarded` (RFC 7239) or `X-Forwarded-For`
+//   from right to left, returning the rightmost untrusted IPv4 address.
+client_ip: RequestContext, TrustedProxies => String
+client_ip = ctx, proxies =>
+   peer = ?ctx.head.peer_ip > 0 | ctx.head.peer_ip | "127.0.0.1"
+   !is_trusted_ip(proxies, peer) | --| peer
+   hops' = String{}
+   header_opt(ctx, "Forwarded") | fwd =>
+      hops' = extract_rfc7239_for_ips(fwd)
+   ?hops' == 0
+      |
+         header_opt(ctx, "X-Forwarded-For") | xff =>
+            raw_parts = str::split(xff, ",")
+            raw_parts @ rp =>
+               cand = clean_forwarded_ip(rp)
+               <>(parse_ipv4_host(cand)) | hops' += cand
+   n = ?hops'
+   n == 0 | --| peer
+   // Walk right-to-left, stopping at the first untrusted address before our proxy perimeter.
+   n @ rev_i =>
+      hop = hops'(n - 1 - rev_i)!!
+      !is_trusted_ip(proxies, hop) | --| hop
+   hops'(0)!!
+
+// Resolves the effective request scheme (`"https"` or `"http"`), trusting `Forwarded` (`proto=`)
+// and `X-Forwarded-Proto` ONLY when `ctx.head.peer_ip` belongs to `proxies`.
+client_proto: RequestContext, TrustedProxies => String
+client_proto = ctx, proxies =>
+   peer = ?ctx.head.peer_ip > 0 | ctx.head.peer_ip | "127.0.0.1"
+   !is_trusted_ip(proxies, peer) | --| "http"
+   header_opt(ctx, "Forwarded") | fwd =>
+      elems = str::split(fwd, ",")
+      elems @ el =>
+         parts = str::split(el, ";")
+         parts @ kv =>
+            t = str::trim(kv)
+            (?t > 6 && http::ascii_eq_ci(t(0..6), "proto="))
+               |
+                  pv = clean_forwarded_ip(t(6..))
+                  http::ascii_eq_ci(pv, "https") | --| "https"
+                  http::ascii_eq_ci(pv, "http") | --| "http"
+   header_opt(ctx, "X-Forwarded-Proto") | xfp =>
+      first_proto = str::trim(str::split(xfp, ",")(0) |_| xfp)
+      http::ascii_eq_ci(first_proto, "https") | --| "https"
+   "http"
+
+is_https: RequestContext, TrustedProxies => <>
+is_https = ctx, proxies =>
+   client_proto(ctx, proxies) == "https"
 
 // Body & JSON field extractors
 json_body: RequestContext => < json::Value | HttpError >

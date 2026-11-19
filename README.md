@@ -142,6 +142,13 @@ Edvin integrates with the standalone **`db` package (`../db`)** (`DVA-87`) to pr
 ### 3. Schema Migrations (`db::migrate`)
 - Supports both in-memory `db::Migrations` and directory-based `NNNN_name.sql` files (`db::load_migrations_dir`) tracked in `_edva_migrations` with transactional execution and SHA-256 checksum verification (`db::pg_pool_migrate`, `db::sqlite_migrate`).
 
+## Streaming Backpressure, Overload Admission & Protocol Hardening (`DVA-88`)
+
+- **Bounded Streaming Uploads (`post_upload` / `put_upload` / `mode = stream`)**: Upload handlers run at `HeadReady` and return a `BodyConsumer` (`on_chunk`, `on_end`), streaming incoming chunks directly from the compacted `RingBuf` in constant memory without buffering the full request body, and supporting immediate header or mid-stream rejection (`Connection: close`).
+- **Bounded Streaming Responses & Live Channels (`ok_stream`, `ok_sse_stream`, WebSockets)**: Chunked HTTP/1.1 streams, live SSE feeds (`ok_sse_event_stream`), and RFC 6455 WebSocket channels enforce a per-connection `max_stream_buf` high-water mark (default `64 KiB`), pausing chunk production and incoming WebSocket frame consumption until `io_uring` socket sends drain.
+- **Observable Admission Limits & Graceful Drain Deadlines**: Configurable per-worker caps (`max_connections`, `max_blocking_jobs`, `max_outbound_tasks`, `drain_timeout`) emit predictable `503 Service Unavailable` + `Retry-After: 1` responses on pool saturation, expose live counters via `edvin::server_stats(srv)` (`ServerStats`), and enforce bounded graceful drain (`edvin::server_drain`) so stalled clients or upstream dependencies cannot block shutdown.
+- **RFC 9112 Protocol Hardening & Trusted Proxy / CSRF Boundaries**: Rejects bare `LF`, embedded `CR`, `obs-fold`, header-colon whitespace, conflicting/duplicate `Content-Length` / `Transfer-Encoding` / `Host` headers, and forbidden chunk trailers (verified by differential coverage-guided `test::fuzz_opts`). Provides right-to-left CIDR trusted proxy resolution (`client_ip`, `client_proto`, `is_https`, `with_require_https`) and layered Fetch Metadata (`Sec-Fetch-Site`) + `Origin` + signed double-submit `with_csrf_protection`.
+
 ## Standalone Server Quickstart
 
 ### Build

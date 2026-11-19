@@ -63,6 +63,20 @@ read_file_all = path =>
       | content => <+ content ->
       | <- "Failed to read file or file is empty: " + path +>
 
+validate_port_opt: String => < | String >
+validate_port_opt = p_str =>
+   p = handler::parse_int_strict(p_str) |_| -1
+   p [1...65535]
+      | <++>
+      | <- "port must be an integer from 1 to 65535" ->
+
+validate_workers_opt: String => < | String >
+validate_workers_opt = w_str =>
+   w = handler::parse_int_strict(w_str) |_| -1
+   w [1...256]
+      | <++>
+      | <- "workers must be an integer from 1 to 256" ->
+
 main: () => Int
 main = !=>
    log::set_prefix("edvin")
@@ -70,18 +84,16 @@ main = !=>
    log::set_basic_iso(<+>)
    opts = cli::Opts(
       cli::opt("r:root", ".", "Static document root directory"),
-      cli::opt("p:port", 8080, "TCP port to listen on (1-65535)",
-         p => p ![1...65535] | <- "port must be an integer from 1 to 65535" ->),
+      cli::opt("p:port", "8080", "TCP port to listen on (1-65535)", validate_port_opt),
       cli::opt("b:bind", "127.0.0.1", "IPv4 bind address"),
-      cli::opt("w:workers", 1, "Number of worker processes (1-256)",
-         w => w ![1...256] | <- "workers must be an integer from 1 to 256" ->),
+      cli::opt("w:workers", "1", "Number of worker processes (1-256)", validate_workers_opt),
       cli::opt("c:config", "", "Path to configuration file (optional)"),
       cli::opt("l:log", "", "Path to log file (default: stdout)")
    )
    p = cli::parse(opts, "High-performance asynchronous HTTP/1.1 web server in Dva", edvin::version!)
 
-   workers = cli::int(p, "workers")
-   port = cli::int(p, "port")
+   workers = handler::parse_int_strict(cli::str(p, "workers")) |_| 1
+   port = handler::parse_int_strict(cli::str(p, "port")) |_| 8080
    cfg_path' = ++cli::str(p, "config")
    root_dir' = ++cli::str(p, "root")
    log_path = cli::str(p, "log")

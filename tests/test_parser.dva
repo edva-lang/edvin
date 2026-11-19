@@ -67,7 +67,7 @@ main = !=>
    // 3. Content-Length body parsing
    p3 = parser::new_parser(parser::default_limits!)
    rb3 = ring_buf::new(4096)
-   req3 = "POST /data HTTP/1.1\r\nContent-Length: 11\r\n\r\nhello world"
+   req3 = "POST /data HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\nhello world"
    feed_str(rb3, req3)
 
    res3 = parser::step(p3, rb3)
@@ -90,7 +90,7 @@ main = !=>
    // 4. Chunked Transfer-Encoding parsing
    p4 = parser::new_parser(parser::default_limits!)
    rb4 = ring_buf::new(4096)
-   req4 = "POST /stream HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" +
+   req4 = "POST /stream HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n" +
       "4\r\nwiki\r\n5\r\npedia\r\n0\r\n\r\n"
    feed_str(rb4, req4)
 
@@ -118,7 +118,7 @@ main = !=>
    // 5. Conflicting framing rejection (Content-Length + Transfer-Encoding)
    p5 = parser::new_parser(parser::default_limits!)
    rb5 = ring_buf::new(4096)
-   req5 = "POST /bad HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+   req5 = "POST /bad HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
    feed_str(rb5, req5)
 
    res5 = parser::step(p5, rb5)
@@ -140,7 +140,7 @@ main = !=>
    bad_headers @ el_ =>
       p = parser::new_parser(parser::default_limits!)
       rb = ring_buf::new(4096)
-      feed_str(rb, "POST / HTTP/1.1\r\n" + el_ + "\r\n")
+      feed_str(rb, "POST / HTTP/1.1\r\nHost: localhost\r\n" + el_ + "\r\n")
       result = parser::step(p, rb)
       result
          [Error e]
@@ -150,7 +150,7 @@ main = !=>
    // A chunk terminator must be CRLF even if junk and newline arrive together.
    pc = parser::new_parser(parser::default_limits!)
    rc = ring_buf::new(4096)
-   feed_str(rc, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naJUNK\r\n0\r\n\r\n")
+   feed_str(rc, "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naJUNK\r\n0\r\n\r\n")
    parser::step(pc, rc)
    parser::step(pc, rc)
    malformed = parser::step(pc, rc)
@@ -172,7 +172,7 @@ main = !=>
    // 7. Pipelined requests in single buffer
    p7 = parser::new_parser(parser::default_limits!)
    rb7 = ring_buf::new(4096)
-   pipe = "GET /first HTTP/1.1\r\n\r\nGET /second HTTP/1.1\r\n\r\n"
+   pipe = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\n\r\n"
    feed_str(rb7, pipe)
 
    r7_1 = parser::step(p7, rb7)
@@ -195,6 +195,187 @@ main = !=>
 
    e7_2 = parser::step(p7, rb7)
    assert(e7_2 [EndOfBody], "end of /second")
+
+   // 8. RFC 9112 protocol hardening & reverse-proxy desync / smuggling vectors
+   smuggle_400: String{}
+   // Bare LF in request line, header line, empty header terminator
+   smuggle_400 += "GET / HTTP/1.1\nHost: localhost\r\n\r\n"
+   smuggle_400 += "GET / HTTP/1.1\r\nHost: localhost\n\r\n"
+   smuggle_400 += "GET / HTTP/1.1\r\nHost: localhost\r\n\n"
+   // Embedded bare CR in request target or header value
+   smuggle_400 += "GET /a\rb HTTP/1.1\r\nHost: localhost\r\n\r\n"
+   smuggle_400 += "GET / HTTP/1.1\r\nHost: localhost\r\nX-Test: a\rb\r\n\r\n"
+   // obs-fold header continuation & whitespace before colon
+   smuggle_400 += "GET / HTTP/1.1\r\nHost: localhost\r\n X-Folded: 1\r\n\r\n"
+   smuggle_400 += "GET / HTTP/1.1\r\nHost: localhost\r\n\tX-Folded: 1\r\n\r\n"
+   smuggle_400 += "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length : 0\r\n\r\n"
+   smuggle_400 += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding\t: chunked\r\n\r\n0\r\n\r\n"
+   // Missing Host in HTTP/1.1, duplicate Host, invalid Host authority smuggling
+   smuggle_400 += "GET / HTTP/1.1\r\n\r\n"
+   smuggle_400 += "GET / HTTP/1.1\r\nHost: a.example\r\nHost: b.example\r\n\r\n"
+   smuggle_400 += "GET / HTTP/1.1\r\nHost: user@evil.example\r\n\r\n"
+   smuggle_400 += "GET / HTTP/1.1\r\nHost: evil.example/path\r\n\r\n"
+   smuggle_400 += "GET / HTTP/1.1\r\nHost: localhost:70000\r\n\r\n"
+   // Ambiguous / obfuscated Transfer-Encoding & signed Content-Length
+   smuggle_400 += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+   smuggle_400 += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, identity\r\n\r\n0\r\n\r\n"
+   smuggle_400 += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: identity\r\n\r\n"
+   smuggle_400 += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n"
+   smuggle_400 += "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\n\r\nhello"
+   smuggle_400 += "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n"
+   // Request line spacing, invalid method token, invalid asterisk target, malformed version
+   smuggle_400 += "GET  / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+   smuggle_400 += "GET /a /b HTTP/1.1\r\nHost: localhost\r\n\r\n"
+   smuggle_400 += "G@T / HTTP/1.1\r\nHost: localhost\r\n\r\n"
+   smuggle_400 += "GET * HTTP/1.1\r\nHost: localhost\r\n\r\n"
+   smuggle_400 += "GET / HTP/1.1\r\nHost: localhost\r\n\r\n"
+
+   smuggle_400 @ raw_vec =>
+      ps = parser::new_parser(parser::default_limits!)
+      rbs = ring_buf::new(4096)
+      feed_str(rbs, raw_vec)
+      out_s = parser::step(ps, rbs)
+      out_s
+         [Error ep] assert(ep.status == 400, "smuggling vector rejected with 400")
+         | assert(<->, "expected 400 Error for smuggling vector")
+
+   // Unsupported single Transfer-Encoding token -> 501; HTTP/2.0 -> 505
+   p_501 = parser::new_parser(parser::default_limits!)
+   rb_501 = ring_buf::new(4096)
+   feed_str(rb_501, "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: compress\r\n\r\n")
+   parser::step(p_501, rb_501)
+      [Error ep] assert(ep.status == 501, "unknown single Transfer-Encoding returns 501")
+      | assert(<->, "expected 501 for compress Transfer-Encoding")
+
+   p_505 = parser::new_parser(parser::default_limits!)
+   rb_505 = ring_buf::new(4096)
+   feed_str(rb_505, "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n")
+   parser::step(p_505, rb_505)
+      [Error ep] assert(ep.status == 505, "HTTP/2.0 returns 505")
+      | assert(<->, "expected 505 for HTTP/2.0")
+
+   // Bare LF in chunk header & forbidden trailers rejected with 400
+   bad_chunks: String{}
+   bad_chunks += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\nwiki\r\n0\r\n\r\n"
+   bad_chunks += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 5\r\n\r\n"
+   bad_chunks += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nTransfer-Encoding: chunked\r\n\r\n"
+   bad_chunks += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: evil.example\r\n\r\n"
+   bad_chunks += "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\n"
+   bad_chunks @ bc =>
+      pbc = parser::new_parser(parser::default_limits!)
+      rbbc = ring_buf::new(4096)
+      feed_str(rbbc, bc)
+      saw_err' = <->
+      0..8 @
+         st = parser::step(pbc, rbbc)
+         st
+            [Error ep]
+               assert(ep.status == 400, "malformed chunk/trailer rejected with 400")
+               saw_err' = <+>
+               -->
+            [NeedMore, EndOfBody] -->
+            | --^
+      assert(saw_err', "chunk/trailer smuggling vector produced Error")
+
+   // Valid interoperability cases: HTTP/1.0 without Host, OPTIONS *, multi-token Connection, IPv6 Host
+   p_10 = parser::new_parser(parser::default_limits!)
+   rb_10 = ring_buf::new(4096)
+   feed_str(rb_10, "GET /legacy HTTP/1.0\r\nConnection: keep-alive, Upgrade\r\n\r\n")
+   parser::step(p_10, rb_10)
+      [HeadReady h]
+         assert(h.version [Http10], "HTTP/1.0 accepted without Host")
+         assert(h.is_keep_alive, "multi-token Connection: keep-alive, Upgrade parsed")
+      | assert(<->, "expected HeadReady for HTTP/1.0")
+
+   p_opt = parser::new_parser(parser::default_limits!)
+   rb_opt = ring_buf::new(4096)
+   feed_str(rb_opt, "OPTIONS * HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: keep-alive, close\r\n\r\n")
+   parser::step(p_opt, rb_opt)
+      [HeadReady h]
+         assert(h.raw_target == "*", "OPTIONS * target")
+         assert(!h.is_keep_alive, "Connection containing close disables keep-alive")
+      | assert(<->, "expected HeadReady for OPTIONS *")
+
+   // 9. Coverage-guided differential parser fuzzing (whole-buffer vs 3-byte wrapped streaming)
+   fuzz_seeds: String{}
+   fuzz_seeds += "GET /hello?x=1 HTTP/1.1\r\nHost: localhost:8080\r\nConnection: keep-alive\r\n\r\n"
+   fuzz_seeds += "POST /upload HTTP/1.1\r\nHost: api.local\r\nContent-Length: 5\r\n\r\nhello"
+   fuzz_seeds += "POST /chunk HTTP/1.1\r\nHost: api.local\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-Ok: 1\r\n\r\n"
+   fuzz_seeds += "OPTIONS * HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n"
+   fuzz_seeds += "GET / HTTP/1.0\r\n\r\n"
+   fuzz_seeds += "POST /bad HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+   test::fuzz_opts("http_parser_differential", fuzz_seeds, 64, 20261120, (payload =>
+      lim = (512, 2048, 32, 4096)
+      // Run 1: feed entire payload at once
+      p_all = parser::new_parser(lim)
+      rb_all = ring_buf::new(%max(64, ?payload + 64))
+      feed_str(rb_all, payload)
+      body_all = {64}
+      term_all' = 0
+      err_all' = 0
+      0..256 @
+         st = parser::step(p_all, rb_all)
+         p_all.bytes_scanned > ring_buf::count(rb_all) | --| <->
+         st
+            [HeadReady] --^
+            [BodyChunk cp]
+               body_all += ring_buf::extract_string(rb_all, cp.offset, cp.len)
+               --^
+            [NeedMore]
+               term_all' = 1
+               -->
+            [EndOfBody]
+               term_all' = 2
+               -->
+            [Error ep]
+               term_all' = 3
+               err_all' = ep.status
+               -->
+
+      // Run 2: feed 3 bytes at a time into a pre-offset RingBuf so wrap-around is exercised
+      p_inc = parser::new_parser(lim)
+      rb_inc = ring_buf::new(%max(64, ?payload + 64))
+      ring_buf::write_str(rb_inc, "WRAP_PREFIX_12345")
+      ring_buf::advance(rb_inc, 17)
+      body_inc = {64}
+      term_inc' = 1
+      err_inc' = 0
+      pos' = 0
+      0.. @
+         pos' !< ?payload | -->
+         end_p = %min(?payload, pos' + 3)
+         ring_buf::write_str(rb_inc, payload(pos'..end_p))
+         pos' = end_p
+         0..64 @
+            st = parser::step(p_inc, rb_inc)
+            p_inc.bytes_scanned > ring_buf::count(rb_inc) | --| <->
+            st
+               [HeadReady] --^
+               [BodyChunk cp]
+                  body_inc += ring_buf::extract_string(rb_inc, cp.offset, cp.len)
+                  --^
+               [NeedMore]
+                  term_inc' = 1
+                  -->
+               [EndOfBody]
+                  term_inc' = 2
+                  pos' = ?payload
+                  -->
+               [Error ep]
+                  term_inc' = 3
+                  err_inc' = ep.status
+                  pos' = ?payload
+                  -->
+
+      // Empty payload stays NeedMore in incremental mode too
+      ?payload == 0
+         |
+            st0 = parser::step(p_inc, rb_inc)
+            st0 [NeedMore] | (term_inc' = 1)
+
+      term_all' == term_inc' && err_all' == err_inc' && (+body_all == +body_inc)
+   ))
 
    test::finish!
    0

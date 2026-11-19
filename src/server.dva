@@ -15,6 +15,19 @@
 
 #type Workers worker::Worker{}
 
+#type ServerStats: (
+   active_connections: Int,
+   max_connections: Int,
+   active_blocking_jobs: Int,
+   max_blocking_jobs: Int,
+   active_outbound_tasks: Int,
+   max_outbound_tasks: Int,
+   rejected_connections: Int,
+   rejected_blocking_jobs: Int,
+   rejected_outbound_tasks: Int,
+   timed_out_connections: Int
+)
+
 #type Server: (
    config: config::Config,
    registry: handler::Registry,
@@ -85,7 +98,10 @@ server_poll = srv => server_step(srv, 0)
 server_step: Server, Int => Int
 server_step = srv, wait_nr =>
    !srv.is_running | --| 0
-   (0, srv.workers) @> total_cqes, w => total_cqes + worker::worker_step(w, wait_nr)
+   total_cqes' = 0
+   srv.workers @ w =>
+      total_cqes' = total_cqes' + worker::worker_step(w, wait_nr)
+   total_cqes'
 
 // Earliest pending deadline across all workers, or -1 if none.
 server_next_deadline: Server, Int => Int
@@ -112,12 +128,87 @@ server_wait_deadline = srv, now =>
 // Checks timeouts and deadlines across all worker connection tables.
 server_check_timeouts: Server, Int => Int
 server_check_timeouts = srv, now =>
-   (0, srv.workers) @> total_closed, w => total_closed + worker::worker_check_timeouts(w, now)
+   total_closed' = 0
+   srv.workers @ w =>
+      total_closed' = total_closed' + worker::worker_check_timeouts(w, now)
+   total_closed'
 
 // Active connection count across all workers.
 server_active_conns: Server => Int
 server_active_conns = srv =>
-   (0, srv.workers) @> tot, w => tot + w.conns.active_count
+   tot' = 0
+   srv.workers @ w =>
+      tot' = tot' + w.conns.active_count
+   tot'
+
+// Aggregates live admission, pool, rejection, and timeout metrics across all workers.
+server_stats: Server => ServerStats
+server_stats = srv =>
+   act_c' = 0
+   max_c' = 0
+   act_j' = 0
+   max_j' = 0
+   act_o' = 0
+   max_o' = 0
+   rej_c' = 0
+   rej_j' = 0
+   rej_o' = 0
+   tout' = 0
+   srv.workers @ w =>
+      st = worker::worker_stats(w)
+      act_c' = act_c' + st.active_connections
+      max_c' = max_c' + st.max_connections
+      act_j' = act_j' + st.active_blocking_jobs
+      max_j' = max_j' + st.max_blocking_jobs
+      act_o' = act_o' + st.active_outbound_tasks
+      max_o' = max_o' + st.max_outbound_tasks
+      rej_c' = rej_c' + st.rejected_connections
+      rej_j' = rej_j' + st.rejected_blocking_jobs
+      rej_o' = rej_o' + st.rejected_outbound_tasks
+      tout' = tout' + st.timed_out_connections
+   (
+      active_connections = act_c',
+      max_connections = max_c',
+      active_blocking_jobs = act_j',
+      max_blocking_jobs = max_j',
+      active_outbound_tasks = act_o',
+      max_outbound_tasks = max_o',
+      rejected_connections = rej_c',
+      rejected_blocking_jobs = rej_j',
+      rejected_outbound_tasks = rej_o',
+      timed_out_connections = tout'
+   )
+
+// Stops accepting new connections across all workers, closes idle keep-alive sockets,
+// and marks in-flight requests to close after their current response completes.
+server_begin_drain: Server => ()
+server_begin_drain = srv =>
+   srv.workers @ w =>
+      worker::worker_begin_drain(w)
+
+// Drains in-flight requests across all workers up to `timeout_ms` milliseconds.
+// Returns the number of stalled connections still active when the drain deadline expires.
+server_drain: Server, Int => Int
+server_drain = srv, timeout_ms =>
+   !srv.is_running | --| 0
+   server_begin_drain(srv)
+   budget_ms = %max(0, timeout_ms)
+   deadline_ms = conn::monotonic_ms! + budget_ms
+   last_sec' = conn::monotonic_sec!
+   0.. @
+      server_step(srv, 0)
+      rem = server_active_conns(srv)
+      rem == 0 | --| 0
+      now_ms = conn::monotonic_ms!
+      now_ms !< deadline_ms | --| rem
+      now_sec = now_ms / 1000
+      now_sec != last_sec'
+         |
+            server_check_timeouts(srv, now_sec)
+            last_sec' = now_sec
+      wait_ms = %min(20, deadline_ms - now_ms)
+      wait_ms > 0 | server_wait(srv, wait_ms)
+   server_active_conns(srv)
 
 // Gracefully shuts down the server: stops accepting, closes active connections,
 // releases io_uring rings, and closes listening sockets.

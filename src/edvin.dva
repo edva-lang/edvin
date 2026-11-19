@@ -46,6 +46,9 @@
 #type WsFrame ws::DecodedFrame
 #type SseEvent http::SseEvent
 #type SseEvents http::SseEvents
+#type BodyConsumer handler::BodyConsumer
+#type TrustedProxies handler::TrustedProxies
+#type ServerStats server::ServerStats
 
 #type App: (
    address: String,
@@ -53,6 +56,7 @@
    limits: config::ServerLimits,
    root: String,
    log_file: String,
+   trusted_proxies: handler::TrustedProxies,
    router: router::Router,
    registry: handler::Registry
 )
@@ -70,9 +74,20 @@ app = address, port =>
       limits = config::default_limits!,
       root = "",
       log_file = "",
+      trusted_proxies = handler::trusted_proxies_none!,
       router = router::router_new!,
       registry = handler::registry_new!
    )
+
+with_limits: App, config::ServerLimits => App
+with_limits = a, limits =>
+   a.limits = limits
+   a
+
+with_trusted_proxies: App, handler::TrustedProxies => App
+with_trusted_proxies = a, proxies =>
+   a.trusted_proxies = proxies
+   a
 
 add_app_route: App, http::Method, String, (handler::RequestContext => < http::Response | http::HttpError >) => App
 add_app_route = a, method, pattern, h =>
@@ -166,6 +181,23 @@ get_task = a, pattern, h =>
 post_task: App, String, (handler::RequestContext => handler::TaskStep) => App
 post_task = a, pattern, h =>
    add_task_route(a, http::Method(Post), pattern, h)
+
+add_upload_route: App, http::Method, String, (handler::RequestContext => < handler::BodyConsumer | http::HttpError >) => App
+add_upload_route = a, method, pattern, h =>
+   idx = ?a.router
+   rname = "route_" + str::from_int(idx)
+   hname = "upload::" + rname
+   handler::register_upload(a.registry, hname, h)
+   router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Stream))
+   a
+
+post_upload: App, String, (handler::RequestContext => < handler::BodyConsumer | http::HttpError >) => App
+post_upload = a, pattern, h =>
+   add_upload_route(a, http::Method(Post), pattern, h)
+
+put_upload: App, String, (handler::RequestContext => < handler::BodyConsumer | http::HttpError >) => App
+put_upload = a, pattern, h =>
+   add_upload_route(a, http::Method(Put), pattern, h)
 
 detach_request: handler::RequestContext => handler::OwnedRequest
 detach_request = ctx => handler::detach_request(ctx)
@@ -263,13 +295,20 @@ build_config = a =>
       listen = (a.address, a.port),
       limits = a.limits,
       sites = sites,
-      log_file = a.log_file
+      log_file = a.log_file,
+      trusted_proxies = a.trusted_proxies
    )
 
 to_server: App, Int => < server::Server | String >
 to_server = a, num_workers =>
    cfg = build_config(a)
    server::server_new(cfg, a.registry, num_workers)
+
+server_stats: server::Server => server::ServerStats
+server_stats = srv => server::server_stats(srv)
+
+server_drain: server::Server, Int => Int
+server_drain = srv, timeout_ms => server::server_drain(srv, timeout_ms)
 
 serve: App, Int => Int
 serve = a, num_workers =>
@@ -432,6 +471,56 @@ with_signed_cookie = res, secret, name, value, attrs => http::with_signed_cookie
 with_encrypted_cookie: http::Response, String, String, String, String => http::Response
 with_encrypted_cookie = res, key, name, value, attrs => http::with_encrypted_cookie(res, key, name, value, attrs)
 
+cookie_attrs_strict: <>, Int => String
+cookie_attrs_strict = secure, max_age_sec => http::cookie_attrs_strict(secure, max_age_sec)
+
+cookie_attrs_lax: <>, Int => String
+cookie_attrs_lax = secure, max_age_sec => http::cookie_attrs_lax(secure, max_age_sec)
+
+validate_cookie_prefix: String, String => <>
+validate_cookie_prefix = name, attrs => http::validate_cookie_prefix(name, attrs)
+
+mint_csrf_token: () => < String | >
+mint_csrf_token = !=> http::mint_csrf_token!
+
+with_csrf_cookie: http::Response, String, String, <> => http::Response
+with_csrf_cookie = res, secret, token, secure => http::with_csrf_cookie(res, secret, token, secure)
+
+ok_stream: String, (() => < String | >) => http::Response
+ok_stream = ctype, producer => http::ok_stream(ctype, producer)
+
+ok_sse_stream: (() => < String | >) => http::Response
+ok_sse_stream = producer => http::ok_sse_stream(producer)
+
+ok_stream_chunks: String, String{} => http::Response
+ok_stream_chunks = ctype, chunks => http::ok_stream_chunks(ctype, chunks)
+
+ok_sse_event_stream: http::SseEvents => http::Response
+ok_sse_event_stream = evs => http::ok_sse_event_stream(evs)
+
+// --- Trusted Reverse-Proxy Helpers ---
+
+trusted_proxies_none: () => handler::TrustedProxies
+trusted_proxies_none = !=> handler::trusted_proxies_none!
+
+trusted_proxies_loopback: () => handler::TrustedProxies
+trusted_proxies_loopback = !=> handler::trusted_proxies_loopback!
+
+parse_trusted_proxies: String{} => < handler::TrustedProxies | String >
+parse_trusted_proxies = specs => handler::parse_trusted_proxies(specs)
+
+parse_trusted_proxies_csv: String => < handler::TrustedProxies | String >
+parse_trusted_proxies_csv = csv => handler::parse_trusted_proxies_csv(csv)
+
+client_ip: handler::RequestContext, handler::TrustedProxies => String
+client_ip = ctx, proxies => handler::client_ip(ctx, proxies)
+
+client_proto: handler::RequestContext, handler::TrustedProxies => String
+client_proto = ctx, proxies => handler::client_proto(ctx, proxies)
+
+is_https: handler::RequestContext, handler::TrustedProxies => <>
+is_https = ctx, proxies => handler::is_https(ctx, proxies)
+
 err_bad_request: String => http::HttpError
 err_bad_request = msg => http::err_bad_request(msg)
 
@@ -469,6 +558,20 @@ with_basic_auth = realm, expected_user, expected_pass => middleware::with_basic_
 
 with_hmac_sha256: String, String => middleware::Middleware
 with_hmac_sha256 = secret, header_name => middleware::with_hmac_sha256(secret, header_name)
+
+with_csrf_protection: String, String{} => middleware::Middleware
+with_csrf_protection = secret, allowed_origins => middleware::with_csrf_protection(secret, allowed_origins)
+
+with_require_https: handler::TrustedProxies => middleware::Middleware
+with_require_https = proxies => middleware::with_require_https(proxies)
+
+with_signed_cookie_auth: String, String, (String => <>) => middleware::Middleware
+with_signed_cookie_auth = secret, cookie_name, validate =>
+   middleware::with_signed_cookie_auth(secret, cookie_name, validate)
+
+with_encrypted_cookie_auth: String, String, (String => <>) => middleware::Middleware
+with_encrypted_cookie_auth = key, cookie_name, validate =>
+   middleware::with_encrypted_cookie_auth(key, cookie_name, validate)
 
 // --- HTML Escaping & Document Shell ---
 

@@ -63,6 +63,8 @@ run_loop = srv =>
          |
             server::server_check_timeouts(srv, now)
             last_timeout' = now
+   drain_ms = %max(1, srv.config.limits.drain_timeout) * 1000
+   server::server_drain(srv, drain_ms)
    server::server_close(srv)
 
 #type Child (pid: Int, control: Int, ready: <>)
@@ -91,14 +93,14 @@ reap_children = children =>
                         exited' = <+>
    exited'
 
-stop_children: Children => ()
-stop_children = children =>
+stop_children: Children, Int => ()
+stop_children = children, drain_sec =>
    children @ child =>
       // Closing control also wakes workers waiting at the startup barrier.
       child.control !< 0 | libc::close(child.control)
       child.control = -1
       child.pid > 0 | os::kill_pid(child.pid, 15)
-   deadline = conn::monotonic_sec! + 5
+   deadline = conn::monotonic_sec! + %max(1, drain_sec) + 2
    0.. @
       reap_children(children)
       alive' = <->
@@ -246,6 +248,6 @@ run = cfg, reg, count =>
             reap_children(children) | (failed' = <+>; -->)
             libc::poll(sys::addr_null, 0, 1000)
    failed' && !stopping | log::error("worker pool failed; stopping all workers")
-   stop_children(children)
+   stop_children(children, cfg.limits.drain_timeout)
    close_roots(cfg)
    failed' && !stopping | 1 | 0

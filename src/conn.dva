@@ -12,6 +12,9 @@
 #use ./handler
 #use ../../db/src/db
 
+#foreign("c")
+   clock_gettime: (clk_id: i32, tp: Addr) => i32
+
 #public
 
 #type ConnState <
@@ -80,6 +83,15 @@ pg_phase_tx_rollback_explicit = PgTaskPhase(TxRollbackExplicit)
 
 noop_ws_cb: String => < String | >
 noop_ws_cb = msg => <-->
+
+noop_stream_cb: () => < String | >
+noop_stream_cb = !=> <-->
+
+noop_upload_chunk: String => < | http::Response >
+noop_upload_chunk = chunk => <++>
+
+noop_upload_end: () => http::Response
+noop_upload_end = !=> http::response_empty(204)
 
 noop_task_next: handler::OutboundOutcome => handler::TaskStep
 noop_task_next = outc =>
@@ -163,7 +175,15 @@ default_db_error = db::err_protocol("No error")
    pg_tx_query_next: (db::ExecResult => handler::PgTxStep),
    pg_tx_after_step: handler::TaskStep,
    pg_tx_on_error: (db::DbError => handler::TaskStep),
-   pg_tx_err: db::DbError
+   pg_tx_err: db::DbError,
+   // DVA-88: peer IPv4 identity, bounded streaming upload consumer, and chunked/SSE stream producer
+   peer_ip_buf: Builder,
+   peer_ip: String,
+   upload_active: <>,
+   upload_on_chunk: (String => < | http::Response >),
+   upload_on_end: (() => http::Response),
+   stream_active: <>,
+   stream_cb: (() => < String | >)
 )
 
 #type Connections Connection{}
@@ -188,15 +208,21 @@ table_new = max_c =>
       free_head = -1
    )
 
+mono_ts_buf = {16}
+
 #public
 monotonic_sec: () => Int
 monotonic_sec = !=>
-   // Monotonic clock (CLOCK_MONOTONIC); never mix wall-clock time into deadlines.
-   time::mono_ms! / 1000
+   // Monotonic clock (CLOCK_MONOTONIC); reuse single-threaded scratch buffer for zero arena allocation.
+   raw = &mono_ts_buf
+   clock_gettime(1i32, raw)
+   @[raw Int]
 
 monotonic_ms: () => Int
 monotonic_ms = !=>
-   time::mono_ms!
+   raw = &mono_ts_buf
+   clock_gettime(1i32, raw)
+   @[raw Int] * 1000 + @[raw + 8 Int] / 1000000
 
 conn_new: Int, Int, Int, parser::ParserLimits => < Connection | String >
 conn_new = fd, cid, in_cap, limits =>
@@ -205,6 +231,8 @@ conn_new = fd, cid, in_cap, limits =>
    arena_cap = limits.max_body_size * 4 + 65536
    arena_cap < (1 .<. 26) | arena_cap = 1 .<. 26
    arena_mem = mem::arena(arena_cap)
+   arena_mem.raw == sys::addr_null
+      | --| <- "Failed to allocate connection arena" +>
    <+ (
       fd = fd,
       conn_id = cid,
@@ -260,7 +288,14 @@ conn_new = fd, cid, in_cap, limits =>
       pg_tx_query_next = noop_pg_tx_query_next,
       pg_tx_after_step = default_done_step,
       pg_tx_on_error = noop_pg_tx_on_error,
-      pg_tx_err = default_db_error
+      pg_tx_err = default_db_error,
+      peer_ip_buf = {16},
+      peer_ip = "127.0.0.1",
+      upload_active = <->,
+      upload_on_chunk = noop_upload_chunk,
+      upload_on_end = noop_upload_end,
+      stream_active = <->,
+      stream_cb = noop_stream_cb
    ) ->
 
 // Runs the connection's registered task cleanup callback at most once per task lifecycle.
@@ -361,6 +396,7 @@ conn_suspend_task = c, out_fd, deadline_ms, next_fn, cleanup_opt =>
 // Marks a task as completed and runs its cleanup callback once if registered.
 conn_complete_task: Connection => ()
 conn_complete_task = c =>
+   c.task_state [Idle, Completed] | --|
    conn_release_pg_slot(c, <->)
    conn_run_task_cleanup(c)
    conn_retire_outbound_fd(c)
@@ -402,32 +438,43 @@ reset_output = c =>
    out = c.out_buf
    ?out > 65536
       |
-         mem::escape( !=>
-            c.out_buf = {65536}
-         )
+         prev_a = mem::set_current(sys::addr_null)
+         c.out_buf = {65536}
+         mem::set_current(prev_a)
       | ?out = 0
    ob_out = c.outbound_out_buf
    ?ob_out > 65536
       |
-         mem::escape( !=>
-            c.outbound_out_buf = {8192}
-         )
+         prev_a = mem::set_current(sys::addr_null)
+         c.outbound_out_buf = {8192}
+         mem::set_current(prev_a)
       | ?ob_out = 0
    ob_in = c.outbound_in_buf
    ?ob_in > 65536
       |
-         mem::escape( !=>
-            c.outbound_in_buf = {8192}
-         )
+         prev_a = mem::set_current(sys::addr_null)
+         c.outbound_in_buf = {8192}
+         mem::set_current(prev_a)
       | ?ob_in = 0
    c.outbound_out_pos = 0
 
 // Resets connection state to receive the next keep-alive request.
 conn_reset_for_next: Connection => ()
 conn_reset_for_next = c =>
-   conn_complete_task(c)
-   c.task_gen = c.task_gen + 1
-   c.task_state = task_state_idle
+   !(c.task_state [Idle])
+      |
+         conn_complete_task(c)
+         c.task_gen = c.task_gen + 1
+         c.task_state = task_state_idle
+   c.upload_active
+      |
+         c.upload_active = <->
+         c.upload_on_chunk = noop_upload_chunk
+         c.upload_on_end = noop_upload_end
+   c.stream_active
+      |
+         c.stream_active = <->
+         c.stream_cb = noop_stream_cb
    c.state = state_reading_head
    // Drain-before-release invariant (DVA-84): only release or rewind req_arena when no
    // kernel or outbound operations remain in flight.
@@ -437,7 +484,9 @@ conn_reset_for_next = c =>
          c.parser.body_consumed > 65536 || ?c.out_buf > 65536 || ?c.outbound_in_buf > 65536
             | mem::release(c.req_arena)
          mem::restore_to(c.req_arena, 0)
-   mem::with(c.req_arena, !=> parser::reset_for_next(c.parser))
+   prev_a = mem::set_current(c.req_arena.raw)
+   parser::reset_for_next(c.parser)
+   mem::set_current(prev_a)
    reset_output(c)
    c.out_pos = 0
    c.requests_served = c.requests_served + 1
@@ -455,12 +504,23 @@ conn_close: Connection => ()
 conn_close = c =>
    conn_cancel_task(c)
    c.state = state_closed
+   c.upload_active
+      |
+         c.upload_active = <->
+         c.upload_on_chunk = noop_upload_chunk
+         c.upload_on_end = noop_upload_end
+   c.stream_active
+      |
+         c.stream_active = <->
+         c.stream_cb = noop_stream_cb
    c.job_fd !< 0 | libc::close(c.job_fd)
    c.job_fd = -1
    c.job_pid = 0
-   c.is_websocket = <->
-   c.ws_closing = <->
-   c.ws_cb = noop_ws_cb
+   c.is_websocket
+      |
+         c.is_websocket = <->
+         c.ws_closing = <->
+         c.ws_cb = noop_ws_cb
    c.fd !< 0 | libc::close(c.fd)
    c.fd = -1
    c.outbound_fd !< 0 && c.outbound_pending_ops == 0
@@ -518,7 +578,9 @@ table_add = tbl, fd, in_cap, limits =>
          c.in_buf.count = 0
          c.in_buf.cap < in_cap | c.in_buf = ring_buf::new(in_cap)
          mem::restore_to(c.req_arena, 0)
-         mem::with(c.req_arena, !=> parser::reset_for_next(c.parser))
+         prev_a = mem::set_current(c.req_arena.raw)
+         parser::reset_for_next(c.parser)
+         mem::set_current(prev_a)
          c.parser.limits = limits
          reset_output(c)
          c.out_pos = 0
@@ -532,12 +594,14 @@ table_add = tbl, fd, in_cap, limits =>
                c.file_fd = -1
          c.file_offset = 0
          c.file_remaining = 0
-         c.is_websocket = <->
-         c.ws_closing = <->
-         c.ws_cb = noop_ws_cb
+         c.is_websocket
+            |
+               c.is_websocket = <->
+               c.ws_closing = <->
+               c.ws_cb = noop_ws_cb
          c.task_gen = c.task_gen + 1
          c.task_state = task_state_idle
-         c.task_cleanup = <-->
+         <>(c.task_cleanup) | c.task_cleanup = <-->
          c.task_cleanup_ran = <->
          c.outbound_fd = -1
          c.outbound_pending_ops = 0
@@ -545,20 +609,24 @@ table_add = tbl, fd, in_cap, limits =>
          c.outbound_stale_fd = -1
          c.outbound_gen = c.task_gen
          c.outbound_deadline_ms = 0
-         c.outbound_next = noop_task_next
          c.outbound_kind = outbound_kind_http
          c.pg_phase = pg_phase_none
-         c.pg_pool = <-->
+         <>(c.pg_pool) | c.pg_pool = <-->
          c.pg_slot_id = -1
          c.pg_sql = ""
-         c.pg_params = db::SqlParams()
+         pgp = c.pg_params
+         ?pgp = 0
          c.pg_retried = <->
-         c.pg_query_next = noop_pg_query_next
-         c.pg_tx_step = default_pg_tx_step
-         c.pg_tx_query_next = noop_pg_tx_query_next
-         c.pg_tx_after_step = default_done_step
-         c.pg_tx_on_error = noop_pg_tx_on_error
-         c.pg_tx_err = default_db_error
+         c.peer_ip = "127.0.0.1"
+         c.upload_active
+            |
+               c.upload_active = <->
+               c.upload_on_chunk = noop_upload_chunk
+               c.upload_on_end = noop_upload_end
+         c.stream_active
+            |
+               c.stream_active = <->
+               c.stream_cb = noop_stream_cb
          tbl.active_count = tbl.active_count + 1
          <+ c ->
       |
