@@ -259,7 +259,7 @@ response_meta_cached = cache, root_fd, path, meta =>
    cache.capacity == 0 || cache.slots == sys::addr_null || ?path > 4096
       | --| response_meta_new(path, meta)
    hash' = root_fd .&. const::max_i32
-   ?path @ i => hash' = (hash' * 31 + Int(path(i))) .&. const::max_i32
+   path @ ch_ => hash' = (hash' * 31 + Int(ch_)) .&. const::max_i32
    slot = cache.slots + (hash' % cache.capacity) * CACHE_SLOT_SIZE
    hdr = CacheSlotHeader(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
    libc::memcpy(&hdr, slot, #size CacheSlotHeader)
@@ -311,8 +311,8 @@ range_decimal = value =>
    ?value == 0 | --| -1
    result' = 0
    valid' = <+>
-   ?value @ i =>
-      digit = Int(value(i)) - 48
+   value @ ch_ =>
+      digit = Int(ch_) - 48
       digit ![0...9] | (valid' = <->; -->)
       result' > (const::max_i64 - digit) / 10
          | result' = const::max_i64
@@ -326,8 +326,8 @@ parse_byte_range = range_hdr, total_size =>
    ?range_hdr < 6 || range_hdr(0..6) != "bytes=" | --| RangeOutcome(None)
    spec = range_hdr(6..)
    dash' = -1
-   ?spec @ i =>
-      spec(i) == '- | (dash' = i; -->)
+   spec @ ch_, i =>
+      ch_ == '- | (dash' = i; -->)
    dash' < 0 | --| RangeOutcome(None)
    dash' == 0
       |
@@ -371,8 +371,8 @@ parse_http_date = value =>
    formats += "%a %b %e %H:%M:%S %Y"
    result' = 0
    found' = <->
-   ?formats @ i =>
-      parsed = time::parse_tm(value, formats(i)!!)
+   formats @ el_, i =>
+      parsed = time::parse_tm(value, el_)
       !<>(parsed) | --^
       tm' = parsed!!
       year' = Int(tm'.year) + 1900

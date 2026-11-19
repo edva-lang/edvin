@@ -215,8 +215,7 @@ parse_config = src, filename =>
          sites_sec
             | sdoc =>
                err' = ++""
-               ?sdoc @ i =>
-                  se = sdoc(i)!!
+               sdoc @ se =>
                   site_host = se.key
                   se.val
                      [Block site_doc]
@@ -226,8 +225,7 @@ parse_config = src, filename =>
                         routes_sec = ccl::get_section(site_doc, "routes")
                         routes_sec
                            | rsec =>
-                              ?rsec @ j =>
-                                 re = rsec(j)!!
+                              rsec @ re =>
                                  rname = re.key
                                  re.val
                                     [Block rdoc]
@@ -299,10 +297,8 @@ get_limit = doc, key, default_val =>
 validate_with_registry: Config, handler::Registry => < | String >
 validate_with_registry = cfg, reg =>
    err' = ++""
-   ?cfg.sites @ i =>
-      site = cfg.sites(i)!!
-      ?site.router @ j =>
-         r = site.router(j)!!
+   cfg.sites @ site =>
+      site.router @ r =>
          r.mode
             [Fast]
                !handler::has_fast(reg, r.handler_name)
@@ -319,7 +315,6 @@ validate_with_registry = cfg, reg =>
    ?err' > 0
       | <- err' ->
       |
-         ?cfg.sites @ i =>
-            s = cfg.sites(i)!!
+         cfg.sites @ s =>
             router::bind_handlers(s.router, reg)
          <++>

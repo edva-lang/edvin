@@ -314,8 +314,7 @@ finish_headers = p, rb =>
    // let the choice of first/last header determine request boundaries.
    cl_count' = 0
    te_count' = 0
-   ?p.head.headers @ i =>
-      h = p.head.headers(i)!!
+   p.head.headers @ h =>
       h.name_len == 14 && ring_buf::match_case_insensitive(rb, h.name_start, "content-length")
          | cl_count' = cl_count' + 1
       h.name_len == 17 && ring_buf::match_case_insensitive(rb, h.name_start, "transfer-encoding")

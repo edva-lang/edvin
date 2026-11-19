@@ -48,8 +48,7 @@ server_new_unchecked = cfg, reg, num_workers =>
    ?err' > 0
       |
          // Clean up already initialized workers on failure
-         ?w_list @ i =>
-            w = w_list(i)!!
+         w_list @ w =>
             worker::worker_close(w)
          <- "Failed to initialize server workers: " + err' +>
       |
@@ -92,8 +91,7 @@ server_step = srv, wait_nr =>
 server_next_deadline: Server, Int => Int
 server_next_deadline = srv, now =>
    next' = -1
-   ?srv.workers @ i =>
-      w = srv.workers(i)!!
+   srv.workers @ w =>
       due = worker::worker_next_deadline(w, now)
       due !< 0
          |
@@ -126,13 +124,11 @@ server_active_conns = srv =>
 server_close: Server => ()
 server_close = srv =>
    srv.is_running = <->
-   ?srv.workers @ i =>
-      w = srv.workers(i)!!
+   srv.workers @ w =>
       worker::worker_close(w)
 
    // Close opened site root directory descriptors
-   ?srv.config.sites @ i =>
-      s = srv.config.sites(i)!!
+   srv.config.sites @ s =>
       s.root_fd !< 0
          |
             libc::close(s.root_fd)

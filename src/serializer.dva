@@ -51,8 +51,7 @@ serialize_into = res, head_opt, out =>
    has_te' = <->
    has_server' = <->
    has_conn' = <->
-   ?res.headers @ i =>
-      h = res.headers(i)!!
+   res.headers @ h =>
       has_cl' = has_cl' || str_eq_ci(h.name, "content-length")
       has_te' = has_te' || str_eq_ci(h.name, "transfer-encoding")
       has_server' = has_server' || str_eq_ci(h.name, "server")
@@ -67,8 +66,7 @@ serialize_into = res, head_opt, out =>
          is_ka' | out += "Connection: keep-alive\r\n" | out += "Connection: close\r\n"
 
    // Emit user headers
-   ?res.headers @ i =>
-      hdr = res.headers(i)!!
+   res.headers @ hdr =>
       out += hdr.name
       out += ": "
       out += hdr.value

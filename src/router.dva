@@ -123,8 +123,7 @@ add_route = router, name, method, pattern, handler_name, mode =>
    segs_res
       | segs =>
          ambig_err' = ++""
-         ?router @ i =>
-            existing = router(i)!!
+         router @ existing =>
             method_eq(existing.method, method)
                |
                   is_shape_ambiguous(existing.segments, segs)
@@ -167,8 +166,7 @@ match_route = router, method, path =>
    best_params' = RouteParams()
    best_score' = -1
 
-   ?router @ i =>
-      r = router(i)!!
+   router @ r =>
       method_eq(r.method, method) && ?r.segments == num_segs
          |
             matched' = <+>

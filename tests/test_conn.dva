@@ -99,9 +99,9 @@ main = !=>
    conn::conn_destroy(last)
    assert(last.req_arena.raw == sys::addr_null, "final teardown frees retired arena")
    conn::conn_destroy(last)
-   ?tbl.conns @ i => conn::conn_destroy(tbl.conns(i)!!)
-   ?tbl.conns @ i =>
-      assert(tbl.conns(i)!!.req_arena.raw == sys::addr_null, "all reusable arenas destroyed")
+   tbl.conns @ el_ => conn::conn_destroy(el_)
+   tbl.conns @ el_ =>
+      assert(el_.req_arena.raw == sys::addr_null, "all reusable arenas destroyed")
    test::finish!
    0
 

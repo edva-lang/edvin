@@ -92,8 +92,7 @@ worker_new = wid, cpuid, cfg, reg =>
          l_res = net::create_listener(cfg.listen.address, cfg.listen.port, 1024)
          l_res
             | lfd =>
-               ?cfg.sites @ i =>
-                  s = cfg.sites(i)!!
+               cfg.sites @ s =>
                   router::bind_handlers(s.router, reg)
                tbl = conn::table_new(10000)
                jobs = Jobs()
@@ -290,8 +289,7 @@ find_site = w, c, head =>
    bare_host = colon' < 0 | host_val | host_val(0..colon')
 
    match_site' = w.config.sites(0)!!
-   ?w.config.sites @ i =>
-      s = w.config.sites(i)!!
+   w.config.sites @ s =>
       (s.host == bare_host || s.host == "*")
          |
             match_site' = s
@@ -724,8 +722,7 @@ handle_cqe = w, ud, res =>
 worker_check_timeouts: Worker, Int => Int
 worker_check_timeouts = w, now =>
    closed_count' = 0
-   ?w.conns.conns @ i =>
-      c = w.conns.conns(i)!!
+   w.conns.conns @ c =>
       !conn::is_closed(c)
          |
             elapsed = now - c.last_active_ts
@@ -757,8 +754,7 @@ worker_check_timeouts = w, now =>
 worker_next_deadline: Worker, Int => Int
 worker_next_deadline = w, now =>
    next' = -1
-   ?w.conns.conns @ i =>
-      c = w.conns.conns(i)!!
+   w.conns.conns @ c =>
       !conn::is_closed(c)
          |
             due' = now
@@ -838,8 +834,7 @@ worker_close = w =>
    w.is_running = <->
    // Wake the outstanding accept and socket operations, including queued SQEs.
    libc::shutdown(w.listen_fd, 2)
-   ?w.conns.conns @ i =>
-      c = w.conns.conns(i)!!
+   w.conns.conns @ c =>
       conn::table_remove(w.conns, c.conn_id)
    0.. @
       w.conns.pending_count == 0 && !w.accept_pending | -->
@@ -854,7 +849,7 @@ worker_close = w =>
             libc::waitpid(jpid, sys::addr_null, 0)
             w.jobs(i) = 0 !| _
    w.job_count = 0
-   ?w.conns.conns @ i => conn::conn_destroy(w.conns.conns(i)!!)
+   w.conns.conns @ el_ => conn::conn_destroy(el_)
    fs::meta_cache_close(w.metadata_cache)
    w.listen_fd !< 0 | net::close_fd(w.listen_fd)
    w.listen_fd = -1
@@ -872,8 +867,7 @@ reap_jobs = w =>
             rc = cabi::c_int(libc::waitpid(jpid, sys::addr_null, 1))
             rc == jpid || rc < 0 && libc::errno! != EINTR
                |
-                  ?w.conns.conns @ j =>
-                     c = w.conns.conns(j)!!
+                  w.conns.conns @ c =>
                      c.job_pid == jpid | c.job_pid = 0
                   w.jobs(i) = 0 !| _
                   w.job_count = w.job_count - 1
@@ -911,8 +905,8 @@ start_blocking: Worker, conn::Connection, handler::BlockingHandler, handler::Own
 start_blocking = w, c, callback, req =>
    reap_jobs(w)
    slot' = -1
-   ?w.jobs @ i =>
-      w.jobs(i)!! == 0 | (slot' = i; -->)
+   w.jobs @ el_, i =>
+      el_ == 0 | (slot' = i; -->)
    slot' < 0
       |
          job_error(w, c, 503)

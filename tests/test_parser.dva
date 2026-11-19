@@ -137,10 +137,10 @@ main = !=>
    bad_headers += "Content-Length: 0\r\nContent-Length: 5\r\n"
    bad_headers += "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n"
    bad_headers += "Content-Length@: 0\r\n"
-   ?bad_headers @ i =>
+   bad_headers @ el_ =>
       p = parser::new_parser(parser::default_limits!)
       rb = ring_buf::new(4096)
-      feed_str(rb, "POST / HTTP/1.1\r\n" + bad_headers(i)!! + "\r\n")
+      feed_str(rb, "POST / HTTP/1.1\r\n" + el_ + "\r\n")
       result = parser::step(p, rb)
       result
          [Error e]

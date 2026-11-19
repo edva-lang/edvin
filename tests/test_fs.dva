@@ -45,8 +45,8 @@ main = !=>
    malformed += "bytes=0--1"
    malformed += "bytes=-"
    malformed += "bytes=999999999999999999999999999-9junk"
-   ?malformed @ i =>
-      parsed_range = fs::parse_byte_range(malformed(i)!!, 12)
+   malformed @ el_ =>
+      parsed_range = fs::parse_byte_range(el_, 12)
       assert(parsed_range [None], "malformed range ignored completely")
    huge_end = fs::parse_byte_range("bytes=2-18446744073709551616", 12)
    huge_end

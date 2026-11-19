@@ -8,8 +8,7 @@ escape = s =>
    slen = ?s
    slen == 0 | --| ""
    out = {slen + 16}
-   ?s @ i =>
-      c = s(i)
+   s @ c =>
       c
          ['&] out += "&amp;"
          ['<] out += "&lt;"

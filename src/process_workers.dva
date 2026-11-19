@@ -72,8 +72,7 @@ run_loop = srv =>
 reap_children: Children => <>
 reap_children = children =>
    exited' = <->
-   ?children @ i =>
-      child = children(i)!!
+   children @ child =>
       child.pid > 0
          |
             rc = cabi::c_int(libc::waitpid(child.pid, sys::addr_null, 1))
@@ -94,8 +93,7 @@ reap_children = children =>
 
 stop_children: Children => ()
 stop_children = children =>
-   ?children @ i =>
-      child = children(i)!!
+   children @ child =>
       // Closing control also wakes workers waiting at the startup barrier.
       child.control !< 0 | libc::close(child.control)
       child.control = -1
@@ -104,12 +102,11 @@ stop_children = children =>
    0.. @
       reap_children(children)
       alive' = <->
-      ?children @ i =>
-         children(i)!!.pid > 0 | alive' = <+>
+      children @ el_ =>
+         el_.pid > 0 | alive' = <+>
       !alive' || conn::monotonic_sec! !< deadline | -->
       libc::poll(sys::addr_null, 0, 20)
-   ?children @ i =>
-      child = children(i)!!
+   children @ child =>
       child.pid > 0
          |
             os::kill_pid(child.pid, 9)
@@ -121,8 +118,7 @@ stop_children = children =>
 
 close_roots: config::Config => ()
 close_roots = cfg =>
-   ?cfg.sites @ i =>
-      site = cfg.sites(i)!!
+   cfg.sites @ site =>
       site.root_fd !< 0 | libc::close(site.root_fd)
       site.root_fd = -1
 
@@ -134,8 +130,7 @@ await_ready = children =>
    0.. @
       stopping || reap_children(children) | --| <->
       all_ready' = <+>
-      ?children @ i =>
-         child = children(i)!!
+      children @ child =>
          !child.ready
             |
                n = libc::recv(child.control, &byte, 1, 64)
@@ -228,7 +223,7 @@ run = cfg, reg, count =>
       pid == 0
          |
             libc::close(parent_fd)
-            ?children @ i => libc::close(children(i)!!.control)
+            children @ el_ => libc::close(el_.control)
             result = run_child(cfg, reg, child_fd, owner)
             os::exit_now(result)
       libc::close(child_fd)
@@ -241,8 +236,7 @@ run = cfg, reg, count =>
    !failed' | failed' = !await_ready(children)
    !failed'
       |
-         ?children @ i =>
-            child = children(i)!!
+         children @ child =>
             libc::send(child.control, "G", 1, 0x4000) != 1 | failed' = <+>
          !failed' | announce(cfg, count)
    !failed'

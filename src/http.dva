@@ -471,9 +471,9 @@ sse_encode_into = ev, out =>
    ?lines == 0
       | out += "data: \n"
       |
-         ?lines @ i =>
+         lines @ el_ =>
             out += "data: "
-            out += lines(i)!!
+            out += el_
             out += "\n"
    out += "\n"
 
@@ -486,8 +486,8 @@ sse_encode_event = ev =>
 sse_encode_events: SseEvents => String
 sse_encode_events = evs =>
    out = {256}
-   ?evs @ i =>
-      sse_encode_into(evs(i)!!, out)
+   evs @ el_ =>
+      sse_encode_into(el_, out)
    +out
 
 sse_comment: String => String

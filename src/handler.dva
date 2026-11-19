@@ -236,8 +236,8 @@ basic_auth = ctx =>
                      base64::decode(raw_b64, base64::Flavor(Std))
                         | decoded =>
                            colon' = -1
-                           ?decoded @ i =>
-                              decoded(i) == ': && colon' < 0 | colon' = i
+                           decoded @ ch_, i =>
+                              ch_ == ': && colon' < 0 | colon' = i
                            colon' !< 0
                               | <+ (decoded(0..colon'), decoded(colon' + 1..)) ->
                               | <- (401, "Invalid Basic credentials format") +>
