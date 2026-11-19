@@ -1,0 +1,1385 @@
+// src/contract.dva - Target-neutral typed endpoint contracts, validation, OpenAPI 3.1, and client codegen.
+//
+// Strictly Wasm-safe: depends only on pure stdlib modules (str, json, url, type)
+// with zero libc/OS/network imports and no raw numeric string interpolation.
+
+#use str
+#use json
+#use url
+#use type
+
+#public
+
+#type Empty <
+   None,
+   Unit
+>
+
+empty: () => Empty
+empty = !=> Empty(None)
+
+#type KvPair: (
+   name: String,
+   value: String
+)
+
+#type KvPairs KvPair{}
+
+#type ValidationIssue: (
+   location: String,
+   field: String,
+   code: String,
+   message: String
+)
+
+#type ValidationIssues ValidationIssue{}
+
+#type ApiError: (
+   error: String,
+   message: String,
+   issues: ValidationIssues
+)
+
+#type ContractError: (
+   status: Int,
+   error: String,
+   message: String,
+   issues: ValidationIssues
+)
+
+#type FieldRule: (
+   location: String,
+   field: String,
+   non_empty: <>,
+   min_len: Int,
+   max_len: Int,
+   has_min_int: <>,
+   min_int: Int,
+   has_max_int: <>,
+   max_int: Int,
+   has_min_float: <>,
+   min_float: Float,
+   has_max_float: <>,
+   max_float: Float,
+   min_items: Int,
+   max_items: Int,
+   prefix: String,
+   suffix: String,
+   contains: String,
+   one_of: String{}
+)
+
+#type FieldRules FieldRule{}
+
+#type ErrorDoc: (
+   status: Int,
+   code: String,
+   description: String
+)
+
+#type ErrorDocs ErrorDoc{}
+
+#type ParamDoc: (
+   name: String,
+   location: String,
+   required: <>,
+   schema: json::Value
+)
+
+#type ParamDocs ParamDoc{}
+
+#type EndpointDoc: (
+   operation_id: String,
+   method: String,
+   path: String,
+   summary: String,
+   path_type_name: String,
+   query_type_name: String,
+   header_type_name: String,
+   body_type_name: String,
+   out_type_name: String,
+   params: ParamDocs,
+   has_body: <>,
+   body_schema: json::Value,
+   success_status: Int,
+   has_out: <>,
+   out_schema: json::Value,
+   errors: ErrorDocs,
+   unsupported: String{}
+)
+
+#type EndpointDocs EndpointDoc{}
+
+#type ApiSpec: (
+   title: String,
+   version: String,
+   description: String,
+   endpoints: EndpointDocs
+)
+
+// --- Error Constructors & Wire Serialization ---
+
+empty_issues: () => ValidationIssues
+empty_issues = !=> ValidationIssues()
+
+issue: String, String, String, String => ValidationIssue
+issue = location, field, code, message =>
+   ValidationIssue(location, field, code, message)
+
+err_custom: Int, String, String => ContractError
+err_custom = status, code, msg =>
+   ContractError(status, code, msg, ValidationIssues())
+
+err_bad_request: String => ContractError
+err_bad_request = msg =>
+   ContractError(400, "bad_request", msg, ValidationIssues())
+
+err_unauthorized: String => ContractError
+err_unauthorized = msg =>
+   ContractError(401, "unauthorized", msg, ValidationIssues())
+
+err_forbidden: String => ContractError
+err_forbidden = msg =>
+   ContractError(403, "forbidden", msg, ValidationIssues())
+
+err_not_found: String => ContractError
+err_not_found = msg =>
+   ContractError(404, "not_found", msg, ValidationIssues())
+
+err_conflict: String => ContractError
+err_conflict = msg =>
+   ContractError(409, "conflict", msg, ValidationIssues())
+
+err_unprocessable: String => ContractError
+err_unprocessable = msg =>
+   ContractError(422, "unprocessable_entity", msg, ValidationIssues())
+
+err_validation: ValidationIssues => ContractError
+err_validation = issues =>
+   ContractError(422, "validation_error", "Request validation failed", issues)
+
+err_internal: String => ContractError
+err_internal = msg =>
+   ContractError(500, "internal_error", msg, ValidationIssues())
+
+to_api_error: ContractError => ApiError
+to_api_error = e =>
+   ApiError(e.error, e.message, e.issues)
+
+encode_contract_error: ContractError => String
+encode_contract_error = e =>
+   json::encode(ApiError, to_api_error(e))
+
+decode_api_error: String => < ApiError | >
+decode_api_error = raw =>
+   json::decode(ApiError, raw)
+      | api_err => <+ api_err +>
+      | <-->
+
+// --- Validation Rule Builders ---
+
+empty_rules: () => FieldRules
+empty_rules = !=> FieldRules()
+
+base_rule: String, String => FieldRule
+base_rule = location, field =>
+   FieldRule(
+      location,
+      field,
+      <->,
+      -1,
+      -1,
+      <->,
+      0,
+      <->,
+      0,
+      <->,
+      0.0,
+      <->,
+      0.0,
+      -1,
+      -1,
+      "",
+      "",
+      "",
+      String{}()
+   )
+
+rule_non_empty: String, String => FieldRule
+rule_non_empty = location, field =>
+   base_rule(location, field)(non_empty = <+>)
+
+rule_len: String, String, Int, Int => FieldRule
+rule_len = location, field, min_len, max_len =>
+   base_rule(location, field)(min_len = min_len, max_len = max_len)
+
+rule_int_range: String, String, Int, Int => FieldRule
+rule_int_range = location, field, min_v, max_v =>
+   base_rule(location, field)(has_min_int = <+>, min_int = min_v, has_max_int = <+>, max_int = max_v)
+
+rule_min_int: String, String, Int => FieldRule
+rule_min_int = location, field, min_v =>
+   base_rule(location, field)(has_min_int = <+>, min_int = min_v)
+
+rule_max_int: String, String, Int => FieldRule
+rule_max_int = location, field, max_v =>
+   base_rule(location, field)(has_max_int = <+>, max_int = max_v)
+
+rule_float_range: String, String, Float, Float => FieldRule
+rule_float_range = location, field, min_v, max_v =>
+   base_rule(location, field)(has_min_float = <+>, min_float = min_v, has_max_float = <+>, max_float = max_v)
+
+rule_items: String, String, Int, Int => FieldRule
+rule_items = location, field, min_items, max_items =>
+   base_rule(location, field)(min_items = min_items, max_items = max_items)
+
+rule_prefix: String, String, String => FieldRule
+rule_prefix = location, field, pref =>
+   base_rule(location, field)(prefix = pref)
+
+rule_suffix: String, String, String => FieldRule
+rule_suffix = location, field, suf =>
+   base_rule(location, field)(suffix = suf)
+
+rule_contains: String, String, String => FieldRule
+rule_contains = location, field, needle =>
+   base_rule(location, field)(contains = needle)
+
+rule_one_of: String, String, String{} => FieldRule
+rule_one_of = location, field, allowed =>
+   base_rule(location, field)(one_of = allowed)
+
+// --- Internal String / Parsing Helpers ---
+
+#private
+
+noop: () => ()
+noop = !=>
+   _unused = 0
+
+to_lower_ascii: Int => Int
+to_lower_ascii = c =>
+   c ['A...'Z] | c + 32 | c
+
+header_name_eq: String, String => <>
+header_name_eq = a, b =>
+   ?a != ?b | --| <->
+   ?a @ i =>
+      ca = to_lower_ascii(a(i))
+      cb = to_lower_ascii(b(i))
+      na = ca ['_] | '- | ca
+      nb = cb ['_] | '- | cb
+      na != nb | --| <->
+   <+>
+
+to_header_wire_name: String => String
+to_header_wire_name = name =>
+   b = {?name + 4}
+   name @ c =>
+      c ['_] | b += '- | b += c
+   +b
+
+starts_with: String, String => <>
+starts_with = s, pref =>
+   ?pref > ?s | --| <->
+   ?pref @ i =>
+      s(i) != pref(i) | --| <->
+   <+>
+
+ends_with: String, String => <>
+ends_with = s, suf =>
+   ?suf > ?s | --| <->
+   off = ?s - ?suf
+   ?suf @ i =>
+      s(off + i) != suf(i) | --| <->
+   <+>
+
+contains_str: String, String => <>
+contains_str = s, needle =>
+   ?needle == 0 | --| <+>
+   ?needle > ?s | --| <->
+   limit = ?s - ?needle + 1
+   limit @ i =>
+      ok' = <+>
+      ?needle @ j =>
+         s(i + j) != needle(j)
+            |
+               ok' = <->
+               -->
+      ok' | --| <+>
+   <->
+
+parse_int_strict: String => < Int | >
+parse_int_strict = s =>
+   n = ?s
+   n == 0 | --| <-->
+   i' = 0
+   neg' = <->
+   s(0) ['-]
+      neg' = <+>
+      i' = 1
+   s(0) ['+]
+      i' = 1
+   i' !< n | --| <-->
+   acc' = 0
+   0.. @
+      i' !< n | -->
+      c = s(i')
+      c !['0...'9] | --| <-->
+      acc' = acc' * 10 + (c - '0)
+      i' = i' + 1
+   <+ (neg' | 0 - acc' | acc') +>
+
+parse_float_strict: String => < Float | >
+parse_float_strict = s =>
+   n = ?s
+   n == 0 | --| <-->
+   i' = 0
+   neg' = <->
+   s(0) ['-]
+      neg' = <+>
+      i' = 1
+   s(0) ['+]
+      i' = 1
+   i' !< n | --| <-->
+   whole' = 0.0
+   frac' = 0.0
+   scale' = 1.0
+   seen_dot' = <->
+   seen_digit' = <->
+   0.. @
+      i' !< n | -->
+      c = s(i')
+      c ['0...'9]
+         seen_digit' = <+>
+         d = Float(c - '0)
+         seen_dot'
+            |
+               scale' = scale' * 10.0
+               frac' = frac' + d / scale'
+            | whole' = whole' * 10.0 + d
+         i' = i' + 1
+      ['.]
+         seen_dot' | --| <-->
+         seen_dot' = <+>
+         i' = i' + 1
+      | --| <-->
+   !seen_digit' | --| <-->
+   val = whole' + frac'
+   <+ (neg' | 0.0 - val | val) +>
+
+parse_bool_strict: String => < <> | >
+parse_bool_strict = s =>
+   s
+      ["true", "1", "yes", "TRUE", "True"] <+ <+> +>
+      ["false", "0", "no", "FALSE", "False"] <+ <-> +>
+      | <-->
+
+rule_matches: FieldRule, String, String => <>
+rule_matches = r, location, field =>
+   loc_ok = r.location == "" || r.location == location
+   loc_ok && r.field == field
+
+join_field_path: String, String => String
+join_field_path = prefix, field =>
+   prefix == "" | field | "${prefix}.${field}"
+
+check_string_rules: String, String, String, FieldRules, ValidationIssues => ()
+check_string_rules = val, location, field, rules, out =>
+   rules @ r =>
+      rule_matches(r, location, field)
+         |
+            r.non_empty && ?val == 0
+               | out += issue(location, field, "non_empty", "must not be empty")
+            r.min_len !< 0 && ?val < r.min_len
+               | out += issue(location, field, "min_len", "length must be at least ${str::from_int(r.min_len)}")
+            r.max_len !< 0 && ?val > r.max_len
+               | out += issue(location, field, "max_len", "length must be at most ${str::from_int(r.max_len)}")
+            r.prefix != "" && !starts_with(val, r.prefix)
+               | out += issue(location, field, "prefix", "must start with '${r.prefix}'")
+            r.suffix != "" && !ends_with(val, r.suffix)
+               | out += issue(location, field, "suffix", "must end with '${r.suffix}'")
+            r.contains != "" && !contains_str(val, r.contains)
+               | out += issue(location, field, "contains", "must contain '${r.contains}'")
+            ?r.one_of > 0
+               |
+                  matched' = <->
+                  r.one_of @ opt =>
+                     opt == val | matched' = <+>
+                  !matched'
+                     | out += issue(location, field, "one_of", "value '${val}' is not in allowed set")
+
+check_int_rules: Int, String, String, FieldRules, ValidationIssues => ()
+check_int_rules = val, location, field, rules, out =>
+   rules @ r =>
+      rule_matches(r, location, field)
+         |
+            r.has_min_int && val < r.min_int
+               | out += issue(location, field, "min", "must be at least ${str::from_int(r.min_int)}")
+            r.has_max_int && val > r.max_int
+               | out += issue(location, field, "max", "must be at most ${str::from_int(r.max_int)}")
+
+check_float_rules: Float, String, String, FieldRules, ValidationIssues => ()
+check_float_rules = val, location, field, rules, out =>
+   rules @ r =>
+      rule_matches(r, location, field)
+         |
+            r.has_min_float && val < r.min_float
+               | out += issue(location, field, "min", "must be at least ${str::from_float(r.min_float)}")
+            r.has_max_float && val > r.max_float
+               | out += issue(location, field, "max", "must be at most ${str::from_float(r.max_float)}")
+
+check_items_rules: Int, String, String, FieldRules, ValidationIssues => ()
+check_items_rules = count, location, field, rules, out =>
+   rules @ r =>
+      rule_matches(r, location, field)
+         |
+            r.min_items !< 0 && count < r.min_items
+               | out += issue(location, field, "min_items", "must contain at least ${str::from_int(r.min_items)} items")
+            r.max_items !< 0 && count > r.max_items
+               | out += issue(location, field, "max_items", "must contain at most ${str::from_int(r.max_items)} items")
+
+lookup_kv: KvPairs, String, <> => < String | >
+lookup_kv = pairs, name, case_insensitive =>
+   pairs @ p =>
+      hit = case_insensitive | header_name_eq(p.name, name) | (p.name == name)
+      hit | --| <+ p.value +>
+   <-->
+
+decode_scalar_str: #param T: Type, String, String, String, FieldRules, ValidationIssues => < T | >
+decode_scalar_str = raw, location, field, rules, issues =>
+   T
+      [String]
+         check_string_rules(raw, location, field, rules, issues)
+         <+ raw +>
+      [Int]
+         parse_int_strict(raw)
+            | v =>
+               check_int_rules(v, location, field, rules, issues)
+               <+ v +>
+            |
+               issues += issue(location, field, "invalid_int", "expected integer, got '${raw}'")
+               <-->
+      [Float]
+         parse_float_strict(raw)
+            | v =>
+               check_float_rules(v, location, field, rules, issues)
+               <+ v +>
+            |
+               issues += issue(location, field, "invalid_float", "expected number, got '${raw}'")
+               <-->
+      [<>]
+         parse_bool_strict(raw)
+            | v => <+ v +>
+            |
+               issues += issue(location, field, "invalid_bool", "expected boolean, got '${raw}'")
+               <-->
+      [<..>]
+         #members T @ v =>
+            v.name == raw |
+               v.type
+                  [()] --| <+ (#member T, v) +>
+                  |
+                     issues += issue(location, field, "invalid_enum", "variant '${raw}' requires payload")
+                     --| <-->
+         issues += issue(location, field, "invalid_enum", "unknown variant '${raw}'")
+         <-->
+      |
+         issues += issue(location, field, "unsupported_type", "unsupported parameter type ${#name T}")
+         <-->
+
+// --- Public Typed Input Decoding & Validation ---
+
+#public
+
+decode_kv: #param T: Type, KvPairs, String, FieldRules, <> => < T | ValidationIssues >
+decode_kv = pairs, location, rules, case_insensitive =>
+   issues = ValidationIssues()
+   T
+      [Empty]
+         <+ Empty(None) ->
+      [String]
+         ?pairs == 0
+            |
+               issues += issue(location, "value", "required", "missing required ${location} parameter")
+               <- issues +>
+            |
+               p0 = pairs(0)!!
+               decode_scalar_str(String, p0.value, location, p0.name, rules, issues)
+                  | v =>
+                     ?issues == 0 | <+ v -> | <- issues +>
+                  | <- issues +>
+      [Int]
+         ?pairs == 0
+            |
+               issues += issue(location, "value", "required", "missing required ${location} parameter")
+               <- issues +>
+            |
+               p0 = pairs(0)!!
+               decode_scalar_str(Int, p0.value, location, p0.name, rules, issues)
+                  | v =>
+                     ?issues == 0 | <+ v -> | <- issues +>
+                  | <- issues +>
+      [Float]
+         ?pairs == 0
+            |
+               issues += issue(location, "value", "required", "missing required ${location} parameter")
+               <- issues +>
+            |
+               p0 = pairs(0)!!
+               decode_scalar_str(Float, p0.value, location, p0.name, rules, issues)
+                  | v =>
+                     ?issues == 0 | <+ v -> | <- issues +>
+                  | <- issues +>
+      [<>]
+         ?pairs == 0
+            |
+               issues += issue(location, "value", "required", "missing required ${location} parameter")
+               <- issues +>
+            |
+               p0 = pairs(0)!!
+               decode_scalar_str(<>, p0.value, location, p0.name, rules, issues)
+                  | v =>
+                     ?issues == 0 | <+ v -> | <- issues +>
+                  | <- issues +>
+      [(..)]
+         rec' = #zero T
+         #members T @ f =>
+            lookup_kv(pairs, f.name, case_insensitive)
+               | raw =>
+                  f.type
+                     [<P|>]
+                        decode_scalar_str(P, raw, location, f.name, rules, issues)
+                           | pv => #member rec', f = <+ pv +>
+                           | #member rec', f = <-->
+                     |
+                        decode_scalar_str(f.type, raw, location, f.name, rules, issues)
+                           | fv => #member rec', f = fv
+                           | noop!
+               |
+                  f.default
+                     | def => #member rec', f = def
+                     |
+                        f.type
+                           [<P|>] #member rec', f = <-->
+                           | issues += issue(location, f.name, "required", "missing required ${location} parameter '${f.name}'")
+         ?issues == 0 | <+ rec' -> | <- issues +>
+      |
+         issues += issue(location, "", "unsupported_type", "unsupported ${location} type ${#name T}")
+         <- issues +>
+
+validate_value_into: #param T: Type, T, String, String, FieldRules, ValidationIssues => ()
+validate_value_into = val, location, prefix, rules, out =>
+   T
+      [Empty] noop!
+      [()] noop!
+      [String]
+         check_string_rules(val, location, prefix, rules, out)
+      [Int]
+         check_int_rules(val, location, prefix, rules, out)
+      [Float]
+         check_float_rules(val, location, prefix, rules, out)
+      [<>] noop!
+      [<P|>]
+         val
+            | inner => validate_value_into(P, inner, location, prefix, rules, out)
+            | noop!
+      [E{}]
+         check_items_rules(?val, location, prefix, rules, out)
+         val @ elem, idx =>
+            elem_path = "${prefix}[${str::from_int(idx)}]"
+            validate_value_into(E, elem, location, elem_path, rules, out)
+      [K ^ V] noop!
+      [(..)]
+         #members T @ f =>
+            fname = f.name == "" | str::from_int(f.idx) | f.name
+            fpath = join_field_path(prefix, fname)
+            validate_value_into(f.type, (#member val, f), location, fpath, rules, out)
+      [<..>]
+         #members T @ v =>
+            #member val, v
+               | pay =>
+                  v.type
+                     [()] noop!
+                     | validate_value_into(v.type, pay, location, join_field_path(prefix, v.name), rules, out)
+      | noop!
+
+validate_value: #param T: Type, T, String, FieldRules => ValidationIssues
+validate_value = val, location, rules =>
+   issues = ValidationIssues()
+   validate_value_into(T, val, location, "", rules, issues)
+   issues
+
+#private
+
+decode_json_val_issues: #param T: Type, json::Value, String, ValidationIssues => < T | >
+decode_json_val_issues = val, prefix, issues =>
+   T
+      [Empty]
+         <+ Empty(None) +>
+      [String]
+         val
+            [String s] <+ s +>
+            |
+               issues += issue("body", prefix, "invalid_type", "expected string")
+               <-->
+      [Int]
+         val
+            [Number n]
+               iv = Int(n)
+               Float(iv) == n
+                  | <+ iv +>
+                  |
+                     issues += issue("body", prefix, "invalid_type", "expected integer")
+                     <-->
+            |
+               issues += issue("body", prefix, "invalid_type", "expected integer")
+               <-->
+      [Float]
+         val
+            [Number n] <+ n +>
+            |
+               issues += issue("body", prefix, "invalid_type", "expected number")
+               <-->
+      [<>]
+         val
+            [Boolean b] <+ b +>
+            |
+               issues += issue("body", prefix, "invalid_type", "expected boolean")
+               <-->
+      [<P|>]
+         val
+            [Null] <+ <--> +>
+            |
+               decode_json_val_issues(P, val, prefix, issues)
+                  | inner => <+ <+ inner +> +>
+                  | <-->
+      [E{}]
+         !json::is_array(val)
+            |
+               issues += issue("body", prefix, "invalid_type", "expected array")
+               <-->
+            |
+               arr' = #zero T
+               n = json::array_len(val)
+               ok' = <+>
+               0..n @ i =>
+                  elem_path = "${prefix}[${str::from_int(i)}]"
+                  decode_json_val_issues(E, json::array_at(val, i), elem_path, issues)
+                     | ev => arr' += ev
+                     | ok' = <->
+               ok' | <+ arr' +> | <-->
+      [K ^ V]
+         json::from_value(T, val)
+            | m => <+ m +>
+            | err =>
+               issues += issue("body", prefix, "invalid_type", err.msg)
+               <-->
+      [(..)]
+         !json::is_object(val)
+            |
+               issues += issue("body", prefix, "invalid_type", "expected JSON object")
+               <-->
+            |
+               rec' = #zero T
+               ok' = <+>
+               #members T @ f =>
+                  fpath = join_field_path(prefix, f.name)
+                  json::get(val, f.name)
+                     | fval =>
+                        decode_json_val_issues(f.type, fval, fpath, issues)
+                           | fv => #member rec', f = fv
+                           | ok' = <->
+                     |
+                        f.default
+                           | def => #member rec', f = def
+                           |
+                              f.type
+                                 [<P|>] #member rec', f = <-->
+                                 [E{}] #member rec', f = #zero f.type
+                                 [K ^ V] #member rec', f = #zero f.type
+                                 |
+                                    ok' = <->
+                                    issues += issue("body", fpath, "required", "missing required field '${fpath}'")
+               ok' | <+ rec' +> | <-->
+      [<..>]
+         json::from_value(T, val)
+            | ev => <+ ev +>
+            | err =>
+               issues += issue("body", prefix, "invalid_enum", err.msg)
+               <-->
+      |
+         json::from_value(T, val)
+            | v => <+ v +>
+            | err =>
+               issues += issue("body", prefix, "invalid_type", err.msg)
+               <-->
+
+#public
+
+decode_body_json: #param T: Type, String, FieldRules => < T | ContractError >
+decode_body_json = raw, rules =>
+   T
+      [Empty]
+         <+ Empty(None) ->
+      |
+         ?raw == 0 | --| <- err_bad_request("request body is required") +>
+         json::parse(raw)
+            | jval =>
+               issues = ValidationIssues()
+               decode_json_val_issues(T, jval, "", issues)
+                  | decoded =>
+                     validate_value_into(T, decoded, "body", "", rules, issues)
+                     ?issues == 0
+                        | <+ decoded ->
+                        | <- err_validation(issues) +>
+                  | <- err_validation(issues) +>
+            | perr =>
+               <- err_bad_request("malformed JSON body: ${perr.msg}") +>
+
+// --- OpenAPI 3.1.0 Schema Generation & Unsupported Construct Diagnostics ---
+
+#private
+
+json_obj: json::Pairs => json::Value
+json_obj = pairs =>
+   json::Value(Object, pairs(0..?pairs))
+
+json_arr: json::Values => json::Value
+json_arr = vals =>
+   json::Value(Array, vals(0..?vals))
+
+apply_schema_rules: json::Pairs, FieldRules, String, String => ()
+apply_schema_rules = pairs, rules, location, field =>
+   rules @ r =>
+      rule_matches(r, location, field)
+         |
+            r.non_empty && r.min_len < 1
+               | pairs += ("minLength", json::Value(Number, 1.0))
+            r.min_len !< 0
+               | pairs += ("minLength", json::Value(Number, Float(r.min_len)))
+            r.max_len !< 0
+               | pairs += ("maxLength", json::Value(Number, Float(r.max_len)))
+            r.has_min_int
+               | pairs += ("minimum", json::Value(Number, Float(r.min_int)))
+            r.has_max_int
+               | pairs += ("maximum", json::Value(Number, Float(r.max_int)))
+            r.has_min_float
+               | pairs += ("minimum", json::Value(Number, r.min_float))
+            r.has_max_float
+               | pairs += ("maximum", json::Value(Number, r.max_float))
+            r.min_items !< 0
+               | pairs += ("minItems", json::Value(Number, Float(r.min_items)))
+            r.max_items !< 0
+               | pairs += ("maxItems", json::Value(Number, Float(r.max_items)))
+            ?r.one_of > 0
+               |
+                  ev = json::Values()
+                  r.one_of @ opt => ev += json::Value(String, opt)
+                  pairs += ("enum", json_arr(ev))
+
+check_schema_support_into: #param T: Type, String, String{} => ()
+check_schema_support_into = prefix, out =>
+   T
+      [Empty] noop!
+      [()] noop!
+      [String] noop!
+      [Int] noop!
+      [Float] noop!
+      [<>] noop!
+      [<P|>] check_schema_support_into(P, prefix, out)
+      [E{}] check_schema_support_into(E, "${prefix}[]", out)
+      [K ^ V]
+         K
+            [String] noop!
+            | out += "${prefix}: map key type '${#name K}' is unsupported in OpenAPI (only String keys map to JSON objects)"
+         check_schema_support_into(V, "${prefix}.*", out)
+      [(..)]
+         #members T @ f =>
+            f.name == ""
+               | out += "${join_field_path(prefix, str::from_int(f.idx))}: unnamed tuple field in '${#name T}' has no JSON property name"
+               | check_schema_support_into(f.type, join_field_path(prefix, f.name), out)
+      [<..>]
+         #members T @ v =>
+            v.type
+               [()] noop!
+               | check_schema_support_into(v.type, join_field_path(prefix, v.name), out)
+      [type::is_fn]
+         out += "${prefix}: function/closure type '${#name T}' cannot be serialized in OpenAPI"
+      [type::is_pointer]
+         out += "${prefix}: raw pointer/Addr type '${#name T}' cannot be serialized in OpenAPI"
+      [type::is_ram]
+         out += "${prefix}: two-sided ram type '${#name T}' is unsupported in OpenAPI schemas (only optional <T|> is supported)"
+      |
+         out += "${prefix}: unsupported schema type '${#name T}'"
+
+#public
+
+check_schema_support: #param T: Type, String => String{}
+check_schema_support = root_label =>
+   out = String{}()
+   label = root_label == "" | #name T | root_label
+   check_schema_support_into(T, label, out)
+   out
+
+schema_for_type: #param T: Type, FieldRules, String, String => json::Value
+schema_for_type = rules, location, prefix =>
+   p = json::Pairs()
+   T
+      [Empty]
+         p += ("type", json::Value(String, "null"))
+         json_obj(p)
+      [()]
+         p += ("type", json::Value(String, "null"))
+         json_obj(p)
+      [String]
+         p += ("type", json::Value(String, "string"))
+         apply_schema_rules(p, rules, location, prefix)
+         json_obj(p)
+      [Int]
+         p += ("type", json::Value(String, "integer"))
+         p += ("format", json::Value(String, "int64"))
+         apply_schema_rules(p, rules, location, prefix)
+         json_obj(p)
+      [Float]
+         p += ("type", json::Value(String, "number"))
+         p += ("format", json::Value(String, "double"))
+         apply_schema_rules(p, rules, location, prefix)
+         json_obj(p)
+      [<>]
+         p += ("type", json::Value(String, "boolean"))
+         json_obj(p)
+      [<P|>]
+         inner = schema_for_type(P, rules, location, prefix)
+         any = json::Values()
+         any += inner
+         null_p = json::Pairs()
+         null_p += ("type", json::Value(String, "null"))
+         any += json_obj(null_p)
+         p += ("anyOf", json_arr(any))
+         json_obj(p)
+      [E{}]
+         p += ("type", json::Value(String, "array"))
+         p += ("items", schema_for_type(E, rules, location, "${prefix}[]"))
+         apply_schema_rules(p, rules, location, prefix)
+         json_obj(p)
+      [K ^ V]
+         p += ("type", json::Value(String, "object"))
+         p += ("additionalProperties", schema_for_type(V, rules, location, "${prefix}.*"))
+         K
+            [String] noop!
+            | p += ("x-edva-unsupported", json::Value(String, "non-string map key ${#name K}"))
+         json_obj(p)
+      [(..)]
+         p += ("type", json::Value(String, "object"))
+         props = json::Pairs()
+         reqs = json::Values()
+         has_unnamed' = <->
+         #members T @ f =>
+            f.name == ""
+               | has_unnamed' = <+>
+               |
+                  fpath = join_field_path(prefix, f.name)
+                  props += (f.name, schema_for_type(f.type, rules, location, fpath))
+                  is_opt = f.type [<P|>]
+                  has_def = <>(f.default)
+                  !is_opt && !has_def
+                     | reqs += json::Value(String, f.name)
+         p += ("properties", json_obj(props))
+         ?reqs > 0 | p += ("required", json_arr(reqs))
+         has_unnamed'
+            | p += ("x-edva-unsupported", json::Value(String, "unnamed tuple fields in ${#name T}"))
+         json_obj(p)
+      [<..>]
+         all_unit' = <+>
+         #members T @ v =>
+            v.type
+               [()] noop!
+               | all_unit' = <->
+         all_unit'
+            |
+               p += ("type", json::Value(String, "string"))
+               ev = json::Values()
+               #members T @ v => ev += json::Value(String, v.name)
+               p += ("enum", json_arr(ev))
+               json_obj(p)
+            |
+               variants = json::Values()
+               #members T @ v =>
+                  v.type
+                     [()]
+                        vp = json::Pairs()
+                        vp += ("type", json::Value(String, "string"))
+                        ev = json::Values()
+                        ev += json::Value(String, v.name)
+                        vp += ("enum", json_arr(ev))
+                        variants += json_obj(vp)
+                     |
+                        vp = json::Pairs()
+                        vp += ("type", json::Value(String, "object"))
+                        vprops = json::Pairs()
+                        vprops += (v.name, schema_for_type(v.type, rules, location, join_field_path(prefix, v.name)))
+                        vreqs = json::Values()
+                        vreqs += json::Value(String, v.name)
+                        vp += ("properties", json_obj(vprops))
+                        vp += ("required", json_arr(vreqs))
+                        variants += json_obj(vp)
+               p += ("oneOf", json_arr(variants))
+               json_obj(p)
+      |
+         p += ("x-edva-unsupported", json::Value(String, "unsupported type ${#name T}"))
+         json_obj(p)
+
+// --- Path Pattern Helpers ---
+
+extract_path_params: String => String{}
+extract_path_params = pattern =>
+   out = String{}()
+   n = ?pattern
+   i' = 0
+   0.. @
+      i' !< n | -->
+      c = pattern(i')
+      c [':, '*]
+         start = i' + 1
+         j' = start
+         0.. @
+            j' !< n | -->
+            pattern(j') ['/] | -->
+            j' = j' + 1
+         j' > start | out += pattern(start..j')
+         i' = j'
+      | i' = i' + 1
+   out
+
+to_openapi_path: String => String
+to_openapi_path = pattern =>
+   b = {?pattern + 16}
+   n = ?pattern
+   i' = 0
+   0.. @
+      i' !< n | -->
+      c = pattern(i')
+      c [':, '*]
+         start = i' + 1
+         j' = start
+         0.. @
+            j' !< n | -->
+            pattern(j') ['/] | -->
+            j' = j' + 1
+         j' > start
+            |
+               b += "{"
+               b += pattern(start..j')
+               b += "}"
+            | b += c
+         i' = j'
+      |
+         b += c
+         i' = i' + 1
+   +b
+
+// --- ApiSpec & EndpointDoc Registration ---
+
+spec_new: String, String, String => ApiSpec
+spec_new = title, version, description =>
+   ApiSpec(title, version, description, EndpointDocs())
+
+default_error_docs: () => ErrorDocs
+default_error_docs = !=>
+   errs = ErrorDocs()
+   errs += ErrorDoc(400, "bad_request", "Malformed request syntax or JSON body")
+   errs += ErrorDoc(422, "validation_error", "Typed parameter or body validation failed")
+   errs
+
+#private
+
+collect_param_docs: #param T: Type, String, String, FieldRules, ParamDocs => ()
+collect_param_docs = location, path_pattern, rules, out =>
+   T
+      [Empty] noop!
+      [()] noop!
+      [String]
+         pnames = extract_path_params(path_pattern)
+         pname = ?pnames > 0 | pnames(0)!! | "value"
+         out += ParamDoc(pname, location, <+>, schema_for_type(String, rules, location, pname))
+      [Int]
+         pnames = extract_path_params(path_pattern)
+         pname = ?pnames > 0 | pnames(0)!! | "value"
+         out += ParamDoc(pname, location, <+>, schema_for_type(Int, rules, location, pname))
+      [Float]
+         pnames = extract_path_params(path_pattern)
+         pname = ?pnames > 0 | pnames(0)!! | "value"
+         out += ParamDoc(pname, location, <+>, schema_for_type(Float, rules, location, pname))
+      [<>]
+         pnames = extract_path_params(path_pattern)
+         pname = ?pnames > 0 | pnames(0)!! | "value"
+         out += ParamDoc(pname, location, <+>, schema_for_type(<>, rules, location, pname))
+      [(..)]
+         #members T @ f =>
+            f.name != ""
+               |
+                  is_opt = f.type [<P|>]
+                  has_def = <>(f.default)
+                  req = location == "path" || (!is_opt && !has_def)
+                  wire_name = location == "header" | to_header_wire_name(f.name) | f.name
+                  schema = f.type
+                     [<P|>] schema_for_type(P, rules, location, f.name)
+                     | schema_for_type(f.type, rules, location, f.name)
+                  out += ParamDoc(wire_name, location, req, schema)
+      | noop!
+
+append_unsupported: String{}, String{} => ()
+append_unsupported = dst, src =>
+   src @ s => dst += s
+
+#public
+
+build_endpoint_doc: #param PathT: Type, #param QueryT: Type, #param HeaderT: Type, #param BodyT: Type, #param OutT: Type, String, String, String, String, Int, FieldRules, ErrorDocs => EndpointDoc
+build_endpoint_doc = op_id, method, path, summary, success_status, rules, extra_errors =>
+   params = ParamDocs()
+   collect_param_docs(PathT, "path", path, rules, params)
+   collect_param_docs(QueryT, "query", path, rules, params)
+   collect_param_docs(HeaderT, "header", path, rules, params)
+
+   has_body = BodyT
+      [Empty] <->
+      [()] <->
+      | <+>
+   body_schema = has_body
+      | schema_for_type(BodyT, rules, "body", "")
+      | json::Value(Null)
+
+   has_out = OutT
+      [Empty] <->
+      [()] <->
+      | <+>
+   out_schema = has_out
+      | schema_for_type(OutT, empty_rules!, "response", "")
+      | json::Value(Null)
+
+   errors = default_error_docs!
+   extra_errors @ ed =>
+      dup' = <->
+      errors @ existing =>
+         existing.status == ed.status | dup' = <+>
+      !dup' | errors += ed
+
+   unsupported = String{}()
+   append_unsupported(unsupported, check_schema_support(PathT, "path"))
+   append_unsupported(unsupported, check_schema_support(QueryT, "query"))
+   append_unsupported(unsupported, check_schema_support(HeaderT, "header"))
+   append_unsupported(unsupported, check_schema_support(BodyT, "body"))
+   append_unsupported(unsupported, check_schema_support(OutT, "response"))
+
+   EndpointDoc(
+      op_id,
+      method,
+      path,
+      summary,
+      #name PathT,
+      #name QueryT,
+      #name HeaderT,
+      #name BodyT,
+      #name OutT,
+      params,
+      has_body,
+      body_schema,
+      success_status,
+      has_out,
+      out_schema,
+      errors,
+      unsupported
+   )
+
+add_endpoint_doc: ApiSpec, EndpointDoc => ()
+add_endpoint_doc = spec, doc =>
+   spec.endpoints += doc
+
+#private
+
+api_error_schema: () => json::Value
+api_error_schema = !=>
+   schema_for_type(ApiError, empty_rules!, "error", "")
+
+method_to_lower: String => String
+method_to_lower = m =>
+   b = {?m + 2}
+   m @ c => b += to_lower_ascii(c)
+   +b
+
+build_operation_value: EndpointDoc => json::Value
+build_operation_value = ep =>
+   op = json::Pairs()
+   op += ("operationId", json::Value(String, ep.operation_id))
+   ep.summary != "" | op += ("summary", json::Value(String, ep.summary))
+
+   ?ep.params > 0
+      |
+         plist = json::Values()
+         ep.params @ pm =>
+            pp = json::Pairs()
+            pp += ("name", json::Value(String, pm.name))
+            pp += ("in", json::Value(String, pm.location))
+            pp += ("required", json::Value(Boolean, pm.required))
+            pp += ("schema", pm.schema)
+            plist += json_obj(pp)
+         op += ("parameters", json_arr(plist))
+
+   ep.has_body
+      |
+         ct = json::Pairs()
+         ct += ("schema", ep.body_schema)
+         content = json::Pairs()
+         content += ("application/json", json_obj(ct))
+         rb = json::Pairs()
+         rb += ("required", json::Value(Boolean, <+>))
+         rb += ("content", json_obj(content))
+         op += ("requestBody", json_obj(rb))
+
+   resps = json::Pairs()
+   ok_r = json::Pairs()
+   ok_r += ("description", json::Value(String, "Success"))
+   ep.has_out
+      |
+         oct = json::Pairs()
+         oct += ("schema", ep.out_schema)
+         ocontent = json::Pairs()
+         ocontent += ("application/json", json_obj(oct))
+         ok_r += ("content", json_obj(ocontent))
+   resps += (str::from_int(ep.success_status), json_obj(ok_r))
+
+   ep.errors @ ed =>
+      er = json::Pairs()
+      er += ("description", json::Value(String, ed.description))
+      ect = json::Pairs()
+      ref_p = json::Pairs()
+      ref_p += ("$ref", json::Value(String, "#/components/schemas/ApiError"))
+      ect += ("schema", json_obj(ref_p))
+      econtent = json::Pairs()
+      econtent += ("application/json", json_obj(ect))
+      er += ("content", json_obj(econtent))
+      resps += (str::from_int(ed.status), json_obj(er))
+
+   op += ("responses", json_obj(resps))
+
+   ?ep.unsupported > 0
+      |
+         uv = json::Values()
+         ep.unsupported @ msg => uv += json::Value(String, msg)
+         op += ("x-edva-unsupported", json_arr(uv))
+
+   json_obj(op)
+
+#public
+
+build_openapi_value: ApiSpec => json::Value
+build_openapi_value = spec =>
+   root = json::Pairs()
+   root += ("openapi", json::Value(String, "3.1.0"))
+
+   info = json::Pairs()
+   info += ("title", json::Value(String, spec.title))
+   info += ("version", json::Value(String, spec.version))
+   spec.description != "" | info += ("description", json::Value(String, spec.description))
+   root += ("info", json_obj(info))
+
+   // Group endpoints by OpenAPI path
+   unique_paths = String{}()
+   spec.endpoints @ ep =>
+      oa_path = to_openapi_path(ep.path)
+      seen' = <->
+      unique_paths @ up =>
+         up == oa_path | seen' = <+>
+      !seen' | unique_paths += oa_path
+
+   paths_obj = json::Pairs()
+   unique_paths @ oa_path =>
+      path_item = json::Pairs()
+      spec.endpoints @ ep =>
+         to_openapi_path(ep.path) == oa_path
+            | path_item += (method_to_lower(ep.method), build_operation_value(ep))
+      paths_obj += (oa_path, json_obj(path_item))
+   root += ("paths", json_obj(paths_obj))
+
+   schemas = json::Pairs()
+   schemas += ("ApiError", api_error_schema!)
+   comps = json::Pairs()
+   comps += ("schemas", json_obj(schemas))
+   root += ("components", json_obj(comps))
+
+   json_obj(root)
+
+build_openapi_json: ApiSpec => String
+build_openapi_json = spec =>
+   json::stringify(build_openapi_value(spec))
+
+// --- Typed Client Codegen (Single Source of Truth from ApiSpec) ---
+
+#private
+
+vid_method_expr: String => String
+vid_method_expr = m =>
+   m
+      ["GET"] "fetch::Method(Get)"
+      ["POST"] "fetch::Method(Post)"
+      ["PUT"] "fetch::Method(Put)"
+      ["DELETE"] "fetch::Method(Delete)"
+      ["PATCH"] "fetch::Method(Patch)"
+      ["HEAD"] "fetch::Method(Head)"
+      ["OPTIONS"] "fetch::Method(Options)"
+      | "fetch::Method(Get)"
+
+ts_type_from_schema: json::Value => String
+ts_type_from_schema = sc =>
+   json::get(sc, "anyOf")
+      | any_v =>
+         json::is_array(any_v) && json::array_len(any_v) > 0
+            |
+               b = {64}
+               0..json::array_len(any_v) @ i =>
+                  i > 0 | b += " | "
+                  b += ts_type_from_schema(json::array_at(any_v, i))
+               --| +b
+            | --| "unknown"
+      | noop!
+   json::get(sc, "oneOf")
+      | one_v =>
+         json::is_array(one_v) && json::array_len(one_v) > 0
+            |
+               b = {64}
+               0..json::array_len(one_v) @ i =>
+                  i > 0 | b += " | "
+                  b += ts_type_from_schema(json::array_at(one_v, i))
+               --| +b
+            | --| "unknown"
+      | noop!
+   json::get(sc, "enum")
+      | enum_v =>
+         json::is_array(enum_v) && json::array_len(enum_v) > 0
+            |
+               b = {64}
+               0..json::array_len(enum_v) @ i =>
+                  i > 0 | b += " | "
+                  ev = json::array_at(enum_v, i)
+                  ev
+                     [String s] b += "\"${s}\""
+                     | b += "unknown"
+               --| +b
+            | --| "string"
+      | noop!
+   json::get(sc, "type")
+      | tv =>
+         tv
+            [String tname]
+               tname
+                  ["string"] "string"
+                  ["integer", "number"] "number"
+                  ["boolean"] "boolean"
+                  ["null"] "null"
+                  ["array"]
+                     json::get(sc, "items")
+                        | it => "Array<${ts_type_from_schema(it)}>"
+                        | "unknown[]"
+                  ["object"]
+                     json::get(sc, "properties")
+                        | props =>
+                           !json::is_object(props)
+                              | "Record<string, unknown>"
+                              |
+                                 req_set = String{}()
+                                 json::get(sc, "required")
+                                    | rv =>
+                                       json::is_array(rv)
+                                          |
+                                             0..json::array_len(rv) @ ri =>
+                                                json::array_at(rv, ri)
+                                                   [String rk] req_set += rk
+                                                   | noop!
+                                    | noop!
+                                 b = {128}
+                                 b += "{ "
+                                 n = json::object_len(props)
+                                 0..n @ i =>
+                                    i > 0 | b += "; "
+                                    k = json::object_key_at(props, i)
+                                    v = json::object_val_at(props, i)
+                                    is_req' = <->
+                                    req_set @ rk =>
+                                       rk == k | is_req' = <+>
+                                    opt_mark = is_req' | "" | "?"
+                                    b += "${k}${opt_mark}: ${ts_type_from_schema(v)}"
+                                 b += " }"
+                                 +b
+                        |
+                           json::get(sc, "additionalProperties")
+                              | ap => "Record<string, ${ts_type_from_schema(ap)}>"
+                              | "Record<string, unknown>"
+                  | "unknown"
+            | "unknown"
+      | "unknown"
+
+#public
+
+generate_vid_client: ApiSpec, String => String
+generate_vid_client = spec, types_module =>
+   b = {1024}
+   b += "// Generated by edvin::contract from ApiSpec (${spec.title} ${spec.version})\n"
+   b += "#use @vid/fetch\n"
+   types_module != "" | b += "#use ${types_module}\n"
+   b += "\n#public\n\n"
+   spec.endpoints @ ep =>
+      m_expr = vid_method_expr(ep.method)
+      b += "// ${ep.method} ${ep.path}\n"
+      b += "${ep.operation_id}: String, ${ep.path_type_name}, ${ep.query_type_name}, ${ep.header_type_name}, ${ep.body_type_name}, (fetch::Result(${ep.out_type_name}) => ()) => Int\n"
+      b += "${ep.operation_id} = base_url, path_p, query_p, hdr_p, body_p, on_done =>\n"
+      b += "   fetch::call_contract(${ep.path_type_name}, ${ep.query_type_name}, ${ep.header_type_name}, ${ep.body_type_name}, ${ep.out_type_name}, ${m_expr}, base_url, \"${ep.path}\", path_p, query_p, hdr_p, body_p, on_done)\n\n"
+      b += "${ep.operation_id}_remote: String, ${ep.path_type_name}, ${ep.query_type_name}, ${ep.header_type_name}, ${ep.body_type_name}, (fetch::Remote(${ep.out_type_name}) => ()) => Int\n"
+      b += "${ep.operation_id}_remote = base_url, path_p, query_p, hdr_p, body_p, on_state =>\n"
+      b += "   fetch::call_contract_remote(${ep.path_type_name}, ${ep.query_type_name}, ${ep.header_type_name}, ${ep.body_type_name}, ${ep.out_type_name}, ${m_expr}, base_url, \"${ep.path}\", path_p, query_p, hdr_p, body_p, on_state)\n\n"
+   +b
+
+generate_ts_client: ApiSpec => String
+generate_ts_client = spec =>
+   b = {1024}
+   b += "// Generated by edvin::contract from ApiSpec (${spec.title} ${spec.version})\n\n"
+   b += "export interface ValidationIssue {\n  location: string;\n  field: string;\n  code: string;\n  message: string;\n}\n\n"
+   b += "export interface ApiError {\n  error: string;\n  message: string;\n  issues: ValidationIssue[];\n}\n\n"
+   b += "export class ContractApiError extends Error {\n"
+   b += "  constructor(public readonly status: number, public readonly body: ApiError) {\n"
+   b += "    super(body.message || `HTTP \${status}`);\n"
+   b += "  }\n}\n\n"
+   b += "export class ApiClient {\n"
+   b += "  constructor(private readonly baseUrl: string, private readonly fetchImpl: typeof fetch = fetch) {}\n\n"
+   spec.endpoints @ ep =>
+      out_ts = ep.has_out | ts_type_from_schema(ep.out_schema) | "void"
+      body_ts = ep.has_body | ts_type_from_schema(ep.body_schema) | "undefined"
+      b += "  // ${ep.method} ${ep.path}\n"
+      b += "  async ${ep.operation_id}(opts?: { path?: Record<string, string | number | boolean>; query?: Record<string, string | number | boolean | undefined>; headers?: Record<string, string>; body?: ${body_ts} }): Promise<${out_ts}> {\n"
+      b += "    let path = \"${ep.path}\";\n"
+      b += "    if (opts?.path) {\n"
+      b += "      for (const [k, v] of Object.entries(opts.path)) {\n"
+      b += "        path = path.replace(`:\${k}`, encodeURIComponent(String(v)));\n"
+      b += "      }\n"
+      b += "    }\n"
+      b += "    const qs = new URLSearchParams();\n"
+      b += "    if (opts?.query) {\n"
+      b += "      for (const [k, v] of Object.entries(opts.query)) {\n"
+      b += "        if (v !== undefined) qs.set(k, String(v));\n"
+      b += "      }\n"
+      b += "    }\n"
+      b += "    const q = qs.toString();\n"
+      b += "    const url = `\${this.baseUrl}\${path}\${q ? '?' + q : ''}`;\n"
+      b += "    const headers: Record<string, string> = { ...(opts?.headers ?? {}) };\n"
+      ep.has_body | b += "    headers[\"Content-Type\"] = \"application/json\";\n"
+      b += "    const res = await this.fetchImpl(url, { method: \"${ep.method}\", headers${ep.has_body | ", body: JSON.stringify(opts?.body)" | ""} });\n"
+      b += "    if (!res.ok) {\n"
+      b += "      const err = (await res.json().catch(() => ({ error: 'http_error', message: res.statusText, issues: [] }))) as ApiError;\n"
+      b += "      throw new ContractApiError(res.status, err);\n"
+      b += "    }\n"
+      ep.has_out
+         | b += "    return (await res.json()) as ${out_ts};\n"
+         | b += "    return undefined;\n"
+      b += "  }\n\n"
+   b += "}\n"
+   +b

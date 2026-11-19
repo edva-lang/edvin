@@ -22,6 +22,7 @@
 #use ./fs
 #use ./server
 #use ./process_workers
+#use ./contract
 #use ../../db/src/db
 
 #public
@@ -49,6 +50,17 @@
 #type BodyConsumer handler::BodyConsumer
 #type TrustedProxies handler::TrustedProxies
 #type ServerStats server::ServerStats
+#type Empty contract::Empty
+#type ValidationIssue contract::ValidationIssue
+#type ValidationIssues contract::ValidationIssues
+#type ApiError contract::ApiError
+#type ContractError contract::ContractError
+#type FieldRule contract::FieldRule
+#type FieldRules contract::FieldRules
+#type ErrorDoc contract::ErrorDoc
+#type ErrorDocs contract::ErrorDocs
+#type EndpointDoc contract::EndpointDoc
+#type ApiSpec contract::ApiSpec
 
 #type App: (
    address: String,
@@ -58,7 +70,8 @@
    log_file: String,
    trusted_proxies: handler::TrustedProxies,
    router: router::Router,
-   registry: handler::Registry
+   registry: handler::Registry,
+   api_spec: contract::ApiSpec
 )
 
 version: () => String
@@ -76,8 +89,16 @@ app = address, port =>
       log_file = "",
       trusted_proxies = handler::trusted_proxies_none!,
       router = router::router_new!,
-      registry = handler::registry_new!
+      registry = handler::registry_new!,
+      api_spec = contract::spec_new("Edvin API", "1.0.0", "")
    )
+
+with_api_info: App, String, String, String => App
+with_api_info = a, title, ver, desc =>
+   a.api_spec.title = title
+   a.api_spec.version = ver
+   a.api_spec.description = desc
+   a
 
 with_limits: App, config::ServerLimits => App
 with_limits = a, limits =>
@@ -619,6 +640,134 @@ ok_sse_json: #param T: Type, String, T => http::Response
 ok_sse_json = event, val =>
    ev = http::sse_event(event, json::encode(val))
    http::ok_sse(http::sse_encode_event(ev))
+
+// --- Unified Typed Endpoint Contracts, OpenAPI 3.1 & Client Generation (DVA-86) ---
+
+#private
+
+route_params_to_kv: http::RouteParams => contract::KvPairs
+route_params_to_kv = ps =>
+   out = contract::KvPairs()
+   ps @ p => out += contract::KvPair(p.name, p.value)
+   out
+
+request_headers_to_kv: handler::RequestContext => contract::KvPairs
+request_headers_to_kv = ctx =>
+   out = contract::KvPairs()
+   ctx.head.headers @ sp =>
+      k = ring_buf::extract_string(ctx.raw_buf, sp.name_start, sp.name_len)
+      v = ring_buf::extract_string(ctx.raw_buf, sp.val_start, sp.val_len)
+      out += contract::KvPair(k, v)
+   out
+
+json_status_response: Int, String => http::Response
+json_status_response = status, payload =>
+   hdrs = http::Headers()
+   hdrs += ("Content-Type", "application/json")
+   (status, hdrs, http::ResponseBody(Bytes, payload))
+
+empty_status_response: Int => http::Response
+empty_status_response = status =>
+   (status, http::Headers(), http::ResponseBody(Empty))
+
+contract_error_response: contract::ContractError => http::Response
+contract_error_response = e =>
+   json_status_response(e.status, contract::encode_contract_error(e))
+
+#public
+
+endpoint_with: #param PathT: Type, #param QueryT: Type, #param HeaderT: Type, #param BodyT: Type, #param OutT: Type, App, http::Method, String, String, String, Int, contract::FieldRules, contract::ErrorDocs, < (PathT, QueryT, HeaderT, BodyT => contract::ValidationIssues) | >, (PathT, QueryT, HeaderT, BodyT => < OutT | contract::ContractError >) => App
+endpoint_with = a, method, pattern, op_id, summary, success_status, rules, extra_errors, custom_validate, h =>
+   doc = contract::build_endpoint_doc(
+      PathT, QueryT, HeaderT, BodyT, OutT,
+      op_id,
+      http::method_to_str(method),
+      pattern,
+      summary,
+      success_status,
+      rules,
+      extra_errors
+   )
+   contract::add_endpoint_doc(a.api_spec, doc)
+
+   add_app_route(a, method, pattern, (ctx =>
+      path_kv = route_params_to_kv(ctx.params)
+      path_res = contract::decode_kv(PathT, path_kv, "path", rules, <->)
+      path_val = path_res
+         | pv => pv
+         | issues => --| <+ contract_error_response(contract::err_validation(issues)) ->
+
+      q_raw = handler::query_params(ctx)
+      query_kv = q_raw
+         | qps => route_params_to_kv(qps)
+         | qerr => --| <+ contract_error_response(contract::err_bad_request(qerr.message)) ->
+      query_res = contract::decode_kv(QueryT, query_kv, "query", rules, <->)
+      query_val = query_res
+         | qv => qv
+         | issues => --| <+ contract_error_response(contract::err_validation(issues)) ->
+
+      hdr_kv = request_headers_to_kv(ctx)
+      hdr_res = contract::decode_kv(HeaderT, hdr_kv, "header", rules, <+>)
+      hdr_val = hdr_res
+         | hv => hv
+         | issues => --| <+ contract_error_response(contract::err_validation(issues)) ->
+
+      body_res = contract::decode_body_json(BodyT, ctx.body, rules)
+      body_val = body_res
+         | bv => bv
+         | berr => --| <+ contract_error_response(berr) ->
+
+      custom_validate
+         | check_fn =>
+            app_issues = check_fn(path_val, query_val, hdr_val, body_val)
+            ?app_issues > 0
+               | --| <+ contract_error_response(contract::err_validation(app_issues)) ->
+         | _ignored = 0
+
+      h(path_val, query_val, hdr_val, body_val)
+         | out_val =>
+            OutT
+               [contract::Empty] <+ empty_status_response(success_status) ->
+               |
+                  success_status == 204
+                     | <+ empty_status_response(204) ->
+                     | <+ json_status_response(success_status, json::encode(OutT, out_val)) ->
+         | cerr =>
+            <+ contract_error_response(cerr) ->
+   ))
+
+endpoint: #param PathT: Type, #param QueryT: Type, #param HeaderT: Type, #param BodyT: Type, #param OutT: Type, App, http::Method, String, String, String, (PathT, QueryT, HeaderT, BodyT => < OutT | contract::ContractError >) => App
+endpoint = a, method, pattern, op_id, summary, h =>
+   ok_status = OutT [contract::Empty] 204 | 200
+   endpoint_with(
+      PathT, QueryT, HeaderT, BodyT, OutT,
+      a, method, pattern, op_id, summary, ok_status,
+      contract::empty_rules!,
+      contract::ErrorDocs(),
+      <-->,
+      h
+   )
+
+openapi_json: App => String
+openapi_json = a =>
+   contract::build_openapi_json(a.api_spec)
+
+serve_openapi: App, String => App
+serve_openapi = a, path =>
+   spec = a.api_spec
+   add_app_route(a, http::Method(Get), path, (ctx =>
+      _c = ctx
+      <+ http::ok_json(contract::build_openapi_json(spec)) ->
+   ))
+
+generate_vid_client: App, String => String
+generate_vid_client = a, types_module =>
+   contract::generate_vid_client(a.api_spec, types_module)
+
+generate_ts_client: App => String
+generate_ts_client = a =>
+   contract::generate_ts_client(a.api_spec)
+
 
 
 

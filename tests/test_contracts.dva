@@ -1,0 +1,378 @@
+// tests/test_contracts.dva - End-to-end tests for DVA-86:
+// Unified endpoint validation, OpenAPI 3.1.0 generation, unsupported construct diagnostics,
+// compatible contract evolution, and Edva (@vid/fetch) + TypeScript client generation.
+
+#use libc
+#use net
+#use str
+#use json
+#use time
+#use test
+#use ../src/cabi
+#use ../src/edvin
+#use ../src/http
+#use ../src/contract
+#use ../src/server
+
+#type Role <
+   Member,
+   Editor,
+   Admin
+>
+
+#type Address: (
+   city: String,
+   zip: String
+)
+
+#type CreateUserReq: (
+   username: String,
+   email: String,
+   age: Int,
+   score: Float,
+   role: Role,
+   address: Address,
+   tags: String{},
+   nickname: < String | >
+)
+
+#type UserResp: (
+   id: Int,
+   username: String,
+   email: String,
+   role: Role,
+   city: String,
+   nickname: < String | >
+)
+
+#type ListQuery: (
+   limit: Int,
+   search: < String | >,
+   active: < <> | >
+)
+
+#type ApiHeaders: (
+   x_request_id: String,
+   x_trace_id: < String | >
+)
+
+#type ListResp: (
+   request_id: String,
+   limit: Int,
+   search: < String | >,
+   active: < <> | >
+)
+
+#type BadSchemaRecord: (
+   cb: (Int => Int),
+   ptr: Addr,
+   bad_map: Int ^ String,
+   pair: (Int, String)
+)
+
+assert: <>, String => ()
+assert = cond, msg =>
+   test::check(cond, msg)
+
+connect_nonblock: Int => Int
+connect_nonblock = port =>
+   s = cabi::c_int(libc::socket(net::AF_INET, net::SOCK_STREAM .|. 0o4000, net::IPPROTO_TCP))
+   s < 0 | --| -1
+   addr = net::SockAddrIn(net::sin_fam_inet!, u16(net::htons(port)), net::InAddr(127u8, 0u8, 0u8, 1u8), 0u64)
+   libc::connect(s, &addr, 16)
+   s
+
+send_all: Int, String => ()
+send_all = fd, data =>
+   pos' = 0
+   0..200 @
+      pos' !< ?data | -->
+      rem = data(pos'..)
+      n = cabi::c_int(libc::send(fd, rem, ?rem, 0x4000))
+      n > 0
+         | pos' = pos' + n
+         | time::sleep_ms(2)
+
+pump_response: server::Server, Int => String
+pump_response = srv, cfd =>
+   acc = {4096}
+   tmp = {4096}
+   0..250 @
+      _rc = server::server_step(srv, 5)
+      n = cabi::c_int(libc::recv(cfd, &tmp, 4096, 0))
+      n > 0
+         | acc += (+tmp)(0..n)
+         |
+            n == 0 && ?acc > 0 | -->
+            ?acc > 0 && str::contains(+acc, "\r\n\r\n") | -->
+   +acc
+
+http_roundtrip: server::Server, Int, String => String
+http_roundtrip = srv, port, raw_req =>
+   cfd = connect_nonblock(port)
+   assert(cfd !< 0, "connect_nonblock failed")
+   0..20 @ _r1 = server::server_step(srv, 2)
+   send_all(cfd, raw_req)
+   resp = pump_response(srv, cfd)
+   libc::close(cfd)
+   0..10 @ _r2 = server::server_step(srv, 2)
+   resp
+
+extract_http_body: String => String
+extract_http_body = raw =>
+   sep = "\r\n\r\n"
+   n = ?raw
+   0..(n - 3) @ i =>
+      raw(i..i + 4) == sep | --| raw(i + 4..)
+   ""
+
+build_req: String, String, String, String => String
+build_req = method, target, extra_headers, body =>
+   b = {512}
+   b += "${method} ${target} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+   extra_headers != "" | b += extra_headers
+   ?body > 0
+      |
+         b += "Content-Type: application/json\r\n"
+         b += "Content-Length: ${str::from_int(?body)}\r\n"
+   b += "\r\n"
+   b += body
+   +b
+
+// Application-level constraint: reject reserved username "root"
+create_app_check: contract::Empty, contract::Empty, ApiHeaders, CreateUserReq => contract::ValidationIssues
+create_app_check = _p, _q, _h, body =>
+   out = contract::empty_issues!
+   body.username == "root"
+      | out += contract::issue("body", "username", "reserved", "username 'root' is reserved")
+   out
+
+// --- Test 1: Live Contract Validation, Errors, Evolution & OpenAPI ---
+
+test_live_contracts_and_openapi: () => ()
+test_live_contracts_and_openapi = !=>
+   port = 19861
+   a0 = edvin::app("127.0.0.1", port)
+   a1 = edvin::with_api_info(a0, "Users Contract API", "2.1.0", "Unified Edvin + vid contract test")
+
+   // Validation rules for POST /api/v1/users
+   create_rules = contract::FieldRules()
+   create_rules += contract::rule_len("body", "username", 3, 24)
+   create_rules += contract::rule_contains("body", "email", "@")
+   create_rules += contract::rule_int_range("body", "age", 18, 120)
+   create_rules += contract::rule_float_range("body", "score", 0.0, 100.0)
+   create_rules += contract::rule_len("body", "address.zip", 5, 10)
+   create_rules += contract::rule_items("body", "tags", 1, 5)
+   create_rules += contract::rule_non_empty("header", "x_request_id")
+
+   create_errs = contract::ErrorDocs()
+   create_errs += contract::ErrorDoc(409, "conflict", "Username already exists")
+
+   a2 = edvin::endpoint_with(
+      contract::Empty, contract::Empty, ApiHeaders, CreateUserReq, UserResp,
+      a1,
+      http::Method(Post),
+      "/api/v1/users",
+      "create_user",
+      "Create a user with typed validation",
+      201,
+      create_rules,
+      create_errs,
+      <+ create_app_check +>,
+      (_p, _q, _h, body =>
+         body.username == "taken"
+            | --| <- contract::err_conflict("username already taken") +>
+         <+ UserResp(42, body.username, body.email, body.role, body.address.city, body.nickname) ->
+      )
+   )
+
+   // GET /api/v1/users/:id (single-param Int path + 404 documented error)
+   get_rules = contract::FieldRules()
+   get_rules += contract::rule_min_int("path", "id", 1)
+   get_errs = contract::ErrorDocs()
+   get_errs += contract::ErrorDoc(404, "not_found", "User not found")
+
+   a3 = edvin::endpoint_with(
+      Int, contract::Empty, contract::Empty, contract::Empty, UserResp,
+      a2,
+      http::Method(Get),
+      "/api/v1/users/:id",
+      "get_user",
+      "Fetch a user by numeric id",
+      200,
+      get_rules,
+      get_errs,
+      <-->,
+      (uid, _q, _h, _b =>
+         uid == 404
+            | --| <- contract::err_not_found("user 404 not found") +>
+         <+ UserResp(uid, "alice", "alice@example.com", Role(Editor), "Sofia", <+ "ali" +>) ->
+      )
+   )
+
+   // GET /api/v1/users (typed query + headers)
+   list_rules = contract::FieldRules()
+   list_rules += contract::rule_int_range("query", "limit", 1, 100)
+   a4 = edvin::endpoint_with(
+      contract::Empty, ListQuery, ApiHeaders, contract::Empty, ListResp,
+      a3,
+      http::Method(Get),
+      "/api/v1/users",
+      "list_users",
+      "List users with typed query and headers",
+      200,
+      list_rules,
+      contract::ErrorDocs(),
+      <-->,
+      (_p, q, h, _b =>
+         <+ ListResp(h.x_request_id, q.limit, q.search, q.active) ->
+      )
+   )
+
+   // DELETE /api/v1/users/:id -> 204 No Content
+   a5 = edvin::endpoint(
+      Int, contract::Empty, contract::Empty, contract::Empty, contract::Empty,
+      a4,
+      http::Method(Delete),
+      "/api/v1/users/:id",
+      "delete_user",
+      "Delete user",
+      (_uid, _q, _h, _b => <+ contract::empty! ->)
+   )
+
+   a6 = edvin::serve_openapi(a5, "/openapi.json")
+
+   srv_res = edvin::to_server(a6, 1)
+   srv_res
+      | srv =>
+         run_live_assertions(srv, port, a6)
+      | err =>
+         assert(<->, "server_new failed: ${err}")
+
+run_live_assertions: server::Server, Int, edvin::App => ()
+run_live_assertions = srv, port, a6 =>
+
+   // 1. Valid POST with nested record, array, enum, optional omitted, plus extra unknown field (evolution!)
+   good_body = "{\"username\":\"leandra\",\"email\":\"leandra@gde.to\",\"age\":29,\"score\":98.5,\"role\":\"Admin\",\"address\":{\"city\":\"Sofia\",\"zip\":\"10000\"},\"tags\":[\"edva\",\"wasm\"],\"future_unknown_field\":123}"
+   r_ok = http_roundtrip(srv, port, build_req("POST", "/api/v1/users", "X-Request-Id: req-001\r\n", good_body))
+   assert(str::contains(r_ok, "HTTP/1.1 201 Created"), "valid POST should return 201")
+   u_ok = json::decode(UserResp, extract_http_body(r_ok))
+      | u => u
+      | _e =>
+         assert(<->, "failed to decode UserResp")
+         UserResp(0, "", "", Role(Member), "", <-->)
+   assert(u_ok.id == 42 && u_ok.username == "leandra" && u_ok.city == "Sofia", "decoded UserResp fields match")
+
+   // 2. Malformed JSON -> 400 Bad Request
+   r_bad_json = http_roundtrip(srv, port, build_req("POST", "/api/v1/users", "X-Request-Id: req-002\r\n", "{bad json"))
+   assert(str::contains(r_bad_json, "HTTP/1.1 400 Bad Request"), "malformed JSON should return 400")
+   err_bad = contract::decode_api_error(extract_http_body(r_bad_json))
+   assert(<>(err_bad), "400 response should decode as ApiError")
+
+   // 3. Constraint violations (short username, bad email, age < 18, nested zip too short, empty tags) -> 422 with structured issues
+   invalid_body = "{\"username\":\"ab\",\"email\":\"invalid\",\"age\":12,\"score\":150.0,\"role\":\"Member\",\"address\":{\"city\":\"Sofia\",\"zip\":\"12\"},\"tags\":[]}"
+   r_val = http_roundtrip(srv, port, build_req("POST", "/api/v1/users", "X-Request-Id: req-003\r\n", invalid_body))
+   assert(str::contains(r_val, "HTTP/1.1 422 Unprocessable Entity"), "constraint failure should return 422")
+   val_body = extract_http_body(r_val)
+   assert(str::contains(val_body, "\"error\":\"validation_error\""), "422 should have validation_error code")
+   assert(str::contains(val_body, "\"field\":\"username\""), "422 should report username issue")
+   assert(str::contains(val_body, "\"field\":\"address.zip\""), "422 should report nested address.zip issue")
+   assert(str::contains(val_body, "\"field\":\"tags\""), "422 should report tags min_items issue")
+
+   // 4. Application constraint ("root") -> 422
+   root_body = "{\"username\":\"root\",\"email\":\"root@gde.to\",\"age\":30,\"score\":50.0,\"role\":\"Admin\",\"address\":{\"city\":\"Sofia\",\"zip\":\"10000\"},\"tags\":[\"sys\"]}"
+   r_app = http_roundtrip(srv, port, build_req("POST", "/api/v1/users", "X-Request-Id: req-004\r\n", root_body))
+   assert(str::contains(r_app, "HTTP/1.1 422 Unprocessable Entity"), "app constraint should return 422")
+   assert(str::contains(extract_http_body(r_app), "\"code\":\"reserved\""), "app constraint should report reserved code")
+
+   // 5. Missing required header X-Request-Id -> 422
+   r_nohdr = http_roundtrip(srv, port, build_req("POST", "/api/v1/users", "", good_body))
+   assert(str::contains(r_nohdr, "HTTP/1.1 422 Unprocessable Entity"), "missing required header should return 422")
+   assert(str::contains(extract_http_body(r_nohdr), "\"location\":\"header\""), "missing header should report header location")
+
+   // 6. Documented 409 Conflict
+   taken_body = "{\"username\":\"taken\",\"email\":\"taken@gde.to\",\"age\":25,\"score\":50.0,\"role\":\"Member\",\"address\":{\"city\":\"Sofia\",\"zip\":\"10000\"},\"tags\":[\"x\"]}"
+   r_conf = http_roundtrip(srv, port, build_req("POST", "/api/v1/users", "X-Request-Id: req-005\r\n", taken_body))
+   assert(str::contains(r_conf, "HTTP/1.1 409 Conflict"), "conflict should return 409")
+
+   // 7. Single-param Int path GET (valid, bad int -> 422, range -> 422, 404)
+   r_get_ok = http_roundtrip(srv, port, build_req("GET", "/api/v1/users/7", "", ""))
+   assert(str::contains(r_get_ok, "HTTP/1.1 200 OK"), "GET /users/7 should return 200")
+   assert(str::contains(extract_http_body(r_get_ok), "\"id\":7"), "GET /users/7 should return id 7")
+
+   r_get_bad = http_roundtrip(srv, port, build_req("GET", "/api/v1/users/abc", "", ""))
+   assert(str::contains(r_get_bad, "HTTP/1.1 422 Unprocessable Entity"), "GET /users/abc should return 422")
+
+   r_get_zero = http_roundtrip(srv, port, build_req("GET", "/api/v1/users/0", "", ""))
+   assert(str::contains(r_get_zero, "HTTP/1.1 422 Unprocessable Entity"), "GET /users/0 violates min_int=1")
+
+   r_get_404 = http_roundtrip(srv, port, build_req("GET", "/api/v1/users/404", "", ""))
+   assert(str::contains(r_get_404, "HTTP/1.1 404 Not Found"), "GET /users/404 should return 404")
+
+   // 8. Query + header extraction with optional fields omitted vs present
+   r_list1 = http_roundtrip(srv, port, build_req("GET", "/api/v1/users?limit=25", "X-Request-Id: req-list\r\n", ""))
+   assert(str::contains(r_list1, "HTTP/1.1 200 OK"), "GET /users?limit=25 should return 200")
+   assert(str::contains(extract_http_body(r_list1), "\"request_id\":\"req-list\""), "header extracted into ListResp")
+
+   r_list_bad = http_roundtrip(srv, port, build_req("GET", "/api/v1/users?limit=999", "X-Request-Id: req-list\r\n", ""))
+   assert(str::contains(r_list_bad, "HTTP/1.1 422 Unprocessable Entity"), "limit=999 violates max=100")
+
+   // 9. DELETE -> 204 No Content
+   r_del = http_roundtrip(srv, port, build_req("DELETE", "/api/v1/users/7", "", ""))
+   assert(str::contains(r_del, "HTTP/1.1 204 No Content"), "DELETE should return 204")
+
+   // 10. Live GET /openapi.json verification
+   r_oa = http_roundtrip(srv, port, build_req("GET", "/openapi.json", "", ""))
+   assert(str::contains(r_oa, "HTTP/1.1 200 OK"), "GET /openapi.json should return 200")
+   oa_raw = extract_http_body(r_oa)
+   oa_parsed = json::parse(oa_raw)
+   assert(<>(oa_parsed), "OpenAPI output must be valid JSON")
+   assert(str::contains(oa_raw, "\"openapi\":\"3.1.0\""), "OpenAPI version 3.1.0")
+   assert(str::contains(oa_raw, "\"title\":\"Users Contract API\""), "OpenAPI title matches")
+   assert(str::contains(oa_raw, "\"/api/v1/users/{id}\""), "OpenAPI converts :id to {id}")
+   assert(str::contains(oa_raw, "\"operationId\":\"create_user\""), "OpenAPI contains create_user")
+   assert(str::contains(oa_raw, "\"minLength\":3"), "OpenAPI emits minLength constraint")
+   assert(str::contains(oa_raw, "\"minimum\":18"), "OpenAPI emits minimum constraint")
+   assert(str::contains(oa_raw, "\"minItems\":1"), "OpenAPI emits minItems constraint")
+   assert(str::contains(oa_raw, "\"ApiError\""), "OpenAPI defines ApiError component schema")
+
+   // 11. Generated @vid/fetch Edva client & TypeScript client from the same ApiSpec
+   vid_src = edvin::generate_vid_client(a6, "./api_types")
+   assert(str::contains(vid_src, "#use @vid/fetch"), "generated vid client imports @vid/fetch")
+   assert(str::contains(vid_src, "create_user_remote:"), "generated vid client includes create_user_remote")
+   assert(str::contains(vid_src, "fetch::call_contract("), "generated vid client calls fetch::call_contract")
+
+   ts_src = edvin::generate_ts_client(a6)
+   assert(str::contains(ts_src, "export interface ApiError"), "generated TS client exports ApiError")
+   assert(str::contains(ts_src, "export class ApiClient"), "generated TS client exports ApiClient")
+   assert(str::contains(ts_src, "async create_user("), "generated TS client includes create_user")
+   assert(str::contains(ts_src, "async get_user("), "generated TS client includes get_user")
+
+   _d = edvin::server_drain(srv, 50)
+   server::server_close(srv)
+
+// --- Test 2: Explicit Unsupported Schema Construct Diagnostics ---
+
+test_unsupported_schema_diagnostics: () => ()
+test_unsupported_schema_diagnostics = !=>
+   diags = contract::check_schema_support(BadSchemaRecord, "body")
+   assert(?diags == 4, "BadSchemaRecord should report 4 unsupported schema constructs")
+   joined = {256}
+   diags @ d =>
+      joined += d
+      joined += "\n"
+   all = +joined
+   assert(str::contains(all, "function/closure"), "reports function/closure construct")
+   assert(str::contains(all, "raw pointer/Addr"), "reports Addr construct")
+   assert(str::contains(all, "map key type"), "reports non-string map key construct")
+   assert(str::contains(all, "unnamed tuple"), "reports unnamed tuple construct")
+
+   // Verify schema_for_type marks unsupported constructs explicitly with x-edva-unsupported
+   sc_json = json::stringify(contract::schema_for_type(BadSchemaRecord, contract::empty_rules!, "body", ""))
+   assert(str::contains(sc_json, "x-edva-unsupported"), "schema_for_type annotates unsupported constructs")
+
+main: () => Int
+main = !=>
+   test_live_contracts_and_openapi!
+   test_unsupported_schema_diagnostics!
+   test::summary! | 0 | 1

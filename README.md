@@ -149,6 +149,20 @@ Edvin integrates with the standalone **`db` package (`../db`)** (`DVA-87`) to pr
 - **Observable Admission Limits & Graceful Drain Deadlines**: Configurable per-worker caps (`max_connections`, `max_blocking_jobs`, `max_outbound_tasks`, `drain_timeout`) emit predictable `503 Service Unavailable` + `Retry-After: 1` responses on pool saturation, expose live counters via `edvin::server_stats(srv)` (`ServerStats`), and enforce bounded graceful drain (`edvin::server_drain`) so stalled clients or upstream dependencies cannot block shutdown.
 - **RFC 9112 Protocol Hardening & Trusted Proxy / CSRF Boundaries**: Rejects bare `LF`, embedded `CR`, `obs-fold`, header-colon whitespace, conflicting/duplicate `Content-Length` / `Transfer-Encoding` / `Host` headers, and forbidden chunk trailers (verified by differential coverage-guided `test::fuzz_opts`). Provides right-to-left CIDR trusted proxy resolution (`client_ip`, `client_proto`, `is_https`, `with_require_https`) and layered Fetch Metadata (`Sec-Fetch-Site`) + `Origin` + signed double-submit `with_csrf_protection`.
 
+## Unified Endpoint Validation, OpenAPI 3.1.0 & Typed Clients (`DVA-86`)
+
+Edvin's target-neutral `edvin::contract` module (`src/contract.dva`, zero `vid` or `libc` dependencies) provides a single source of truth for typed endpoint validation, OpenAPI 3.1.0 schema generation, and typed `@vid/fetch` + optional TypeScript client bindings:
+
+- **Typed Handler Derivation (`edvin::endpoint` / `edvin::endpoint_with`)**: Registering a route with `(PathT, QueryT, HeaderT, BodyT, OutT)` automatically decodes path captures, query parameters, case-insensitive headers (`_` $\leftrightarrow$ `-`), and JSON request bodies, runs declarative `FieldRules` (`rule_len`, `rule_non_empty`, `rule_int_range`, `rule_float_range`, `rule_items`, `rule_prefix`, `rule_suffix`, `rule_contains`, `rule_one_of`) plus optional cross-field application validators, serializes `OutT` with the documented success status (`200` / `201` / `204`), and returns consistent JSON `ApiError` envelopes (`400` on malformed JSON/query syntax, `422` with structured `issues` on validation failures, plus documented `ContractError` statuses such as `401`/`404`/`409`).
+- **Compatible Contract Evolution**: Extra unknown JSON fields are ignored during decoding and omitted `< T | >` optional fields default to `<-->` on both the Edvin server and `@vid/fetch` clients.
+- **OpenAPI 3.1.0 & Codegen (`edvin::openapi_json`, `edvin::serve_openapi`, `edvin::generate_vid_client`, `edvin::generate_ts_client`)**: Every registered contract endpoint is recorded in `app.api_spec` so OpenAPI schemas and generated `@vid/fetch` (`fetch::call_contract` / `fetch::call_contract_remote`) or optional TypeScript (`ApiClient`) clients cannot drift from live routes. API-only builds remain completely independent of `vid`.
+- **Explicitly Unsupported Schema Constructs (`contract::check_schema_support`)**: Constructs that JSON Schema / OpenAPI 3.1.0 cannot faithfully represent are explicitly reported by `check_schema_support` and annotated with `"x-edva-unsupported"`:
+  - Function / closure types (`type::is_fn`),
+  - Raw pointers / `Addr` (`type::is_pointer`),
+  - Maps with non-`String` keys (`K ^ V` where `K != String`),
+  - Unnamed positional tuple fields (`(Int, String)` without field names),
+  - Two-sided non-optional ramification types (`< A | B >` where `B != ()`; optional `< T | >` is supported).
+
 ## Standalone Server Quickstart
 
 ### Build
