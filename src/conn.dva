@@ -183,7 +183,11 @@ default_db_error = db::err_protocol("No error")
    upload_on_chunk: (String => < | http::Response >),
    upload_on_end: (() => http::Response),
    stream_active: <>,
-   stream_cb: (() => < String | >)
+   stream_cb: (() => < String | >),
+   // DVA-89: zero-allocation per-request ID buffer, start timestamp, and cancellation count
+   req_id_buf: Builder,
+   req_started_ms: Int,
+   cancelled_tasks: Int
 )
 
 #type Connections Connection{}
@@ -295,8 +299,21 @@ conn_new = fd, cid, in_cap, limits =>
       upload_on_chunk = noop_upload_chunk,
       upload_on_end = noop_upload_end,
       stream_active = <->,
-      stream_cb = noop_stream_cb
+      stream_cb = noop_stream_cb,
+      req_id_buf = {128},
+      req_started_ms = 0,
+      cancelled_tasks = 0
    ) ->
+
+conn_set_req_id: Connection, String => ()
+conn_set_req_id = c, id =>
+   rb = c.req_id_buf
+   ?rb = 0
+   n = ?id > 128 | 128 | ?id
+   n > 0 | rb += id(0..n)
+
+conn_req_id: Connection => String
+conn_req_id = c => +c.req_id_buf
 
 // Runs the connection's registered task cleanup callback at most once per task lifecycle.
 conn_run_task_cleanup: Connection => ()
@@ -415,6 +432,7 @@ conn_cancel_task: Connection => ()
 conn_cancel_task = c =>
    c.task_state [Idle, Completed] | --|
    c.task_state = task_state_cancelling
+   c.cancelled_tasks = c.cancelled_tasks + 1
    conn_release_pg_slot(c, <+>)
    conn_run_task_cleanup(c)
    c.task_gen = c.task_gen + 1
@@ -466,6 +484,9 @@ conn_reset_for_next = c =>
          conn_complete_task(c)
          c.task_gen = c.task_gen + 1
          c.task_state = task_state_idle
+   rid = c.req_id_buf
+   ?rid = 0
+   c.req_started_ms = 0
    c.upload_active
       |
          c.upload_active = <->

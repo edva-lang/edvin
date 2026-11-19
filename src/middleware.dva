@@ -4,6 +4,8 @@
 #use crypto
 #use ./http
 #use ./handler
+#use ./conn
+#use ./observability
 
 #public
 
@@ -155,3 +157,95 @@ with_encrypted_cookie_auth = key, cookie_name, validate => next => ctx =>
    validate(val)
       | next(ctx)
       | <- http::err_unauthorized("Unauthorized session") +>
+
+// Extracts a safe incoming `X-Request-Id` or mints a fresh one, echoing it on the response.
+with_request_id: (handler::RequestContext => < http::Response | http::HttpError >) => (handler::RequestContext => < http::Response | http::HttpError >)
+with_request_id = next => ctx =>
+   req_id = observability::resolve_request_id(handler::header_opt(ctx, "X-Request-Id"))
+   next(ctx)
+      | res => <+ http::with_header(res, "X-Request-Id", req_id) ->
+      | herr =>
+         is_5xx = herr.status !< 500
+         pub_msg = is_5xx | "Internal Server Error" | observability::redact_inline_secrets(herr.message)
+         code = herr.status
+            [400] "bad_request"
+            [401] "unauthorized"
+            [403] "forbidden"
+            [404] "not_found"
+            [409] "conflict"
+            [422] "unprocessable_entity"
+            | (is_5xx | "internal_error" | "http_error")
+         aerr = observability::AppError(herr.status, code, pub_msg, herr.message, req_id)
+         <+ observability::error_to_response(aerr) ->
+
+// Unified observability middleware (DVA-89):
+// - Propagates/mints `X-Request-Id` and echoes it on responses
+// - Emits `RequestStart` / `RequestEnd` / `Error` spans to optional `TraceHook`
+// - Emits redacted structured JSON logs to optional `LogSink`
+// - Maps errors to safe JSON responses without leaking internal details or secrets
+with_observability: < observability::LogSink | >, < observability::TraceHook | > => Middleware
+with_observability = log_sink, trace_hook => next => ctx =>
+   req_id = observability::resolve_request_id(handler::header_opt(ctx, "X-Request-Id"))
+   started_ms = conn::monotonic_ms!
+   method_s = http::method_to_str(ctx.head.method)
+   path_s = ctx.head.path
+   trace_hook | hook =>
+      hook(observability::SpanRecord(
+         observability::TraceEvent(RequestStart),
+         req_id,
+         path_s,
+         method_s,
+         0,
+         0,
+         ""
+      ))
+   next(ctx)
+      | res =>
+         dur_ms = %max(0, conn::monotonic_ms! - started_ms)
+         out_res = http::with_header(res, "X-Request-Id", req_id)
+         trace_hook | hook =>
+            hook(observability::SpanRecord(
+               observability::TraceEvent(RequestEnd),
+               req_id,
+               path_s,
+               method_s,
+               out_res.status,
+               dur_ms,
+               ""
+            ))
+         log_sink | sink =>
+            fields = observability::LogFields()
+            fields += observability::LogField("method", method_s)
+            fields += observability::LogField("path", path_s)
+            fields += observability::LogField("status", str::from_int(out_res.status))
+            fields += observability::LogField("duration_ms", str::from_int(dur_ms))
+            handler::header_opt(ctx, "Authorization") | auth_v =>
+               fields += observability::LogField("authorization", auth_v)
+            sink(observability::format_log_json(started_ms, "info", "http_request", req_id, fields))
+         <+ out_res ->
+      | herr =>
+         dur_ms = %max(0, conn::monotonic_ms! - started_ms)
+         is_5xx = herr.status !< 500
+         pub_msg = is_5xx | "Internal Server Error" | observability::redact_inline_secrets(herr.message)
+         code = herr.status
+            [400] "bad_request"
+            [401] "unauthorized"
+            [403] "forbidden"
+            [404] "not_found"
+            [409] "conflict"
+            [422] "unprocessable_entity"
+            | (is_5xx | "internal_error" | "http_error")
+         aerr = observability::AppError(herr.status, code, pub_msg, herr.message, req_id)
+         trace_hook | hook =>
+            hook(observability::SpanRecord(
+               observability::TraceEvent(Error),
+               req_id,
+               path_s,
+               method_s,
+               herr.status,
+               dur_ms,
+               observability::redact_inline_secrets(herr.message)
+            ))
+         log_sink | sink =>
+            sink(observability::error_to_log_json(started_ms, aerr))
+         <+ observability::error_to_response(aerr) ->

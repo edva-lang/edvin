@@ -20,6 +20,7 @@
 #use ./ring_buf
 #use ./ws
 #use ./fs
+#use ./observability
 #use ../../db/src/db
 
 #public
@@ -104,6 +105,20 @@ get_conn_id = ud => ud .&. 0xFFFFFFFFFFFF
    rejected_blocking_jobs: Int,
    rejected_outbound_tasks: Int,
    timed_out_connections: Int,
+   // DVA-89: bounded-cardinality per-worker telemetry counters
+   requests_total: Int,
+   status_2xx: Int,
+   status_3xx: Int,
+   status_4xx: Int,
+   status_5xx: Int,
+   lat_le_1ms: Int,
+   lat_le_5ms: Int,
+   lat_le_25ms: Int,
+   lat_le_100ms: Int,
+   lat_le_500ms: Int,
+   lat_gt_500ms: Int,
+   outbound_requests_total: Int,
+   outbound_errors_total: Int,
    parser_limits: parser::ParserLimits,
    // Completions copied out of the ring during a transient submission failure.
    cqe_buf: Cqes,
@@ -126,6 +141,68 @@ worker_stats = w => (
    timed_out_connections = w.timed_out_connections,
    draining = w.draining
 )
+
+worker_metrics: Worker => observability::MetricsSnapshot
+worker_metrics = w =>
+   cancelled' = 0
+   arena_used' = 0
+   arena_cap' = 0
+   w.conns.conns @ c =>
+      cancelled' = cancelled' + c.cancelled_tasks
+      c.registered && !conn::is_closed(c)
+         |
+            ast = mem::stats(c.req_arena)
+            arena_used' = arena_used' + ast.bytes_allocated
+            arena_cap' = arena_cap' + ast.cap
+   observability::MetricsSnapshot(
+      w.requests_total,
+      w.status_2xx,
+      w.status_3xx,
+      w.status_4xx,
+      w.status_5xx,
+      w.lat_le_1ms,
+      w.lat_le_5ms,
+      w.lat_le_25ms,
+      w.lat_le_100ms,
+      w.lat_le_500ms,
+      w.lat_gt_500ms,
+      w.conns.active_count,
+      w.conns.max_conns,
+      w.job_count,
+      ?w.jobs,
+      w.outbound_count,
+      w.max_outbound_tasks,
+      w.rejected_connections,
+      w.rejected_blocking_jobs,
+      w.rejected_outbound_tasks,
+      w.timed_out_connections,
+      cancelled',
+      w.outbound_requests_total,
+      w.outbound_errors_total,
+      arena_used',
+      arena_cap',
+      0, 0, 0, 0, 0
+   )
+
+record_request_metrics: Worker, conn::Connection, Int => ()
+record_request_metrics = w, c, status =>
+   w.requests_total = w.requests_total + 1
+   status
+      [200...299] w.status_2xx = w.status_2xx + 1
+      [300...399] w.status_3xx = w.status_3xx + 1
+      [400...499] w.status_4xx = w.status_4xx + 1
+      [500...599] w.status_5xx = w.status_5xx + 1
+      | _u = 0
+   dur_ms = c.req_started_ms > 0
+      | %max(0, conn::monotonic_ms! - c.req_started_ms)
+      | 0
+   dur_ms
+      [0...1]    w.lat_le_1ms = w.lat_le_1ms + 1
+      [2...5]    w.lat_le_5ms = w.lat_le_5ms + 1
+      [6...25]   w.lat_le_25ms = w.lat_le_25ms + 1
+      [26...100] w.lat_le_100ms = w.lat_le_100ms + 1
+      [101...500] w.lat_le_500ms = w.lat_le_500ms + 1
+      |          w.lat_gt_500ms = w.lat_gt_500ms + 1
 
 worker_new: Int, Int, config::Config, handler::Registry => < Worker | String >
 worker_new = wid, cpuid, cfg, reg =>
@@ -172,6 +249,19 @@ worker_new = wid, cpuid, cfg, reg =>
                   rejected_blocking_jobs = 0,
                   rejected_outbound_tasks = 0,
                   timed_out_connections = 0,
+                  requests_total = 0,
+                  status_2xx = 0,
+                  status_3xx = 0,
+                  status_4xx = 0,
+                  status_5xx = 0,
+                  lat_le_1ms = 0,
+                  lat_le_5ms = 0,
+                  lat_le_25ms = 0,
+                  lat_le_100ms = 0,
+                  lat_le_500ms = 0,
+                  lat_gt_500ms = 0,
+                  outbound_requests_total = 0,
+                  outbound_errors_total = 0,
                   // Built once: a per-accept tuple would allocate in the worker arena.
                   parser_limits = (
                      cfg.limits.max_req_line,
@@ -424,6 +514,7 @@ fill_stream_buffer = w, c =>
 // and submits the initial nonblocking send SQE.
 begin_response_send: Worker, conn::Connection, http::Response, < http::RequestHead | > => ()
 begin_response_send = w, c, res, head_opt =>
+   record_request_metrics(w, c, res.status)
    is_head = head_opt | h => (h.method [Head]) | <->
    serializer::serialize_into(res, head_opt, c.out_buf)
    res.body
@@ -491,6 +582,11 @@ try_begin_stream_upload = w, c, head =>
 // Dispatches a parsed request head through the router and handler registry.
 dispatch_request: Worker, conn::Connection, http::RequestHead => ()
 dispatch_request = w, c, head =>
+   c.req_started_ms = conn::monotonic_ms!
+   http::get_header(c.in_buf, head.headers, "X-Request-Id")
+      | rid_raw =>
+         observability::is_valid_request_id(rid_raw) | conn::conn_set_req_id(c, rid_raw)
+      | _u = 0
    head.peer_ip = c.peer_ip
    limit = w.config.limits.requests_per_connection
    can_keep = !w.draining && head.is_keep_alive && (c.requests_served + 1 < limit)
@@ -1876,7 +1972,19 @@ start_task_step = w, c, head, site_host, route_name, step =>
                c.state = conn::state_writing_response
                submit_send(w, c)
                --|
-         req = spec.req
+         req' = spec.req
+         w.outbound_requests_total = w.outbound_requests_total + 1
+         // Automatically propagate X-Request-Id through suspended outbound HTTP operations
+         has_rid' = <->
+         req'.headers @ oh =>
+            http::ascii_eq_ci(oh.name, "X-Request-Id") | has_rid' = <+>
+         !has_rid'
+            |
+               cur_rid = conn::conn_req_id(c)
+               eff_rid = ?cur_rid > 0 | cur_rid | observability::mint_request_id!
+               ?cur_rid == 0 | conn::conn_set_req_id(c, eff_rid)
+               req' = handler::with_outbound_header(req', "X-Request-Id", eff_rid)
+         req = req'
          host_ip_str = req.host == "localhost" | "127.0.0.1" | req.host
          ip_opt = net::parse_ipv4(host_ip_str)
          !<>(ip_opt) || req.port ![1...65535]
@@ -2033,6 +2141,9 @@ start_task_step = w, c, head, site_host, route_name, step =>
 // inside `c.req_arena`.
 resume_outbound_task: Worker, conn::Connection, handler::OutboundOutcome => ()
 resume_outbound_task = w, c, outcome =>
+   outcome
+      [Response] _u = 0
+      | w.outbound_errors_total = w.outbound_errors_total + 1
    w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
    next_fn = c.outbound_next
    retire_current_outbound_fd(c)

@@ -1,0 +1,467 @@
+// src/observability.dva - Structured request errors, redacted JSON logs,
+// bounded-cardinality metrics, request-ID propagation, and tracing hooks (DVA-89).
+
+#use str
+#use json
+#use crypto
+#use ./http
+#use ../../db/src/db
+
+#public
+
+#type LogField: (
+   key: String,
+   value: String
+)
+
+#type LogFields LogField{}
+
+#type LogSink (String => ())
+
+#type AppError: (
+   status: Int,
+   code: String,
+   public_message: String,
+   internal_detail: String,
+   request_id: String
+)
+
+#type TraceEvent <
+   RequestStart,
+   RequestEnd,
+   OutboundStart,
+   OutboundEnd,
+   TaskCancel,
+   Error
+>
+
+#type SpanRecord: (
+   event: TraceEvent,
+   request_id: String,
+   route: String,
+   target: String,
+   status: Int,
+   duration_ms: Int,
+   detail: String
+)
+
+#type TraceHook (SpanRecord => ())
+
+#type MetricsSnapshot: (
+   requests_total: Int,
+   status_2xx: Int,
+   status_3xx: Int,
+   status_4xx: Int,
+   status_5xx: Int,
+   lat_le_1ms: Int,
+   lat_le_5ms: Int,
+   lat_le_25ms: Int,
+   lat_le_100ms: Int,
+   lat_le_500ms: Int,
+   lat_gt_500ms: Int,
+   active_connections: Int,
+   max_connections: Int,
+   active_blocking_jobs: Int,
+   max_blocking_jobs: Int,
+   active_outbound_tasks: Int,
+   max_outbound_tasks: Int,
+   rejected_connections: Int,
+   rejected_blocking_jobs: Int,
+   rejected_outbound_tasks: Int,
+   timed_out_connections: Int,
+   cancelled_tasks: Int,
+   outbound_requests_total: Int,
+   outbound_errors_total: Int,
+   arena_bytes_active: Int,
+   arena_bytes_capacity: Int,
+   pg_pool_leased: Int,
+   pg_pool_idle: Int,
+   pg_pool_waiters: Int,
+   pg_pool_max_conns: Int,
+   pg_pool_waiter_timeouts: Int
+)
+
+#private
+
+::fallback_req_seq = 1
+
+hex_nibble: Int => Int
+hex_nibble = v =>
+   v < 10 | ('0 + v) | ('a + (v - 10))
+
+bytes_to_hex: String => String
+bytes_to_hex = raw =>
+   b = {?raw * 2 + 2}
+   raw @ c =>
+      ub = c .&. 0xFF
+      b += hex_nibble((ub .>. 4) .&. 0xF)
+      b += hex_nibble(ub .&. 0xF)
+   +b
+
+to_lower_ascii: Int => Int
+to_lower_ascii = c =>
+   c ['A...'Z] | c + 32 | c
+
+lower_str: String => String
+lower_str = s =>
+   b = {?s + 2}
+   s @ c => b += to_lower_ascii(c)
+   +b
+
+is_token_delim: Int => <>
+is_token_delim = c =>
+   c ['\s, '\t, '\r, '\n, '", 0x27, ';, '&, ',]
+
+redact_scheme_prefix: String, String => String
+redact_scheme_prefix = s, prefix =>
+   n = ?s
+   plen = ?prefix
+   plen == 0 || plen > n | --| s
+   low = lower_str(s)
+   plow = lower_str(prefix)
+   b = {n + 16}
+   i' = 0
+   0.. @
+      i' !< n | -->
+      (i' + plen !> n && low(i'..i' + plen) == plow)
+         |
+            b += s(i'..i' + plen)
+            b += "[REDACTED]"
+            j' = i' + plen
+            0.. @
+               j' !< n | -->
+               is_token_delim(s(j')) | -->
+               j' = j' + 1
+            i' = j'
+         |
+            b += s(i')
+            i' = i' + 1
+   +b
+
+redact_dsn_passwords: String => String
+redact_dsn_passwords = s =>
+   n = ?s
+   b = {n + 16}
+   i' = 0
+   0.. @
+      i' !< n | -->
+      (i' + 3 !> n && s(i'..i' + 3) == "://")
+         |
+            b += "://"
+            i' = i' + 3
+            // Look ahead for user:pass@ before next slash or whitespace
+            at_pos' = -1
+            col_pos' = -1
+            j' = i'
+            0.. @
+               j' !< n | -->
+               ch = s(j')
+               (ch ['/, '\s, '\t, '\r, '\n, '"]) | -->
+               ch [':] && col_pos' < 0 | col_pos' = j'
+               ch ['@]
+                  |
+                     at_pos' = j'
+                     -->
+               j' = j' + 1
+            (at_pos' > 0 && col_pos' > 0 && col_pos' < at_pos')
+               |
+                  b += s(i'..col_pos' + 1)
+                  b += "[REDACTED]@"
+                  i' = at_pos' + 1
+         |
+            b += s(i')
+            i' = i' + 1
+   +b
+
+append_json_escaped: Builder, String => ()
+append_json_escaped = b, s =>
+   b += "\""
+   s @ c =>
+      c
+         ['"] b += "\\\""
+         ['\\] b += "\\\\"
+         ['\n] b += "\\n"
+         ['\r] b += "\\r"
+         ['\t] b += "\\t"
+         [< 0x20] b += " "
+         | b += c
+   b += "\""
+
+#public
+
+// --- Request ID Validation & Generation ---
+
+is_valid_request_id: String => <>
+is_valid_request_id = s =>
+   n = ?s
+   n < 1 || n > 128 | --| <->
+   s @ c =>
+      c !['a...'z, 'A...'Z, '0...'9, '-, '_, '.] | --| <->
+   <+>
+
+mint_request_id: () => String
+mint_request_id = !=>
+   crypto::random_bytes(16)
+      | raw => bytes_to_hex(raw)
+      |
+         seq = fallback_req_seq
+         fallback_req_seq ::= seq + 1
+         "req-${str::from_int(seq)}"
+
+resolve_request_id: < String | > => String
+resolve_request_id = incoming =>
+   incoming
+      | raw =>
+         trimmed = str::trim(raw)
+         is_valid_request_id(trimmed) | trimmed | mint_request_id!
+      | mint_request_id!
+
+// --- Sensitive-Field Redaction & Structured JSON Logs ---
+
+is_sensitive_key: String => <>
+is_sensitive_key = key =>
+   k = lower_str(key)
+   str::contains(k, "password") | --| <+>
+   str::contains(k, "passwd") | --| <+>
+   str::contains(k, "secret") | --| <+>
+   str::contains(k, "token") | --| <+>
+   str::contains(k, "authorization") | --| <+>
+   str::contains(k, "cookie") | --| <+>
+   str::contains(k, "api_key") | --| <+>
+   str::contains(k, "apikey") | --| <+>
+   str::contains(k, "api-key") | --| <+>
+   str::contains(k, "private_key") | --| <+>
+   str::contains(k, "credential") | --| <+>
+   str::contains(k, "session") | --| <+>
+   str::contains(k, "jwt") | --| <+>
+   str::contains(k, "bearer") | --| <+>
+   str::contains(k, "dsn") | --| <+>
+   str::contains(k, "connection_string") | --| <+>
+   str::contains(k, "credit_card") | --| <+>
+   str::contains(k, "ssn")
+
+redact_inline_secrets: String => String
+redact_inline_secrets = val =>
+   s1 = redact_scheme_prefix(val, "Bearer ")
+   s2 = redact_scheme_prefix(s1, "Basic ")
+   s3 = redact_scheme_prefix(s2, "password=")
+   s4 = redact_scheme_prefix(s3, "token=")
+   s5 = redact_scheme_prefix(s4, "secret=")
+   s6 = redact_scheme_prefix(s5, "api_key=")
+   redact_dsn_passwords(s6)
+
+redact_value: String, String => String
+redact_value = key, val =>
+   is_sensitive_key(key)
+      | "[REDACTED]"
+      | redact_inline_secrets(val)
+
+format_log_json: Int, String, String, String, LogFields => String
+format_log_json = ts_ms, level, event, request_id, fields =>
+   b = {256}
+   b += "{\"ts_ms\":${str::from_int(ts_ms)},\"level\":"
+   append_json_escaped(b, level)
+   b += ",\"event\":"
+   append_json_escaped(b, event)
+   b += ",\"request_id\":"
+   append_json_escaped(b, request_id)
+   fields @ f =>
+      b += ","
+      append_json_escaped(b, f.key)
+      b += ":"
+      append_json_escaped(b, redact_value(f.key, f.value))
+   b += "}"
+   +b
+
+// --- Structured Application Errors (Secret-Safe HTTP Mapping) ---
+
+app_err_bad_request: String => AppError
+app_err_bad_request = msg =>
+   AppError(400, "bad_request", msg, "", "")
+
+app_err_unauthorized: String => AppError
+app_err_unauthorized = msg =>
+   AppError(401, "unauthorized", msg, "", "")
+
+app_err_forbidden: String => AppError
+app_err_forbidden = msg =>
+   AppError(403, "forbidden", msg, "", "")
+
+app_err_not_found: String => AppError
+app_err_not_found = msg =>
+   AppError(404, "not_found", msg, "", "")
+
+app_err_conflict: String => AppError
+app_err_conflict = msg =>
+   AppError(409, "conflict", msg, "", "")
+
+app_err_unprocessable: String => AppError
+app_err_unprocessable = msg =>
+   AppError(422, "unprocessable_entity", msg, "", "")
+
+app_err_internal: String, String => AppError
+app_err_internal = public_msg, internal_detail =>
+   pub = ?public_msg > 0 | public_msg | "Internal Server Error"
+   AppError(500, "internal_error", pub, internal_detail, "")
+
+with_error_request_id: AppError, String => AppError
+with_error_request_id = err, req_id =>
+   err(request_id = req_id)
+
+// Maps an AppError to a safe JSON HTTP response; internal_detail is NEVER emitted to clients.
+error_to_response: AppError => http::Response
+error_to_response = err =>
+   b = {192}
+   b += "{\"error\":"
+   append_json_escaped(b, err.code)
+   b += ",\"message\":"
+   append_json_escaped(b, redact_inline_secrets(err.public_message))
+   ?err.request_id > 0
+      |
+         b += ",\"request_id\":"
+         append_json_escaped(b, err.request_id)
+   b += "}"
+   hdrs = http::Headers()
+   hdrs += ("Content-Type", "application/json")
+   ?err.request_id > 0 | hdrs += ("X-Request-Id", err.request_id)
+   (err.status, hdrs, http::ResponseBody(Bytes, +b))
+
+error_to_log_json: Int, AppError => String
+error_to_log_json = ts_ms, err =>
+   fields = LogFields()
+   fields += LogField("status", str::from_int(err.status))
+   fields += LogField("code", err.code)
+   fields += LogField("message", err.public_message)
+   ?err.internal_detail > 0
+      | fields += LogField("detail", err.internal_detail)
+   lvl = err.status !< 500 | "error" | "warn"
+   format_log_json(ts_ms, lvl, "request_error", err.request_id, fields)
+
+// --- Tracing Helpers ---
+
+trace_event_name: TraceEvent => String
+trace_event_name =
+   [RequestStart]  "request.start"
+   [RequestEnd]    "request.end"
+   [OutboundStart] "outbound.start"
+   [OutboundEnd]   "outbound.end"
+   [TaskCancel]    "task.cancel"
+   [Error]         "request.error"
+
+// --- Bounded-Cardinality Metrics Snapshot, Aggregation & Exposition ---
+
+snapshot_empty: () => MetricsSnapshot
+snapshot_empty = !=>
+   MetricsSnapshot(
+      0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0,
+      0, 0,
+      0, 0,
+      0, 0, 0, 0, 0
+   )
+
+snapshot_add: MetricsSnapshot, MetricsSnapshot => MetricsSnapshot
+snapshot_add = a, b =>
+   MetricsSnapshot(
+      a.requests_total + b.requests_total,
+      a.status_2xx + b.status_2xx,
+      a.status_3xx + b.status_3xx,
+      a.status_4xx + b.status_4xx,
+      a.status_5xx + b.status_5xx,
+      a.lat_le_1ms + b.lat_le_1ms,
+      a.lat_le_5ms + b.lat_le_5ms,
+      a.lat_le_25ms + b.lat_le_25ms,
+      a.lat_le_100ms + b.lat_le_100ms,
+      a.lat_le_500ms + b.lat_le_500ms,
+      a.lat_gt_500ms + b.lat_gt_500ms,
+      a.active_connections + b.active_connections,
+      a.max_connections + b.max_connections,
+      a.active_blocking_jobs + b.active_blocking_jobs,
+      a.max_blocking_jobs + b.max_blocking_jobs,
+      a.active_outbound_tasks + b.active_outbound_tasks,
+      a.max_outbound_tasks + b.max_outbound_tasks,
+      a.rejected_connections + b.rejected_connections,
+      a.rejected_blocking_jobs + b.rejected_blocking_jobs,
+      a.rejected_outbound_tasks + b.rejected_outbound_tasks,
+      a.timed_out_connections + b.timed_out_connections,
+      a.cancelled_tasks + b.cancelled_tasks,
+      a.outbound_requests_total + b.outbound_requests_total,
+      a.outbound_errors_total + b.outbound_errors_total,
+      a.arena_bytes_active + b.arena_bytes_active,
+      a.arena_bytes_capacity + b.arena_bytes_capacity,
+      a.pg_pool_leased + b.pg_pool_leased,
+      a.pg_pool_idle + b.pg_pool_idle,
+      a.pg_pool_waiters + b.pg_pool_waiters,
+      a.pg_pool_max_conns + b.pg_pool_max_conns,
+      a.pg_pool_waiter_timeouts + b.pg_pool_waiter_timeouts
+   )
+
+snapshot_with_pg_pool: MetricsSnapshot, db::PgPool => MetricsSnapshot
+snapshot_with_pg_pool = snap, pool =>
+   idle' = 0
+   leased' = 0
+   pool.slots @ s =>
+      s.state
+         [Idle] idle' = idle' + 1
+         [Leased] leased' = leased' + 1
+         | _u = 0
+   waiters' = 0
+   pool.waiters @ wt =>
+      !wt.cancelled | waiters' = waiters' + 1
+   snap(
+      pg_pool_leased = leased',
+      pg_pool_idle = idle',
+      pg_pool_waiters = waiters',
+      pg_pool_max_conns = pool.cfg.max_conns,
+      pg_pool_waiter_timeouts = pool.total_waiter_timeouts
+   )
+
+render_prometheus: MetricsSnapshot => String
+render_prometheus = s =>
+   b1 = s.lat_le_1ms
+   b5 = b1 + s.lat_le_5ms
+   b25 = b5 + s.lat_le_25ms
+   b100 = b25 + s.lat_le_100ms
+   b500 = b100 + s.lat_le_500ms
+   binf = b500 + s.lat_gt_500ms
+   b = {1024}
+   b += "# TYPE edvin_requests_total counter\n"
+   b += "edvin_requests_total{class=\"2xx\"} ${str::from_int(s.status_2xx)}\n"
+   b += "edvin_requests_total{class=\"3xx\"} ${str::from_int(s.status_3xx)}\n"
+   b += "edvin_requests_total{class=\"4xx\"} ${str::from_int(s.status_4xx)}\n"
+   b += "edvin_requests_total{class=\"5xx\"} ${str::from_int(s.status_5xx)}\n"
+   b += "# TYPE edvin_request_duration_ms histogram\n"
+   b += "edvin_request_duration_ms_bucket{le=\"1\"} ${str::from_int(b1)}\n"
+   b += "edvin_request_duration_ms_bucket{le=\"5\"} ${str::from_int(b5)}\n"
+   b += "edvin_request_duration_ms_bucket{le=\"25\"} ${str::from_int(b25)}\n"
+   b += "edvin_request_duration_ms_bucket{le=\"100\"} ${str::from_int(b100)}\n"
+   b += "edvin_request_duration_ms_bucket{le=\"500\"} ${str::from_int(b500)}\n"
+   b += "edvin_request_duration_ms_bucket{le=\"+Inf\"} ${str::from_int(binf)}\n"
+   b += "edvin_request_duration_ms_count ${str::from_int(s.requests_total)}\n"
+   b += "# TYPE edvin_active_connections gauge\n"
+   b += "edvin_active_connections ${str::from_int(s.active_connections)}\n"
+   b += "edvin_max_connections ${str::from_int(s.max_connections)}\n"
+   b += "edvin_active_blocking_jobs ${str::from_int(s.active_blocking_jobs)}\n"
+   b += "edvin_active_outbound_tasks ${str::from_int(s.active_outbound_tasks)}\n"
+   b += "# TYPE edvin_rejected_total counter\n"
+   b += "edvin_rejected_total{kind=\"connection\"} ${str::from_int(s.rejected_connections)}\n"
+   b += "edvin_rejected_total{kind=\"blocking_job\"} ${str::from_int(s.rejected_blocking_jobs)}\n"
+   b += "edvin_rejected_total{kind=\"outbound_task\"} ${str::from_int(s.rejected_outbound_tasks)}\n"
+   b += "edvin_timed_out_connections_total ${str::from_int(s.timed_out_connections)}\n"
+   b += "edvin_cancelled_tasks_total ${str::from_int(s.cancelled_tasks)}\n"
+   b += "edvin_outbound_requests_total ${str::from_int(s.outbound_requests_total)}\n"
+   b += "edvin_outbound_errors_total ${str::from_int(s.outbound_errors_total)}\n"
+   b += "edvin_arena_bytes_active ${str::from_int(s.arena_bytes_active)}\n"
+   b += "edvin_arena_bytes_capacity ${str::from_int(s.arena_bytes_capacity)}\n"
+   b += "edvin_pg_pool_leased ${str::from_int(s.pg_pool_leased)}\n"
+   b += "edvin_pg_pool_idle ${str::from_int(s.pg_pool_idle)}\n"
+   b += "edvin_pg_pool_waiters ${str::from_int(s.pg_pool_waiters)}\n"
+   b += "edvin_pg_pool_max_conns ${str::from_int(s.pg_pool_max_conns)}\n"
+   b += "edvin_pg_pool_waiter_timeouts_total ${str::from_int(s.pg_pool_waiter_timeouts)}\n"
+   +b
+
+render_metrics_json: MetricsSnapshot => String
+render_metrics_json = snap =>
+   json::encode(MetricsSnapshot, snap)

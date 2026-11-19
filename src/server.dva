@@ -10,6 +10,7 @@
 #use net
 #use ./worker
 #use ./conn
+#use ./observability
 
 #public
 
@@ -178,6 +179,14 @@ server_stats = srv =>
       rejected_outbound_tasks = rej_o',
       timed_out_connections = tout'
    )
+
+// Aggregates bounded-cardinality request, latency, pool, cancellation, and arena metrics across all workers.
+server_metrics: Server => observability::MetricsSnapshot
+server_metrics = srv =>
+   acc' = observability::snapshot_empty!
+   srv.workers @ w =>
+      acc' = observability::snapshot_add(acc', worker::worker_metrics(w))
+   acc'
 
 // Stops accepting new connections across all workers, closes idle keep-alive sockets,
 // and marks in-flight requests to close after their current response completes.

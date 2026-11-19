@@ -163,6 +163,15 @@ Edvin's target-neutral `edvin::contract` module (`src/contract.dva`, zero `vid` 
   - Unnamed positional tuple fields (`(Int, String)` without field names),
   - Two-sided non-optional ramification types (`< A | B >` where `B != ()`; optional `< T | >` is supported).
 
+## Structured Request Errors, Redacted Logs, Metrics & Tracing (`DVA-89`)
+
+Edvin provides built-in, bounded-overhead observability (`src/observability.dva`):
+
+- **Request ID Propagation (`with_request_id`, `with_observability`, `request_id`, `owned_request_id`)**: Validates incoming `X-Request-Id` headers (`[A-Za-z0-9._-]`, 1–128 chars) or mints a fresh 128-bit random hex ID, echoes `X-Request-Id` on both success and error responses, and automatically injects `X-Request-Id` into suspended outbound `TaskStep(AwaitHttp)` requests on the worker loop.
+- **Structured Secret-Safe Errors & Redacted JSON Logs (`AppError`, `error_to_response`, `format_log_json`, `redact_value`, `redact_inline_secrets`)**: Maps application errors consistently to JSON responses without ever leaking `internal_detail` or secrets on `5xx` responses; structured JSON logs automatically redact sensitive keys (`password`, `secret`, `token`, `authorization`, `cookie`, `api_key`, `dsn`, `jwt`, `session`, etc.) and inline `Bearer`/`Basic`/DSN credentials.
+- **Bounded-Cardinality Metrics & Worker Aggregation (`edvin::server_metrics`, `snapshot_with_pg_pool`, `render_prometheus`, `render_metrics_json`)**: Fixed-cardinality per-worker counters (zero per-request heap allocations, zero per-URL or per-request-ID label explosion) track status classes (`2xx`/`3xx`/`4xx`/`5xx`), latency histogram buckets (`<=1ms`..`>500ms`), active connections/jobs/tasks, rejections, timeouts, task cancellations, outbound counts/errors, active/capacity arena bytes, and optional `db::PgPool` occupancy. Multi-worker servers aggregate per-worker counters via `observability::snapshot_add` (and multi-process deployments aggregate per-process Prometheus/JSON snapshots at the scraper or parent boundary).
+- **Tracing Hooks (`TraceHook`, `SpanRecord`, `TraceEvent`)**: `with_observability` emits `RequestStart`, `RequestEnd`, and `Error` spans carrying the propagated `request_id`, route, status, and duration to user-provided tracing sinks.
+
 ## Standalone Server Quickstart
 
 ### Build
