@@ -15,15 +15,13 @@
    calloc : (count: Int, size: Int) => Addr
    memcmp : (s1: Addr, s2: Addr, n: Int) => i32
 
-#private
-
-#type(packed) OpenHow (
+#private #type(packed) OpenHow (
    flags:   u64,
    mode:    u64,
    resolve: u64
 )
 
-#type(packed) StatRaw (
+#private #type(packed) FstatRaw (
    st_dev:     Int,
    st_ino:     Int,
    st_nlink:   u64,
@@ -46,7 +44,7 @@
    resv3:      i64
 )
 
-#type(packed) CacheSlotHeader (
+#private #type(packed) CacheSlotHeader (
    key_len:      Int,
    root_fd:      Int,
    size:         Int,
@@ -155,7 +153,7 @@ fstat_file = fd =>
    fd < 0
       | <- "Invalid descriptor" +>
       |
-         st = StatRaw(0, 0, 0u64, 0u32, 0u32, 0u32, 0u32, 0u64, 0, 0i64, 0i64, 0, 0, 0, 0, 0, 0, 0i64, 0i64, 0i64)
+         st = FstatRaw(0, 0, 0u64, 0u32, 0u32, 0u32, 0u32, 0u64, 0, 0i64, 0i64, 0, 0, 0, 0, 0, 0, 0i64, 0i64, 0i64)
          rc = cabi::c_int(libc::fstat(fd, &st))
          rc < 0
             | <- "fstat failed" +>
@@ -613,15 +611,3 @@ serve_opened_file_cached = cache, root_fd, fd, file_path, meta, head, in_buf =>
                            (status = 200, headers = hdrs200, body = http::ResponseBody(Bytes, file_bytes))
                         | http::response_error(500, _)
 
-str_contains: String, String => <>
-str_contains = s, sub =>
-   slen = ?s
-   sublen = ?sub
-   slen < sublen | --| <->
-   found' = <->
-   (slen - sublen + 1) @ i =>
-      s(i..i + sublen) == sub
-         |
-            found' = <+>
-            -->
-   found'

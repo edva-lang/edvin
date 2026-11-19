@@ -9,6 +9,7 @@
 #use ./ring_buf
 #use ./parser
 #use ./http
+#use ./handler
 
 #public
 
@@ -21,6 +22,14 @@
    Closed
 >
 
+#type TaskState <
+   Idle,
+   Active,
+   Suspended,
+   Cancelling,
+   Completed
+>
+
 // Enum construction allocates in the current arena. Reuse immutable states so
 // resets, closure, and slot reuse never accumulate values in the worker arena.
 state_reading_head = ConnState(ReadingHead)
@@ -30,8 +39,18 @@ state_waiting_handler = ConnState(WaitingHandler)
 state_websocket = ConnState(WebSocket)
 state_closed = ConnState(Closed)
 
+task_state_idle = TaskState(Idle)
+task_state_active = TaskState(Active)
+task_state_suspended = TaskState(Suspended)
+task_state_cancelling = TaskState(Cancelling)
+task_state_completed = TaskState(Completed)
+
 noop_ws_cb: String => < String | >
 noop_ws_cb = msg => <-->
+
+noop_task_next: handler::OutboundOutcome => handler::TaskStep
+noop_task_next = outc =>
+   handler::TaskStep(Done, http::response_error(500, "No active task continuation"))
 
 #type TimeSpec (
    sec: Int,
@@ -65,7 +84,21 @@ noop_ws_cb = msg => <-->
    is_websocket: <>,
    ws_closing: <>,
    ws_cb: (String => < String | >),
-   req_arena: mem::Arena
+   req_arena: mem::Arena,
+   // DVA-84 / DVA-85: request/task ownership, cancellation-safe lifetimes, and outbound I/O state
+   task_gen: Int,
+   task_state: TaskState,
+   task_cleanup: < (() => ()) | >,
+   task_cleanup_ran: <>,
+   cleanup_count: Int,
+   outbound_fd: Int,
+   outbound_pending_ops: Int,
+   outbound_gen: Int,
+   outbound_deadline_ms: Int,
+   outbound_out_buf: Builder,
+   outbound_out_pos: Int,
+   outbound_in_buf: Builder,
+   outbound_next: (handler::OutboundOutcome => handler::TaskStep)
 )
 
 #type Connections Connection{}
@@ -95,6 +128,10 @@ monotonic_sec: () => Int
 monotonic_sec = !=>
    // Monotonic clock (CLOCK_MONOTONIC); never mix wall-clock time into deadlines.
    time::mono_ms! / 1000
+
+monotonic_ms: () => Int
+monotonic_ms = !=>
+   time::mono_ms!
 
 conn_new: Int, Int, Int, parser::ParserLimits => < Connection | String >
 conn_new = fd, cid, in_cap, limits =>
@@ -130,8 +167,98 @@ conn_new = fd, cid, in_cap, limits =>
       is_websocket = <->,
       ws_closing = <->,
       ws_cb = noop_ws_cb,
-      req_arena = arena_mem
+      req_arena = arena_mem,
+      task_gen = 0,
+      task_state = task_state_idle,
+      task_cleanup = <-->,
+      task_cleanup_ran = <->,
+      cleanup_count = 0,
+      outbound_fd = -1,
+      outbound_pending_ops = 0,
+      outbound_gen = 0,
+      outbound_deadline_ms = 0,
+      outbound_out_buf = {8192},
+      outbound_out_pos = 0,
+      outbound_in_buf = {8192},
+      outbound_next = noop_task_next
    ) ->
+
+// Runs the connection's registered task cleanup callback at most once per task lifecycle.
+conn_run_task_cleanup: Connection => ()
+conn_run_task_cleanup = c =>
+   c.task_cleanup_ran | --|
+   c.task_cleanup_ran = <+>
+   c.task_cleanup | cb =>
+      c.cleanup_count = c.cleanup_count + 1
+      cb!
+   c.task_cleanup = <-->
+
+// Begins a new request task on a connection, advancing task_gen and installing an optional
+// cleanup callback. Returns the new task generation.
+conn_begin_task: Connection, < (() => ()) | > => Int
+conn_begin_task = c, cleanup_opt =>
+   c.task_gen = c.task_gen + 1
+   c.task_state = task_state_active
+   c.task_cleanup = cleanup_opt
+   c.task_cleanup_ran = <->
+   c.outbound_gen = c.task_gen
+   c.task_gen
+
+// Transitions an active task into Suspended state while awaiting an outbound descriptor
+// with an absolute monotonic millisecond deadline.
+conn_suspend_task: Connection, Int, Int, (handler::OutboundOutcome => handler::TaskStep), < (() => ()) | > => ()
+conn_suspend_task = c, out_fd, deadline_ms, next_fn, cleanup_opt =>
+   cleanup_opt | cb =>
+      c.task_cleanup = <+ cb +>
+      c.task_cleanup_ran = <->
+   c.outbound_fd = out_fd
+   c.outbound_deadline_ms = deadline_ms
+   c.outbound_gen = c.task_gen
+   c.outbound_next = next_fn
+   c.task_state = task_state_suspended
+   c.state = state_waiting_handler
+
+// Marks a task as completed and runs its cleanup callback once if registered.
+conn_complete_task: Connection => ()
+conn_complete_task = c =>
+   conn_run_task_cleanup(c)
+   c.outbound_fd !< 0
+      |
+         c.outbound_pending_ops > 0
+            | libc::shutdown(c.outbound_fd, 2)
+            |
+               libc::close(c.outbound_fd)
+               c.outbound_fd = -1
+   c.outbound_deadline_ms = 0
+   c.outbound_next = noop_task_next
+   c.task_state = task_state_completed
+
+// Cancels an in-flight or suspended task on a connection:
+// - Runs task cleanup exactly once
+// - Advances task_gen so any late outbound completion from the cancelled generation is rejected
+// - Wakes or closes the outbound socket (retaining the fd number if kernel SQEs are still pending)
+conn_cancel_task: Connection => ()
+conn_cancel_task = c =>
+   c.task_state [Idle, Completed] | --|
+   c.task_state = task_state_cancelling
+   conn_run_task_cleanup(c)
+   c.task_gen = c.task_gen + 1
+   c.outbound_deadline_ms = 0
+   c.outbound_next = noop_task_next
+   c.outbound_fd !< 0
+      |
+         c.outbound_pending_ops > 0
+            | libc::shutdown(c.outbound_fd, 2)
+            |
+               libc::close(c.outbound_fd)
+               c.outbound_fd = -1
+   c.outbound_pending_ops == 0 | c.task_state = task_state_idle
+
+// Verifies whether an outbound completion matching expected_gen is still valid for this connection.
+// Rejects completions if the connection closed, the task was cancelled, or task_gen advanced.
+conn_verify_outbound_completion: Connection, Int => <>
+conn_verify_outbound_completion = c, expected_gen =>
+   c.registered && !is_closed(c) && (c.task_state [Suspended]) && c.task_gen == expected_gen && c.outbound_gen == expected_gen
 
 // Reuse ordinary response storage only after send completion. Drop oversized
 // builders so subsequent small responses do not retain their large capacity.
@@ -144,16 +271,38 @@ reset_output = c =>
             c.out_buf = {65536}
          )
       | ?out = 0
+   ob_out = c.outbound_out_buf
+   ?ob_out > 65536
+      |
+         mem::escape( !=>
+            c.outbound_out_buf = {8192}
+         )
+      | ?ob_out = 0
+   ob_in = c.outbound_in_buf
+   ?ob_in > 65536
+      |
+         mem::escape( !=>
+            c.outbound_in_buf = {8192}
+         )
+      | ?ob_in = 0
+   c.outbound_out_pos = 0
 
 // Resets connection state to receive the next keep-alive request.
 conn_reset_for_next: Connection => ()
 conn_reset_for_next = c =>
+   conn_complete_task(c)
+   c.task_gen = c.task_gen + 1
+   c.task_state = task_state_idle
    c.state = state_reading_head
-   // Do not retain the physical pages of a large upload/response on keep-alive.
-   c.parser.body_consumed > 65536 || ?c.out_buf > 65536
-      | mem::release(c.req_arena)
-   mem::restore_to(c.req_arena, 0)
-   mem::with(c.req_arena, !=> parser::reset_for_next(c.parser))
+   // Drain-before-release invariant (DVA-84): only release or rewind req_arena when no
+   // kernel or outbound operations remain in flight.
+   c.pending_ops == 0 && c.outbound_pending_ops == 0
+      |
+         // Do not retain the physical pages of a large upload/response on keep-alive.
+         c.parser.body_consumed > 65536 || ?c.out_buf > 65536 || ?c.outbound_in_buf > 65536
+            | mem::release(c.req_arena)
+         mem::restore_to(c.req_arena, 0)
+         mem::with(c.req_arena, !=> parser::reset_for_next(c.parser))
    reset_output(c)
    c.out_pos = 0
    c.requests_served = c.requests_served + 1
@@ -169,6 +318,7 @@ conn_reset_for_next = c =>
 // Closes socket and marks connection as Closed.
 conn_close: Connection => ()
 conn_close = c =>
+   conn_cancel_task(c)
    c.state = state_closed
    c.job_fd !< 0 | libc::close(c.job_fd)
    c.job_fd = -1
@@ -178,19 +328,29 @@ conn_close = c =>
    c.ws_cb = noop_ws_cb
    c.fd !< 0 | libc::close(c.fd)
    c.fd = -1
+   c.outbound_fd !< 0 && c.outbound_pending_ops == 0
+      |
+         libc::close(c.outbound_fd)
+         c.outbound_fd = -1
    c.file_fd !< 0
       |
          libc::close(c.file_fd)
          c.file_fd = -1
    c.file_offset = 0
    c.file_remaining = 0
-   mem::restore_to(c.req_arena, 0)
+   // Drain-before-release: only rewind req_arena once all pending I/O and outbound I/O have drained.
+   c.pending_ops == 0 && c.outbound_pending_ops == 0
+      |
+         c.parser.body_consumed > 65536 || ?c.out_buf > 65536 || ?c.outbound_in_buf > 65536
+            | mem::release(c.req_arena)
+         mem::restore_to(c.req_arena, 0)
 
 // Final teardown only, after removal and retirement of every kernel operation.
 // Ordinary connection closure keeps the arena for slot reuse.
 conn_destroy: Connection => ()
 conn_destroy = c =>
-   c.registered || c.pending_ops > 0 || c.req_arena.raw == sys::addr_null | --|
+   c.registered || c.pending_ops > 0 || c.outbound_pending_ops > 0 || c.req_arena.raw == sys::addr_null | --|
+   conn_run_task_cleanup(c)
    mem::destroy(c.req_arena)
    c.req_arena = mem::Arena(sys::addr_null, 0)
 
@@ -240,6 +400,15 @@ table_add = tbl, fd, in_cap, limits =>
          c.is_websocket = <->
          c.ws_closing = <->
          c.ws_cb = noop_ws_cb
+         c.task_gen = c.task_gen + 1
+         c.task_state = task_state_idle
+         c.task_cleanup = <-->
+         c.task_cleanup_ran = <->
+         c.outbound_fd = -1
+         c.outbound_pending_ops = 0
+         c.outbound_gen = c.task_gen
+         c.outbound_deadline_ms = 0
+         c.outbound_next = noop_task_next
          tbl.active_count = tbl.active_count + 1
          <+ c ->
       |
@@ -292,6 +461,12 @@ table_begin_io = tbl, c =>
    c.pending_ops = c.pending_ops + 1
    tbl.pending_count = tbl.pending_count + 1
 
+// Counts a queued outbound I/O operation (connect poll, send, or recv) on `c.outbound_fd`.
+table_begin_outbound_io: ConnTable, Connection => ()
+table_begin_outbound_io = tbl, c =>
+   c.outbound_pending_ops = c.outbound_pending_ops + 1
+   tbl.pending_count = tbl.pending_count + 1
+
 // Account for a single outstanding operation before interpreting its result.
 // A closed slot is released only when the kernel no longer owns its buffers.
 table_complete: ConnTable, Int => < Connection | >
@@ -306,7 +481,33 @@ table_complete = tbl, cid =>
    tbl.pending_count = tbl.pending_count - 1
    !c.registered
       |
-         c.pending_ops == 0 | table_release(tbl, c)
+         c.pending_ops == 0 && c.outbound_pending_ops == 0 | table_release(tbl, c)
+         <-->
+      | <+ c +>
+
+// Accounts for a single outstanding outbound I/O operation before interpreting its result.
+// Releases the outbound descriptor when `outbound_pending_ops` drains to 0 during cancellation,
+// and releases a closed connection slot only when both `pending_ops` and `outbound_pending_ops` are 0.
+table_complete_outbound: ConnTable, Int => < Connection | >
+table_complete_outbound = tbl, cid =>
+   cid ![1...(1 .<. 48) - 1] |-->
+   slot = (cid .&. 0xffff) - 1
+   slot ![0..?tbl.conns] |-->
+   c = tbl.conns(slot)!!
+   c.conn_id != cid |-->
+   c.outbound_pending_ops !> 0 |-->
+   c.outbound_pending_ops = c.outbound_pending_ops - 1
+   tbl.pending_count = tbl.pending_count - 1
+   c.outbound_pending_ops == 0 && (c.task_state [Cancelling, Completed, Idle] || !c.registered)
+      |
+         c.outbound_fd !< 0
+            |
+               libc::close(c.outbound_fd)
+               c.outbound_fd = -1
+         c.task_state [Cancelling] | c.task_state = task_state_idle
+   !c.registered
+      |
+         c.pending_ops == 0 && c.outbound_pending_ops == 0 | table_release(tbl, c)
          <-->
       | <+ c +>
 
@@ -317,13 +518,15 @@ table_remove = tbl, cid =>
    c_opt | c =>
       !c.registered | --|
       c.registered = <->
+      conn_cancel_task(c)
       c.job_pid > 0 | os::kill_pid(c.job_pid, 9)
       c.job_fd !< 0 | libc::shutdown(c.job_fd, 2)
       c.state = state_closed
       tbl.active_count = tbl.active_count - 1
-      c.pending_ops > 0
+      c.pending_ops > 0 || c.outbound_pending_ops > 0
          |
             // Wake pending socket I/O but retain the descriptor: queued SQEs
             // must not target an unrelated socket that reuses its fd number.
-            c.fd !< 0 | libc::shutdown(c.fd, 2)
+            c.fd !< 0 && c.pending_ops > 0 | libc::shutdown(c.fd, 2)
+            c.outbound_fd !< 0 && c.outbound_pending_ops > 0 | libc::shutdown(c.outbound_fd, 2)
          | table_release(tbl, c)

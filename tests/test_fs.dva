@@ -16,6 +16,9 @@ assert: <>, String => ()
 assert = cond, msg =>
    test::check(cond, msg)
 
+str_starts_with: String, String => <>
+str_starts_with = s, prefix => str::starts_with(s, prefix)
+
 main: () => Int
 main = !=>
    assert(fs::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT")!! == 784111777, "standard HTTP date")
@@ -274,8 +277,5 @@ main = !=>
    libc::system("rm -rf " + test_dir)
    test::finish!
    0
-
-str_starts_with: String, String => <>
-str_starts_with = s, prefix => str::starts_with(s, prefix)
 
 main!

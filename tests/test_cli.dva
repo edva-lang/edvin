@@ -17,6 +17,12 @@ assert: <>, String => ()
 assert = cond, msg =>
    test::check(cond, msg)
 
+str_starts_with: String, String => <>
+str_starts_with = s, prefix => str::starts_with(s, prefix)
+
+str_contains: String, String => <>
+str_contains = s, sub => str::contains(s, sub)
+
 hello_handler: handler::RequestContext => handler::FastOutcome
 hello_handler = ctx =>
    name_opt = router::get_param(ctx.params, "name")
@@ -159,11 +165,5 @@ main = !=>
    libc::unlink(log_tmp)
    test::finish!
    0
-
-str_starts_with: String, String => <>
-str_starts_with = s, prefix => str::starts_with(s, prefix)
-
-str_contains: String, String => <>
-str_contains = s, sub => str::contains(s, sub)
 
 main!

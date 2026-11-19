@@ -85,6 +85,47 @@ edva pkg build my_app
 
 For full documentation on extractors, JSON/form bodies, responses, signed/encrypted cookies, middleware, WebSockets, dynamic PNG/QOI images (`std/img`), persistent key-value storage (`std/kv`), `@vid/web` HTML templating, and client-side WebAssembly frontends (`@vid/browser` + `vid::loader_script`), see the [Web Application Development Guide](WEBAPP_DEVELOPMENT.md) and the runnable [WebSocket Demo (`examples/websocket_demo.dva`)](examples/websocket_demo.dva).
 
+## Request/Task Ownership, Cancellation-Safe Lifetimes & Suspendable Outbound I/O
+
+Edvin defines explicit ownership and cancellation rules (`DVA-84` / `DVA-85`) so handlers can suspend across nonblocking outbound HTTP/1.1 operations on the worker's `io_uring` loop without head-of-line blocking, stale memory access, or leaked arenas:
+
+### 1. Request Buffer vs. Task Arena Ownership (`detach_request`)
+- **`RequestContext` (Borrowed Request Window)**: During initial synchronous handler invocation, `ctx.raw_buf` and `ctx.head.headers` (`HeaderSpans`) borrow directly from the connection's circular `RingBuf`.
+- **`OwnedRequest` (`detach_request(ctx)`)**: Any state that must outlive the initial synchronous turn (across `TaskStep(AwaitHttp, ...)` suspension points or isolated `BlockingHandler` execution) is transferred via `detach_request(ctx)`. `detach_request` deep-copies the request path, query, raw target, route parameters, extracted headers (`owned_header_opt`, `owned_param_opt`), and body into `c.req_arena` and clears `head.headers` (`HeaderSpans()`) so borrowed `RingBuf` offsets cannot escape or be indexed after `RingBuf` compaction.
+- **Drain-Before-Release Arena Invariant**: A connection's `req_arena` and slot in `ConnTable` are never rewound, released, or reused while **either** client socket operations (`c.pending_ops > 0`) **or** outbound I/O operations (`c.outbound_pending_ops > 0`) remain in flight in the kernel.
+- **Monotonic Task Generation & Single Cleanup**: Every task dispatch, keep-alive reset, slot reuse, timeout, or disconnect advances `c.task_gen` and transitions `c.task_state` (`Idle`, `Active`, `Suspended`, `Cancelling`, `Completed`). Late completions from cancelled or timed-out outbound operations are deterministically rejected via `conn_verify_outbound_completion(c, expected_gen)`. Optional task cleanup callbacks (`task_await_http_with_cleanup`) are guaranteed to run **at most once** per task lifecycle.
+
+### 2. Suspendable Handlers (`TaskStep`) Without Language Syntax Changes
+Explicit state-machine steps (`TaskStep`: `Done(Response)` | `AwaitHttp(AwaitHttpSpec)`) compose directly with existing `FastHandler`, `AppHandler`, and `BlockingHandler` routes without requiring coroutine/async language syntax:
+- Each suspension point is an explicit function continuation `OutboundOutcome => TaskStep` allocated in `c.req_arena`.
+- Returning `task_await_http(req, next)` from a `next` continuation chains arbitrarily many sequential outbound HTTP/1.1 calls per client request on the worker's `io_uring` ring (`OP_OUTBOUND_CONNECT_TAG`, `OP_OUTBOUND_SEND_TAG`, `OP_OUTBOUND_RECV_TAG`) while unrelated requests on the same worker continue progressing.
+- Concurrent suspended outbound tasks per worker are bounded by `w.max_outbound_tasks` (default `64`, returning `503 Service Unavailable` when full), and per-hop deadlines (`with_outbound_timeout(req, ms)`) resume the handler with `OutboundOutcome(Timeout)` when an upstream stalls.
+
+```dva
+#use(import) @edvin
+
+fetch_profile: RequestContext => TaskStep
+fetch_profile = ctx =>
+   owned = detach_request(ctx)
+   uid = owned_param_opt(owned, "id") |_| "0"
+   req1 = outbound_get("127.0.0.1", 9001, "/auth/${uid}")
+      $> with_outbound_timeout(1500)
+   task_await_http(req1,
+      [Response r1]
+         req2 = outbound_post("127.0.0.1", 9002, "/enrich", "application/json", "{\"uid\":\"${uid}\"}")
+         task_await_http(req2,
+            [Response r2] task_done(ok_json("{\"status\":\"ok\"}"))
+            [Timeout]     task_done(with_status(ok_text("Upstream enrich timeout"), 504))
+            |             task_done(with_status(ok_text("Upstream enrich error"), 502))
+         )
+      [Timeout] task_done(with_status(ok_text("Upstream auth timeout"), 504))
+      |         task_done(with_status(ok_text("Upstream auth error"), 502))
+   )
+
+a = app("127.0.0.1", 8080)
+get_task(a, "/profile/:id", fetch_profile)
+```
+
 ## Standalone Server Quickstart
 
 ### Build

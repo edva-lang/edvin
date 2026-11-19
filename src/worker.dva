@@ -28,7 +28,12 @@ OP_RECV_TAG = 2
 OP_SEND_TAG = 3
 OP_POLL_TAG = 4
 OP_JOB_TAG = 5
+OP_OUTBOUND_CONNECT_TAG = 6
+OP_OUTBOUND_SEND_TAG = 7
+OP_OUTBOUND_RECV_TAG = 8
 MAX_BLOCKING_RESPONSE = 16777216
+MAX_OUTBOUND_RESPONSE = 16777216
+EINPROGRESS = 115
 
 #type Jobs Int{}
 
@@ -69,6 +74,8 @@ get_conn_id = ud => ud .&. 0xFFFFFFFFFFFF
    registry: handler::Registry,
    jobs: Jobs,
    job_count: Int,
+   outbound_count: Int,
+   max_outbound_tasks: Int,
    metadata_cache: fs::MetaCache,
    accept_pending: <>,
    accept_retry_at: Int,
@@ -107,6 +114,8 @@ worker_new = wid, cpuid, cfg, reg =>
                   registry = reg,
                   jobs = jobs,
                   job_count = 0,
+                  outbound_count = 0,
+                  max_outbound_tasks = 64,
                   metadata_cache = fs::meta_cache_new(256),
                   accept_pending = <->,
                   accept_retry_at = 0,
@@ -358,6 +367,9 @@ dispatch_request = w, c, head =>
                            serializer::serialize_into(ws_up.res, <+ head +>, c.out_buf)
                            c.state = conn::state_writing_response
                            submit_send(w, c)
+                        [Suspend step]
+                           conn::conn_begin_task(c, <-->)
+                           start_task_step(w, c, head, site.host, r.name, step)
                         |
                            log_access(head.method, head.path, site.host, r.name, 501)
                            res_unsupp = http::response_error(501, "Streaming not yet supported")
@@ -374,8 +386,8 @@ dispatch_request = w, c, head =>
                b_opt = r.blocking_cb | b => <+ b +> | handler::get_blocking(w.registry, r.handler_name)
                b_opt
                   | b_fn =>
-                     body_str = +c.request_body
-                     req = (head = head, params = params, body = body_str)
+                     ctx = (head = head, params = params, raw_buf = c.in_buf, body = +c.request_body)
+                     req = handler::detach_request(ctx)
                      start_blocking(w, c, b_fn, req)
                   |
                      log_access(head.method, head.path, site.host, r.name, 500)
@@ -715,13 +727,20 @@ handle_cqe = w, ud, res =>
       [3] handle_send(w, cid, res)
       [4] handle_poll(w, cid, res)
       [5] handle_job(w, cid, res)
+      [6] handle_outbound_connect(w, cid, res)
+      [7] handle_outbound_send(w, cid, res)
+      [8] handle_outbound_recv(w, cid, res)
       | --|
 
-// Checks connection deadlines (keep-alive idle timeout, header timeout, body timeout)
-// and closes connections that have exceeded their deadline. Returns closed count.
+// Checks connection deadlines (keep-alive idle timeout, header timeout, body timeout,
+// blocking job deadline, and outbound HTTP task deadline).
+// For suspended outbound tasks whose deadline has expired, resumes their continuation
+// with OutboundOutcome(Timeout) instead of dropping the client connection.
+// Returns count of connections closed or timed out.
 worker_check_timeouts: Worker, Int => Int
 worker_check_timeouts = w, now =>
    closed_count' = 0
+   now_ms = conn::monotonic_ms!
    w.conns.conns @ c =>
       !conn::is_closed(c)
          |
@@ -738,13 +757,24 @@ worker_check_timeouts = w, now =>
                 [ReadingBody]
                    timed_out' = elapsed !< w.config.limits.body_no_progress_timeout
                 [WaitingHandler]
-                   timed_out' = now - c.job_started_ts !< w.config.limits.blocking_handler_deadline
+                   c.task_state [Suspended]
+                      |
+                         expired_ms = c.outbound_deadline_ms > 0 && now_ms !< c.outbound_deadline_ms
+                         expired_sec = c.outbound_deadline_ms > 0 && (now * 1000) !< c.outbound_deadline_ms
+                         (expired_ms || expired_sec)
+                            |
+                               resume_outbound_timeout(w, c)
+                               closed_count' = closed_count' + 1
+                      |
+                         timed_out' = now - c.job_started_ts !< w.config.limits.blocking_handler_deadline
                 [WritingResponse]
                    timed_out' = elapsed !< w.config.limits.time_to_complete_headers
                 [WebSocket]
                    timed_out' = elapsed !< w.config.limits.keep_alive_idle_timeout
             timed_out'
                |
+                  c.task_state [Suspended] && w.outbound_count > 0
+                     | w.outbound_count = w.outbound_count - 1
                   conn::table_remove(w.conns, c.conn_id)
                   closed_count' = closed_count' + 1
    closed_count'
@@ -767,7 +797,11 @@ worker_next_deadline = w, now =>
                 [ReadingBody]
                    due' = c.last_active_ts + w.config.limits.body_no_progress_timeout
                 [WaitingHandler]
-                   due' = c.job_started_ts + w.config.limits.blocking_handler_deadline
+                   c.task_state [Suspended] && c.outbound_deadline_ms > 0
+                      |
+                         due' = (c.outbound_deadline_ms + 999) / 1000
+                      |
+                         due' = c.job_started_ts + w.config.limits.blocking_handler_deadline
                 [WritingResponse]
                    due' = c.last_active_ts + w.config.limits.time_to_complete_headers
                 [WebSocket]
@@ -839,6 +873,7 @@ worker_close = w =>
    0.. @
       w.conns.pending_count == 0 && !w.accept_pending | -->
       worker_step(w, 1)
+   w.outbound_count = 0
    // Children never own the parent's descriptors or arenas. Reap all killed
    // jobs on teardown; ordinary event-loop reaping is strictly nonblocking.
    ?w.jobs @ i =>
@@ -1008,3 +1043,342 @@ handle_job = w, cid, n =>
                         submit_send(w, c)
                      | submit_job_recv(w, c)
       mem::set_current(prev)
+
+// --- Suspendable Handlers & Worker-Integrated Outbound HTTP/1.1 I/O (DVA-84 / DVA-85) ---
+
+serialize_outbound_request: handler::OutboundRequest, Builder => ()
+serialize_outbound_request = req, out =>
+   ?out = 0
+   path_str = ?req.path > 0 | req.path | "/"
+   host_hdr = req.port [80, 443]
+      | req.host
+      | "${req.host}:${str::from_int(req.port)}"
+   out += "${http::method_to_str(req.method)} ${path_str} HTTP/1.1\r\n"
+   out += "Host: ${host_hdr}\r\n"
+   out += "Connection: close\r\n"
+   has_cl' = <->
+   req.headers @ h =>
+      str::lower(h.name) == "content-length" | has_cl' = <+>
+      out += "${h.name}: ${h.value}\r\n"
+   !has_cl' && (?req.body > 0 || (req.method [Post, Put, Patch]))
+      | out += "Content-Length: ${str::from_int(?req.body)}\r\n"
+   out += "\r\n"
+   ?req.body > 0 | out += req.body
+
+// Parses an outbound HTTP/1.1 response buffer:
+// - Returns `<+ <+ Response +> ->` when headers and the expected body are complete.
+// - Returns `<+ <--> ->` when more bytes are still needed (`eof == <->`).
+// - Returns `<- reason +>` on malformed HTTP/1.1 framing or truncated body at EOF.
+parse_outbound_response: String, <> => < < http::Response | > | String >
+parse_outbound_response = raw, is_eof =>
+   rlen = ?raw
+   // Locate "\r\n\r\n" header terminator
+   hdr_end' = -1
+   i' = 0
+   0.. @
+      i' + 3 !< rlen | -->
+      (raw(i') == '\r && raw(i' + 1) == '\n && raw(i' + 2) == '\r && raw(i' + 3) == '\n)
+         |
+            hdr_end' = i'
+            -->
+      i' = i' + 1
+   hdr_end' < 0
+      |
+         is_eof
+            | --| <- "Truncated upstream HTTP response headers" +>
+            | --| <+ <--> ->
+   body_start = hdr_end' + 4
+   // Parse status line "HTTP/1.x NNN Reason\r\n"
+   line_end' = -1
+   j' = 0
+   0.. @
+      j' + 1 !< hdr_end' | -->
+      (raw(j') == '\r && raw(j' + 1) == '\n)
+         |
+            line_end' = j'
+            -->
+      j' = j' + 1
+   status_line_end = line_end' < 0 | hdr_end' | line_end'
+   status_line = raw(0..status_line_end)
+   !str::starts_with(status_line, "HTTP/1.") || ?status_line < 12
+      | --| <- "Invalid upstream HTTP status line" +>
+   d0 = status_line(9) - '0
+   d1 = status_line(10) - '0
+   d2 = status_line(11) - '0
+   (d0 ![0...9] || d1 ![0...9] || d2 ![0...9])
+      | --| <- "Invalid upstream HTTP status code" +>
+   status_code = d0 * 100 + d1 * 10 + d2
+   // Parse headers
+   hdrs = http::Headers()
+   content_len' = -1
+   pos' = line_end' < 0 | hdr_end' | line_end' + 2
+   0.. @
+      pos' !< hdr_end' | -->
+      nl' = hdr_end'
+      k' = pos'
+      0.. @
+         k' + 1 !< hdr_end' | -->
+         (raw(k') == '\r && raw(k' + 1) == '\n)
+            |
+               nl' = k'
+               -->
+         k' = k' + 1
+      hline = raw(pos'..nl')
+      colon' = -1
+      hline @ ch_, ci =>
+         ch_ == ': && colon' < 0 | colon' = ci
+      colon' > 0
+         |
+            hname = str::trim(hline(0..colon'))
+            hval = str::trim(hline(colon' + 1..))
+            hdrs += (hname, hval)
+            str::lower(hname) == "content-length"
+               |
+                  handler::parse_int_strict(hval)
+                     | cl =>
+                        cl < 0 | --| <- "Negative upstream Content-Length" +>
+                        content_len' = cl
+                     | --| <- "Malformed upstream Content-Length" +>
+      pos' = nl' + 2
+   avail_body = rlen - body_start
+   content_len' !< 0
+      |
+         avail_body < content_len'
+            |
+               is_eof
+                  | --| <- "Upstream closed before Content-Length bytes arrived" +>
+                  | --| <+ <--> ->
+         body_str = content_len' == 0 | "" | raw(body_start..(body_start + content_len'))
+         res = (
+            status = status_code,
+            headers = hdrs,
+            body = (content_len' == 0 | http::ResponseBody(Empty) | http::ResponseBody(Bytes, body_str))
+         )
+         <+ <+ res +> ->
+      |
+         !is_eof | --| <+ <--> ->
+         body_str = avail_body > 0 | raw(body_start..rlen) | ""
+         res = (
+            status = status_code,
+            headers = hdrs,
+            body = (avail_body == 0 | http::ResponseBody(Empty) | http::ResponseBody(Bytes, body_str))
+         )
+         <+ <+ res +> ->
+
+submit_outbound_connect_poll: Worker, conn::Connection => <>
+submit_outbound_connect_poll = w, c =>
+   !w.is_running || conn::is_closed(c) || c.outbound_fd < 0 | --| <->
+   !reserve_sqe(w) | --| <->
+   ud = make_user_data(OP_OUTBOUND_CONNECT_TAG, c.conn_id)
+   queued = uring::prep_sqe_flags(w.ring, uring::OP_POLL_ADD, c.outbound_fd, 0, sys::addr_null, 0, POLLOUT, ud)
+   queued | conn::table_begin_outbound_io(w.conns, c)
+   queued
+
+submit_outbound_send: Worker, conn::Connection => <>
+submit_outbound_send = w, c =>
+   !w.is_running || conn::is_closed(c) || c.outbound_fd < 0 | --| <->
+   rem = ?c.outbound_out_buf - c.outbound_out_pos
+   rem !> 0 | --| <->
+   !reserve_sqe(w) | --| <->
+   ud = make_user_data(OP_OUTBOUND_SEND_TAG, c.conn_id)
+   buf_addr = &c.outbound_out_buf + c.outbound_out_pos
+   queued = uring::prep_send(w.ring, c.outbound_fd, buf_addr, rem, 0x4000, ud)
+   queued | conn::table_begin_outbound_io(w.conns, c)
+   queued
+
+submit_outbound_recv: Worker, conn::Connection => <>
+submit_outbound_recv = w, c =>
+   !w.is_running || conn::is_closed(c) || c.outbound_fd < 0 | --| <->
+   !reserve_sqe(w) | --| <->
+   ud = make_user_data(OP_OUTBOUND_RECV_TAG, c.conn_id)
+   queued = uring::prep_recv(w.ring, c.outbound_fd, &c.recv_buf, 4096, 0, ud)
+   queued | conn::table_begin_outbound_io(w.conns, c)
+   queued
+
+// Closes or shuts down the current outbound descriptor before resuming the task step.
+retire_current_outbound_fd: conn::Connection => ()
+retire_current_outbound_fd = c =>
+   c.outbound_fd !< 0
+      |
+         c.outbound_pending_ops > 0
+            | libc::shutdown(c.outbound_fd, 2)
+            |
+               libc::close(c.outbound_fd)
+               c.outbound_fd = -1
+   c.outbound_deadline_ms = 0
+
+// Starts or advances a suspendable TaskStep on connection `c`.
+start_task_step: Worker, conn::Connection, http::RequestHead, String, String, handler::TaskStep => ()
+start_task_step = w, c, head, site_host, route_name, step =>
+   step
+      [Done res]
+         conn::conn_complete_task(c)
+         log_access(head.method, head.path, site_host, route_name, res.status)
+         out = c.out_buf
+         ?out = 0
+         serializer::serialize_into(res, <+ head +>, out)
+         c.state = conn::state_writing_response
+         c.last_active_ts = conn::monotonic_sec!
+         submit_send(w, c)
+      [AwaitHttp spec]
+         w.outbound_count !< w.max_outbound_tasks
+            |
+               spec.cleanup | cb =>
+                  c.task_cleanup = <+ cb +>
+                  c.task_cleanup_ran = <->
+               conn::conn_cancel_task(c)
+               log_access(head.method, head.path, site_host, route_name, 503)
+               res503 = http::response_error(503, "Outbound task concurrency limit reached")
+               out = c.out_buf
+               ?out = 0
+               serializer::serialize_into(res503, <+ head +>, out)
+               c.state = conn::state_writing_response
+               submit_send(w, c)
+               --|
+         req = spec.req
+         host_ip_str = req.host == "localhost" | "127.0.0.1" | req.host
+         ip_opt = net::parse_ipv4(host_ip_str)
+         !<>(ip_opt) || req.port ![1...65535]
+            |
+               next_step = spec.next(handler::OutboundOutcome(ConnectError, "Invalid outbound host or port"))
+               start_task_step(w, c, head, site_host, route_name, next_step)
+               --|
+         ip_u32 = ip_opt!!
+         // SOCK_STREAM (1) | SOCK_NONBLOCK (0o4000) | SOCK_CLOEXEC (0o2000000)
+         sock_type = net::SOCK_STREAM .|. 0o4000 .|. 0o2000000
+         sfd = cabi::c_int(libc::socket(net::AF_INET, sock_type, net::IPPROTO_TCP))
+         sfd < 0
+            |
+               next_step = spec.next(handler::OutboundOutcome(ConnectError, "Outbound socket creation failed"))
+               start_task_step(w, c, head, site_host, route_name, next_step)
+               --|
+         net::set_nodelay(sfd, <+>)
+         addr = net::SockAddrIn(
+            net::sin_fam_inet!,
+            u16(net::htons(req.port)),
+            net::in_addr_u32(ip_u32),
+            0u64
+         )
+         rc = cabi::c_int(libc::connect(sfd, &addr, 16))
+         err_no = rc < 0 | libc::errno! | 0
+         (rc < 0 && err_no != EINPROGRESS)
+            |
+               libc::close(sfd)
+               next_step = spec.next(handler::OutboundOutcome(ConnectError, "Outbound connect failed immediately"))
+               start_task_step(w, c, head, site_host, route_name, next_step)
+               --|
+         serialize_outbound_request(req, c.outbound_out_buf)
+         c.outbound_out_pos = 0
+         ob_in = c.outbound_in_buf
+         ?ob_in = 0
+         timeout_ms = req.timeout_ms > 0 | req.timeout_ms | 5000
+         deadline_ms = conn::monotonic_ms! + timeout_ms
+         conn::conn_suspend_task(c, sfd, deadline_ms, spec.next, spec.cleanup)
+         w.outbound_count = w.outbound_count + 1
+         queued = rc == 0
+            | submit_outbound_send(w, c)
+            | submit_outbound_connect_poll(w, c)
+         !queued
+            |
+               w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
+               retire_current_outbound_fd(c)
+               next_step = spec.next(handler::OutboundOutcome(ConnectError, "Failed to queue outbound I/O"))
+               start_task_step(w, c, head, site_host, route_name, next_step)
+
+// Resumes a suspended connection's task continuation with the given OutboundOutcome
+// inside `c.req_arena`.
+resume_outbound_task: Worker, conn::Connection, handler::OutboundOutcome => ()
+resume_outbound_task = w, c, outcome =>
+   w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
+   next_fn = c.outbound_next
+   retire_current_outbound_fd(c)
+   c.task_state = conn::task_state_active
+   prev = mem::set_current(c.req_arena.raw)
+   site = find_site(w, c, c.parser.head)
+   next_step = next_fn(outcome)
+   start_task_step(w, c, c.parser.head, site.host, "task", next_step)
+   mem::set_current(prev)
+
+resume_outbound_timeout: Worker, conn::Connection => ()
+resume_outbound_timeout = w, c =>
+   // Advance task_gen so the in-flight kernel CQE on the cancelled outbound socket
+   // is ignored when it drains after shutdown(outbound_fd, 2).
+   c.task_gen = c.task_gen + 1
+   resume_outbound_task(w, c, handler::OutboundOutcome(Timeout))
+
+handle_outbound_connect: Worker, Int, Int => ()
+handle_outbound_connect = w, cid, res =>
+   c_opt = conn::table_complete_outbound(w.conns, cid)
+   c_opt
+      | c =>
+         !conn::conn_verify_outbound_completion(c, c.outbound_gen) | --|
+         // Check poll result and SO_ERROR (SOL_SOCKET = 1, SO_ERROR = 4)
+         so_err = 0i32
+         so_len = 4i32
+         rc = cabi::c_int(libc::getsockopt(c.outbound_fd, 1, 4, &so_err, &so_len))
+         (res < 0 || ((res .&. (POLLERR .|. POLLHUP .|. POLLNVAL)) != 0) || rc < 0 || so_err != 0i32)
+            |
+               resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream connection refused or failed"))
+               --|
+         !submit_outbound_send(w, c)
+            | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Failed to submit outbound request send"))
+      | --|
+
+handle_outbound_send: Worker, Int, Int => ()
+handle_outbound_send = w, cid, bytes_sent =>
+   c_opt = conn::table_complete_outbound(w.conns, cid)
+   c_opt
+      | c =>
+         !conn::conn_verify_outbound_completion(c, c.outbound_gen) | --|
+         bytes_sent !> 0
+            |
+               resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream send failed"))
+               --|
+         c.outbound_out_pos = c.outbound_out_pos + bytes_sent
+         c.outbound_out_pos < ?c.outbound_out_buf
+            |
+               !submit_outbound_send(w, c)
+                  | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream partial send failed"))
+            |
+               !submit_outbound_recv(w, c)
+                  | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Failed to submit upstream response recv"))
+      | --|
+
+handle_outbound_recv: Worker, Int, Int => ()
+handle_outbound_recv = w, cid, bytes_read =>
+   c_opt = conn::table_complete_outbound(w.conns, cid)
+   c_opt
+      | c =>
+         !conn::conn_verify_outbound_completion(c, c.outbound_gen) | --|
+         bytes_read < 0
+            |
+               resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Upstream recv failed"))
+               --|
+         prev = mem::set_current(c.req_arena.raw)
+         bytes_read > 0
+            |
+               rb = c.recv_buf
+               ?rb = bytes_read
+               ob_in = c.outbound_in_buf
+               ob_in += rb(0..bytes_read)
+         ob_in = c.outbound_in_buf
+         ?ob_in > MAX_OUTBOUND_RESPONSE
+            |
+               mem::set_current(prev)
+               resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Upstream response exceeded maximum size"))
+               --|
+         raw_str = +ob_in
+         is_eof = bytes_read == 0
+         parsed_res = parse_outbound_response(raw_str, is_eof)
+         mem::set_current(prev)
+         parsed_res
+            | opt_resp =>
+               opt_resp
+                  | resp =>
+                     resume_outbound_task(w, c, handler::OutboundOutcome(Response, resp))
+                  |
+                     !submit_outbound_recv(w, c)
+                        | resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Failed to continue upstream recv"))
+            | perr =>
+               resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, perr))
+      | --|

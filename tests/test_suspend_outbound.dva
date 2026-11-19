@@ -1,0 +1,314 @@
+// tests/test_suspend_outbound.dva - Integration tests for DVA-85:
+// suspendable TaskHandler state machines, multi-hop sequential outbound HTTP/1.1 I/O
+// on the worker io_uring loop, non-starvation of concurrent fast requests,
+// upstream stall & per-hop deadline timeouts, client disconnect cancellation,
+// bounded outbound task queue capacity (503), and graceful shutdown.
+
+#use libc
+#use os
+#use str
+#use sys
+#use time
+#use test
+#use net
+#use ../src/http
+#use ../src/router
+#use ../src/handler
+#use ../src/config
+#use ../src/conn
+#use ../src/worker
+
+assert: <>, String => ()
+assert = cond, msg =>
+   test::check(cond, msg)
+
+response_body_str: http::Response => String
+response_body_str = res =>
+   res.body
+      [Bytes b] b
+      | ""
+
+// Multi-hop suspendable handler:
+// 1. Detaches request ownership so captured state survives suspension across hops
+// 2. Performs Hop 1: GET /hop1/<user> against the upstream HTTP server
+// 3. Performs Hop 2: POST /hop2 with the body returned by Hop 1
+// 4. Returns combined response to the client
+pipeline_hop2_next: handler::OutboundOutcome => handler::TaskStep
+pipeline_hop2_next = out2 =>
+   out2
+      [Response r2]
+         hop2_body = response_body_str(r2)
+         handler::task_done(http::response_bytes(200, "text/plain", "pipeline:${hop2_body}"))
+      [Timeout]
+         handler::task_done(http::response_error(504, "Hop 2 timed out"))
+      |
+         handler::task_done(http::response_error(502, "Hop 2 upstream failure"))
+
+pipeline_hop1_next: Int, String, handler::OutboundOutcome => handler::TaskStep
+pipeline_hop1_next = upstream_port, trace, out1 =>
+   out1
+      [Response r1]
+         hop1_body = response_body_str(r1)
+         req2 = handler::outbound_post("127.0.0.1", upstream_port, "/hop2", "text/plain", "${hop1_body}|trace=${trace}")
+            $> handler::with_outbound_header("X-Hop", "2")
+            $> handler::with_outbound_timeout(3000)
+         handler::task_await_http(req2, pipeline_hop2_next)
+      [Timeout]
+         handler::task_done(http::response_error(504, "Hop 1 timed out"))
+      |
+         handler::task_done(http::response_error(502, "Hop 1 upstream failure"))
+
+pipeline_task_handler: Int => (handler::RequestContext => handler::TaskStep)
+pipeline_task_handler = upstream_port => ctx =>
+   owned = handler::detach_request(ctx)
+   user = handler::owned_param_opt(owned, "user") | u => u | "anon"
+   trace = handler::owned_header_opt(owned, "X-Trace") | t => t | "none"
+   req1 = handler::outbound_get("127.0.0.1", upstream_port, "/hop1/${user}")
+      $> handler::with_outbound_header("X-Hop", "1")
+      $> handler::with_outbound_timeout(3000)
+   next1 = out1 => pipeline_hop1_next(upstream_port, trace, out1)
+   handler::task_await_http(req1, next1)
+
+// Suspendable handler with a short 150ms per-hop deadline to test upstream stall timeout recovery.
+stall_next: handler::OutboundOutcome => handler::TaskStep
+stall_next = outc =>
+   outc
+      [Timeout]
+         handler::task_done(http::response_bytes(504, "text/plain", "upstream-timed-out-cleanly"))
+      [Response r]
+         handler::task_done(http::response_bytes(200, "text/plain", response_body_str(r)))
+      |
+         handler::task_done(http::response_error(502, "Upstream connect/protocol error"))
+
+stall_task_handler: Int => (handler::RequestContext => handler::TaskStep)
+stall_task_handler = upstream_port => ctx =>
+   req = handler::outbound_get("127.0.0.1", upstream_port, "/stall")
+      $> handler::with_outbound_timeout(150)
+   handler::task_await_http(req, stall_next)
+
+fast_ping_handler: handler::RequestContext => handler::FastOutcome
+fast_ping_handler = ctx =>
+   handler::FastOutcome(Respond, http::response_bytes(200, "text/plain", "pong"))
+
+client_connect: Int => Int
+client_connect = port =>
+   fd = net::tcp_connect("127.0.0.1", port) | s => s | -1
+   assert(fd !< 0, "client connected to worker")
+   fd
+
+client_send_str: Int, String => ()
+client_send_str = fd, msg =>
+   sent = net::send_str(fd, msg)
+   assert(sent == ?msg, "all request bytes sent")
+
+client_read_str: Int => String
+client_read_str = fd =>
+   res = net::recv(fd, 0x2000) | s => s | ""
+   assert(?res > 0, "bytes received from worker")
+   res
+
+accept_upstream: Int => Int
+accept_upstream = listen_fd =>
+   afd' = -1
+   0..200 @
+      fd = cabi_int(libc::accept(listen_fd, sys::addr_null, sys::addr_null))
+      fd !< 0
+         |
+            net::set_nonblocking(fd, <+>)
+            afd' = fd
+            -->
+      time::sleep_ms(1)
+   afd'
+
+cabi_int: Int => Int
+cabi_int = x => Int(i32(x))
+
+main: () => Int
+main = !=>
+   test::suite("edvin::suspend_outbound")
+
+   worker_port = 19194
+   upstream_port = 19195
+
+   // Create a nonblocking mock upstream listener controlled directly by the test
+   up_lfd = net::create_listener("127.0.0.1", upstream_port, 128)!!
+   net::set_nonblocking(up_lfd, <+>)
+
+   cfg_text = """
+      listen =
+        address = 127.0.0.1
+        port = 19194
+
+      limits =
+        keep_alive_idle_timeout = 5
+        time_to_complete_headers = 2
+        requests_per_connection = 10
+
+      sites =
+        example.test =
+          root = public
+          routes =
+            ping =
+              method = GET
+              path = /ping
+              handler = app::ping
+              mode = fast
+            pipeline =
+              method = GET
+              path = /pipeline/:user
+              handler = app::pipeline
+              mode = fast
+            stall =
+              method = GET
+              path = /stall
+              handler = app::stall
+              mode = fast
+      """
+
+   cfg = config::parse_config(cfg_text, "test_suspend_outbound.ccl")!!
+   reg = handler::registry_new!
+   handler::register_fast(reg, "app::ping", fast_ping_handler)
+   handler::register_task(reg, "app::pipeline", pipeline_task_handler(upstream_port))
+   handler::register_task(reg, "app::stall", stall_task_handler(upstream_port))
+
+   w = worker::worker_new(0, 0, cfg, reg)!!
+
+   // 1. Sequential multi-hop outbound HTTP per request WHILE unrelated fast requests progress.
+   c_pipe = client_connect(worker_port)
+   worker::worker_step(w, 1)
+   client_send_str(c_pipe, "GET /pipeline/alice HTTP/1.1\r\nHost: example.test\r\nX-Trace: tr-77\r\n\r\n")
+
+   // Step worker so it receives the request, starts the task, and initiates nonblocking connect to Hop 1
+   worker::worker_step(w, 1)
+   assert(w.outbound_count == 1, "Hop 1 outbound task is suspended and counted")
+
+   // Accept Hop 1 on the mock upstream socket, and drive worker connect/send
+   up_fd1 = accept_upstream(up_lfd)
+   assert(up_fd1 !< 0, "upstream accepted Hop 1 connection")
+
+   up_req1' = ++""
+   0..50 @
+      worker::worker_step(w, 0)
+      chunk = net::recv(up_fd1, 4096) | s => s | ""
+      ?chunk > 0
+         |
+            up_req1' = up_req1' + chunk
+            -->
+      time::sleep_ms(1)
+   assert(str::starts_with(up_req1', "GET /hop1/alice HTTP/1.1\r\n"), "Hop 1 request line received by upstream")
+   assert(str::contains(up_req1', "X-Hop: 1\r\n"), "Hop 1 custom header received by upstream")
+
+   // While `c_pipe` is suspended waiting for Hop 1's response, an unrelated client sends
+   // multiple `/ping` requests on the same worker and must complete immediately without head-of-line blocking!
+   c_fast = client_connect(worker_port)
+   worker::worker_step(w, 1)
+   3 @
+      client_send_str(c_fast, "GET /ping HTTP/1.1\r\nHost: example.test\r\n\r\n")
+      worker::worker_step(w, 1)
+      worker::worker_step(w, 1)
+      fast_res = client_read_str(c_fast)
+      assert(str::ends_with(fast_res, "\r\n\r\npong"), "concurrent fast /ping completes while Hop 1 is suspended")
+
+   // Now upstream replies to Hop 1
+   hop1_reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\n\r\nuser=alice"
+   net::send_str(up_fd1, hop1_reply)
+   libc::close(up_fd1)
+
+   // Worker receives Hop 1 response, resumes continuation, and immediately initiates Hop 2!
+   up_fd2' = -1
+   0..50 @
+      worker::worker_step(w, 0)
+      fd = cabi_int(libc::accept(up_lfd, sys::addr_null, sys::addr_null))
+      fd !< 0
+         |
+            net::set_nonblocking(fd, <+>)
+            up_fd2' = fd
+            -->
+      time::sleep_ms(1)
+   assert(up_fd2' !< 0, "upstream accepted sequential Hop 2 connection")
+
+   up_req2' = ++""
+   0..50 @
+      worker::worker_step(w, 0)
+      chunk = net::recv(up_fd2', 4096) | s => s | ""
+      ?chunk > 0
+         |
+            up_req2' = up_req2' + chunk
+            -->
+      time::sleep_ms(1)
+   assert(str::starts_with(up_req2', "POST /hop2 HTTP/1.1\r\n"), "Hop 2 POST request line received by upstream")
+   assert(str::contains(up_req2', "X-Hop: 2\r\n"), "Hop 2 custom header received by upstream")
+   assert(str::ends_with(up_req2', "\r\n\r\nuser=alice|trace=tr-77"), "Hop 2 body carries Hop 1 output and detached request header")
+
+   // Upstream replies to Hop 2
+   hop2_reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 19\r\n\r\nalice-authenticated"
+   net::send_str(up_fd2', hop2_reply)
+   libc::close(up_fd2')
+
+   // Drive worker to send the final combined response to `c_pipe`
+   0..50 @
+      w.outbound_count == 0 && w.conns.conns(0)!!.requests_served == 1 | -->
+      worker::worker_step(w, 0)
+      time::sleep_ms(1)
+
+   pipe_res = client_read_str(c_pipe)
+   assert(str::starts_with(pipe_res, "HTTP/1.1 200 OK\r\n"), "multi-hop pipeline returned 200 OK")
+   assert(str::ends_with(pipe_res, "\r\n\r\npipeline:alice-authenticated"), "multi-hop pipeline body matches")
+   assert(w.outbound_count == 0, "outbound_count returned to 0 after multi-hop completion")
+
+   // 2. Upstream stall & per-hop deadline timeout recovery (`OutboundOutcome(Timeout)` -> `504 Gateway Timeout`)
+   client_send_str(c_pipe, "GET /stall HTTP/1.1\r\nHost: example.test\r\n\r\n")
+   worker::worker_step(w, 1)
+   up_stall_fd = accept_upstream(up_lfd)
+   assert(up_stall_fd !< 0, "upstream accepted /stall connection")
+   0..20 @
+      worker::worker_step(w, 0)
+      time::sleep_ms(1)
+   assert(w.outbound_count == 1, "stalled outbound request is suspended")
+
+   // Wait past the 150ms per-hop timeout and run `worker_check_timeouts`
+   time::sleep_ms(180)
+   timed_out_n = worker::worker_check_timeouts(w, conn::monotonic_sec!)
+   assert(timed_out_n == 1, "worker_check_timeouts detected expired outbound deadline")
+   0..20 @
+      w.conns.conns(0)!!.requests_served == 2 | -->
+      worker::worker_step(w, 0)
+      time::sleep_ms(1)
+   stall_res = client_read_str(c_pipe)
+   assert(str::starts_with(stall_res, "HTTP/1.1 504 Gateway Timeout\r\n"), "stalled upstream produced 504 Gateway Timeout")
+   assert(str::ends_with(stall_res, "\r\n\r\nupstream-timed-out-cleanly"), "task continuation handled OutboundOutcome(Timeout)")
+   assert(w.outbound_count == 0, "outbound_count decremented on timeout")
+   libc::close(up_stall_fd)
+
+   // 3. Bounded outbound task queue (`max_outbound_tasks` -> `503 Service Unavailable`)
+   w.max_outbound_tasks = 1
+   client_send_str(c_pipe, "GET /stall HTTP/1.1\r\nHost: example.test\r\n\r\n")
+   worker::worker_step(w, 1)
+   up_bound_fd = accept_upstream(up_lfd)
+   assert(w.outbound_count == 1, "first outbound task occupies max_outbound_tasks=1")
+
+   // Second concurrent outbound task on `c_fast` must be rejected immediately with 503
+   client_send_str(c_fast, "GET /stall HTTP/1.1\r\nHost: example.test\r\n\r\n")
+   worker::worker_step(w, 1)
+   worker::worker_step(w, 1)
+   overload_res = client_read_str(c_fast)
+   assert(str::starts_with(overload_res, "HTTP/1.1 503 Service Unavailable\r\n"), "exceeding max_outbound_tasks returns 503 Service Unavailable")
+
+   // 4. Client disconnect mid-outbound-fetch & graceful worker shutdown
+   libc::close(c_pipe)
+   libc::close(c_fast)
+   up_bound_fd !< 0 | libc::close(up_bound_fd)
+   libc::close(up_lfd)
+
+   worker::worker_close(w)
+   assert(!w.is_running, "worker stopped cleanly")
+   assert(w.conns.active_count == 0, "all active connections closed on shutdown")
+   assert(w.conns.pending_count == 0, "all pending client and outbound I/O drained on shutdown")
+   assert(w.outbound_count == 0, "outbound_count reset on shutdown")
+   w.conns.conns @ el_ =>
+      assert(el_.req_arena.raw == sys::addr_null, "every connection arena freed on shutdown")
+
+   test::finish!
+   0
+
+main!

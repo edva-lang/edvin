@@ -16,7 +16,7 @@
    body: String
 )
 
-#type HttpError: http::HttpError
+#type HttpError http::HttpError
 
 #type BodyConsumer: (
    on_chunk: (String => < | http::Response >),
@@ -30,21 +30,163 @@
    on_msg: WsHandler
 )
 
+// --- Outbound HTTP Request, Outcome, and Suspendable Task Step API (DVA-84 / DVA-85) ---
+
+#type OutboundRequest: (
+   method: http::Method,
+   host: String,
+   port: Int,
+   path: String,
+   headers: http::Headers,
+   body: String,
+   timeout_ms: Int
+)
+
+#type OutboundOutcome <
+   Response(http::Response),
+   Timeout,
+   ConnectError(String),
+   ProtocolError(String),
+   Cancelled
+>
+
+#type TaskCleanup (() => ())
+
+#type AwaitHttpSpec: (
+   req: OutboundRequest,
+   next: (OutboundOutcome => TaskStep),
+   cleanup: < TaskCleanup | >
+)
+
+#type TaskStep <
+   Done(http::Response),
+   AwaitHttp(AwaitHttpSpec)
+>
+
+#type TaskHandler (RequestContext => TaskStep)
+
 #type FastOutcome <
    Respond(http::Response),
    Stream(BodyConsumer),
-   WebSocket(WsUpgrade)
+   WebSocket(WsUpgrade),
+   Suspend(TaskStep)
 >
 
 #type OwnedRequest: (
    head: http::RequestHead,
    params: http::RouteParams,
-   body: String
+   body: String,
+   headers: http::Headers
 )
 
 #type FastHandler (RequestContext => FastOutcome)
 #type BlockingHandler (OwnedRequest => http::Response)
 #type AppHandler (RequestContext => < http::Response | HttpError >)
+
+// Constructs an OutboundRequest for an HTTP/1.1 GET operation with a default 5000ms deadline.
+outbound_get: String, Int, String => OutboundRequest
+outbound_get = host, port, path =>
+   (
+      method = http::Method(Get),
+      host = host,
+      port = port,
+      path = path,
+      headers = http::Headers(),
+      body = "",
+      timeout_ms = 5000
+   )
+
+// Constructs an OutboundRequest for an HTTP/1.1 POST operation with Content-Type and a default 5000ms deadline.
+outbound_post: String, Int, String, String, String => OutboundRequest
+outbound_post = host, port, path, content_type, body =>
+   hdrs = http::Headers()
+   ?content_type > 0 | hdrs += ("Content-Type", content_type)
+   (
+      method = http::Method(Post),
+      host = host,
+      port = port,
+      path = path,
+      headers = hdrs,
+      body = body,
+      timeout_ms = 5000
+   )
+
+// Sets the per-hop deadline in milliseconds on an OutboundRequest.
+with_outbound_timeout: OutboundRequest, Int => OutboundRequest
+with_outbound_timeout = req, timeout_ms =>
+   req(timeout_ms = timeout_ms)
+
+// Appends a header to an OutboundRequest.
+with_outbound_header: OutboundRequest, String, String => OutboundRequest
+with_outbound_header = req, name, value =>
+   hdrs = http::Headers()
+   req.headers @ h => hdrs += h
+   hdrs += (name, value)
+   req(headers = hdrs)
+
+// Helper constructors for TaskStep state machines.
+task_done: http::Response => TaskStep
+task_done = res => TaskStep(Done, res)
+
+task_await_http: OutboundRequest, (OutboundOutcome => TaskStep) => TaskStep
+task_await_http = req, next =>
+   TaskStep(AwaitHttp, (req = req, next = next, cleanup = <-->))
+
+task_await_http_with_cleanup: OutboundRequest, (OutboundOutcome => TaskStep), TaskCleanup => TaskStep
+task_await_http_with_cleanup = req, next, cleanup =>
+   TaskStep(AwaitHttp, (req = req, next = next, cleanup = <+ cleanup +>))
+
+// Explicit ownership transfer (DVA-84): deep-copies borrowed RingBuf header spans,
+// request target/path/query, route params, and request body into independent
+// arena-allocated strings that safely survive suspension, ring compaction, or slot reuse.
+clone_str: String => String
+clone_str = s =>
+   b = {?s}
+   b += s
+   +b
+
+detach_request: RequestContext => OwnedRequest
+detach_request = ctx =>
+   owned_hdrs = http::Headers()
+   ctx.head.headers @ sp =>
+      h_name = ring_buf::extract_string(ctx.raw_buf, sp.name_start, sp.name_len)
+      h_val = ring_buf::extract_string(ctx.raw_buf, sp.val_start, sp.val_len)
+      owned_hdrs += (h_name, h_val)
+   owned_params = http::RouteParams()
+   ctx.params @ p =>
+      owned_params += (clone_str(p.name), clone_str(p.value))
+   detached_head = (
+      method = ctx.head.method,
+      raw_target = clone_str(ctx.head.raw_target),
+      path = clone_str(ctx.head.path),
+      query = clone_str(ctx.head.query),
+      version = ctx.head.version,
+      // Clear borrowed RingBuf spans so no caller can accidentally index a compacted RingBuf
+      // through an OwnedRequest.
+      headers = http::HeaderSpans(),
+      content_length = ctx.head.content_length,
+      is_chunked = ctx.head.is_chunked,
+      is_keep_alive = ctx.head.is_keep_alive
+   )
+   (
+      head = detached_head,
+      params = owned_params,
+      body = clone_str(ctx.body),
+      headers = owned_hdrs
+   )
+
+// Case-insensitive header lookup on an OwnedRequest's detached headers.
+owned_header_opt: OwnedRequest, String => < String | >
+owned_header_opt = req, name =>
+   target = str::lower(name)
+   req.headers @ h =>
+      str::lower(h.name) == target | --| <+ h.value +>
+   <-->
+
+// Route parameter lookup on an OwnedRequest's detached parameters.
+owned_param_opt: OwnedRequest, String => < String | >
+owned_param_opt = req, name =>
+   http::get_param(req.params, name)
 
 #type FastEntry: (
    name: String,
@@ -95,6 +237,14 @@ wrap_ws = ws_fn => ctx =>
 register_ws: Registry, String, (String => < String | >) => ()
 register_ws = reg, name, ws_fn =>
    register_fast(reg, name, wrap_ws(ws_fn))
+
+wrap_task: (RequestContext => TaskStep) => (RequestContext => FastOutcome)
+wrap_task = task_fn => ctx =>
+   FastOutcome(Suspend, task_fn(ctx))
+
+register_task: Registry, String, (RequestContext => TaskStep) => ()
+register_task = reg, name, task_fn =>
+   register_fast(reg, name, wrap_task(task_fn))
 
 get_fast: Registry, String => < (RequestContext => FastOutcome) | >
 get_fast = reg, name =>

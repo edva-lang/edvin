@@ -25,20 +25,25 @@
 
 #public
 
-#type RequestContext: handler::RequestContext
-#type OwnedRequest: handler::OwnedRequest
-#type Response: http::Response
-#type HttpError: http::HttpError
-#type Method: http::Method
-#type RouteParams: http::RouteParams
-#type AppHandler: handler::AppHandler
-#type Middleware: middleware::Middleware
-#type FastHandler: handler::FastHandler
-#type BlockingHandler: handler::BlockingHandler
-#type WsHandler: handler::WsHandler
-#type WsFrame: ws::DecodedFrame
-#type SseEvent: http::SseEvent
-#type SseEvents: http::SseEvents
+#type RequestContext handler::RequestContext
+#type OwnedRequest handler::OwnedRequest
+#type Response http::Response
+#type HttpError http::HttpError
+#type Method http::Method
+#type RouteParams http::RouteParams
+#type AppHandler handler::AppHandler
+#type Middleware middleware::Middleware
+#type FastHandler handler::FastHandler
+#type BlockingHandler handler::BlockingHandler
+#type TaskHandler handler::TaskHandler
+#type OutboundRequest handler::OutboundRequest
+#type OutboundOutcome handler::OutboundOutcome
+#type TaskStep handler::TaskStep
+#type TaskCleanup handler::TaskCleanup
+#type WsHandler handler::WsHandler
+#type WsFrame ws::DecodedFrame
+#type SseEvent http::SseEvent
+#type SseEvents http::SseEvents
 
 #type App: (
    address: String,
@@ -76,7 +81,7 @@ add_app_route = a, method, pattern, h =>
    router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Fast))
    a
 
-add_app_route_spec: #param T: Type, App, Method, String, T => App
+add_app_route_spec: #param T: Type, App, http::Method, String, T => App
 add_app_route_spec = a, method, pattern, spec =>
    idx = ?a.router
    rname = "route_" + str::from_int(idx)
@@ -142,6 +147,55 @@ get_blocking = a, pattern, h =>
 post_blocking: App, String, (handler::OwnedRequest => http::Response) => App
 post_blocking = a, pattern, h =>
    add_blocking_route(a, http::Method(Post), pattern, h)
+
+add_task_route: App, http::Method, String, (handler::RequestContext => handler::TaskStep) => App
+add_task_route = a, method, pattern, h =>
+   idx = ?a.router
+   rname = "route_" + str::from_int(idx)
+   hname = "task::" + rname
+   handler::register_task(a.registry, hname, h)
+   router::add_route(a.router, rname, method, pattern, hname, router::HandlerMode(Fast))
+   a
+
+get_task: App, String, (handler::RequestContext => handler::TaskStep) => App
+get_task = a, pattern, h =>
+   add_task_route(a, http::Method(Get), pattern, h)
+
+post_task: App, String, (handler::RequestContext => handler::TaskStep) => App
+post_task = a, pattern, h =>
+   add_task_route(a, http::Method(Post), pattern, h)
+
+detach_request: handler::RequestContext => handler::OwnedRequest
+detach_request = ctx => handler::detach_request(ctx)
+
+owned_header_opt: handler::OwnedRequest, String => < String | >
+owned_header_opt = req, name => handler::owned_header_opt(req, name)
+
+owned_param_opt: handler::OwnedRequest, String => < String | >
+owned_param_opt = req, name => handler::owned_param_opt(req, name)
+
+outbound_get: String, Int, String => handler::OutboundRequest
+outbound_get = host, port, path => handler::outbound_get(host, port, path)
+
+outbound_post: String, Int, String, String, String => handler::OutboundRequest
+outbound_post = host, port, path, content_type, body =>
+   handler::outbound_post(host, port, path, content_type, body)
+
+with_outbound_timeout: handler::OutboundRequest, Int => handler::OutboundRequest
+with_outbound_timeout = req, timeout_ms => handler::with_outbound_timeout(req, timeout_ms)
+
+with_outbound_header: handler::OutboundRequest, String, String => handler::OutboundRequest
+with_outbound_header = req, name, value => handler::with_outbound_header(req, name, value)
+
+task_done: http::Response => handler::TaskStep
+task_done = res => handler::task_done(res)
+
+task_await_http: handler::OutboundRequest, (handler::OutboundOutcome => handler::TaskStep) => handler::TaskStep
+task_await_http = req, next => handler::task_await_http(req, next)
+
+task_await_http_with_cleanup: handler::OutboundRequest, (handler::OutboundOutcome => handler::TaskStep), (() => ()) => handler::TaskStep
+task_await_http_with_cleanup = req, next, cleanup =>
+   handler::task_await_http_with_cleanup(req, next, cleanup)
 
 static_dir: App, String => App
 static_dir = a, dir =>

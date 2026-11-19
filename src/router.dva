@@ -4,9 +4,9 @@
 
 #public
 
-#type Param: http::Param
+#type Param http::Param
 
-#type RouteParams: http::RouteParams
+#type RouteParams http::RouteParams
 
 #type Segment <
    Lit(String),
