@@ -1,0 +1,495 @@
+// tests/test_db_integration.dva - End-to-end Edvin integration tests for PostgreSQL and SQLite
+// with bounded connection pooling, nonblocking io_uring queries & transactions, SQL injection safety,
+// automatic rollback on error/timeout/disconnect, pool saturation (503), and reconnection (DVA-87).
+
+#use libc
+#use io
+#use fs
+#use os
+#use str
+#use net
+#use time
+#use test
+#use ../src/http
+#use ../src/router
+#use ../src/handler
+#use ../src/config
+#use ../src/conn
+#use ../src/worker
+#use ../src/edvin
+#use ../../db/src/db
+
+#type AccountRow: (
+   id: Int,
+   owner: String,
+   balance: Int,
+   note: < String | >
+)
+
+#type NoteItem: (
+   id: Int,
+   author: String,
+   body: String
+)
+
+assert: <>, String => ()
+assert = cond, msg =>
+   test::check(cond, msg)
+
+health_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+health_handler = ctx =>
+   <+ edvin::ok_text("healthy") ->
+
+fast_ok_handler: edvin::RequestContext => < edvin::Response | edvin::HttpError >
+fast_ok_handler = ctx =>
+   <+ edvin::ok_text("fast_ok") ->
+
+decode_account_next: < db::ExecResult | db::DbError > => handler::TaskStep
+decode_account_next = res =>
+   res
+      | exec_res =>
+         db::decode_rows(AccountRow, exec_res.rows)
+            | rows =>
+               ?rows == 0
+                  | edvin::task_done(http::response_error(404, "Account not found"))
+                  |
+                     acc0 = rows(0)!!
+                     note_s = acc0.note | n => n | "none"
+                     edvin::task_done(
+                        edvin::ok_text("${acc0.owner}:${str::from_int(acc0.balance)}:${note_s}")
+                     )
+            | derr => edvin::task_done(edvin::db_error_to_response(derr))
+      | err => edvin::task_done(edvin::db_error_to_response(err))
+
+pg_account_handler: db::PgPool => (edvin::RequestContext => handler::TaskStep)
+pg_account_handler = pg_pool => ctx =>
+   owner_q = edvin::query_opt(ctx, "owner") | s => s | ""
+   params = db::SqlParams()
+   params += db::param_text(owner_q)
+   edvin::task_await_pg_query(
+      pg_pool,
+      "SELECT id, owner, balance, note FROM accounts WHERE owner = $1",
+      params,
+      decode_account_next
+   )
+
+tx_commit_step2: db::ExecResult => handler::PgTxStep
+tx_commit_step2 = r2 =>
+   edvin::pg_tx_commit(edvin::ok_text("transferred"))
+
+tx_commit_step1: db::ExecResult => handler::PgTxStep
+tx_commit_step1 = r1 =>
+   p2 = db::SqlParams()
+   p2 += db::param_int(200)
+   p2 += db::param_int(2)
+   edvin::pg_tx_query(
+      "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+      p2,
+      tx_commit_step2
+   )
+
+tx_default_err_handler: db::DbError => handler::TaskStep
+tx_default_err_handler = err =>
+   edvin::task_done(edvin::db_error_to_response(err))
+
+pg_transfer_commit_handler: db::PgPool => (edvin::RequestContext => handler::TaskStep)
+pg_transfer_commit_handler = pg_pool => ctx =>
+   p1 = db::SqlParams()
+   p1 += db::param_int(200)
+   p1 += db::param_int(1)
+   edvin::task_await_pg_tx(
+      pg_pool,
+      edvin::pg_tx_query(
+         "UPDATE accounts SET balance = balance - $1 WHERE id = $2",
+         p1,
+         tx_commit_step1
+      ),
+      tx_default_err_handler
+   )
+
+tx_fail_step2: db::ExecResult => handler::PgTxStep
+tx_fail_step2 = r2 =>
+   edvin::pg_tx_commit(edvin::ok_text("unreachable"))
+
+tx_fail_step1: db::ExecResult => handler::PgTxStep
+tx_fail_step1 = r1 =>
+   p2 = db::SqlParams()
+   p2 += db::param_int(1)
+   edvin::pg_tx_query(
+      "INSERT INTO nonexistent_ledger (id) VALUES ($1)",
+      p2,
+      tx_fail_step2
+   )
+
+tx_fail_err_handler: db::DbError => handler::TaskStep
+tx_fail_err_handler = err =>
+   edvin::task_done(http::response_error(409, "tx_rolled_back:${err.code}"))
+
+pg_transfer_fail_handler: db::PgPool => (edvin::RequestContext => handler::TaskStep)
+pg_transfer_fail_handler = pg_pool => ctx =>
+   p1 = db::SqlParams()
+   p1 += db::param_int(300)
+   p1 += db::param_int(1)
+   edvin::task_await_pg_tx(
+      pg_pool,
+      edvin::pg_tx_query(
+         "UPDATE accounts SET balance = balance - $1 WHERE id = $2",
+         p1,
+         tx_fail_step1
+      ),
+      tx_fail_err_handler
+   )
+
+tx_explicit_rb_step1: db::ExecResult => handler::PgTxStep
+tx_explicit_rb_step1 = r1 =>
+   edvin::pg_tx_rollback(edvin::ok_text("explicitly_aborted"))
+
+pg_transfer_explicit_rb_handler: db::PgPool => (edvin::RequestContext => handler::TaskStep)
+pg_transfer_explicit_rb_handler = pg_pool => ctx =>
+   p1 = db::SqlParams()
+   p1 += db::param_int(400)
+   p1 += db::param_int(1)
+   edvin::task_await_pg_tx(
+      pg_pool,
+      edvin::pg_tx_query(
+         "UPDATE accounts SET balance = balance - $1 WHERE id = $2",
+         p1,
+         tx_explicit_rb_step1
+      ),
+      tx_default_err_handler
+   )
+
+sqlite_insert_tx_step: String, String, db::SqliteConn => < db::ExecResult | db::DbError >
+sqlite_insert_tx_step = author, body_text, tx_sq =>
+   p = db::SqlParams()
+   p += db::param_text(author)
+   p += db::param_text(body_text)
+   db::sqlite_query_params(tx_sq, "INSERT INTO notes (author, body) VALUES (?1, ?2)", p)--!
+   body_text == "ABORT_TX"
+      | <- db::err_query("ABORT", "abort requested", "") +>
+      | db::sqlite_query(tx_sq, "SELECT COUNT(*) AS cnt FROM notes")
+
+sqlite_post_note_handler: String => (edvin::OwnedRequest => edvin::Response)
+sqlite_post_note_handler = sq_path => req =>
+   c_res = db::sqlite_open(sq_path)
+   !<>(c_res) | --| http::response_error(500, "sqlite open failed")
+   sq = c_res!!
+   author = edvin::owned_header_opt(req, "X-Author") | s => s | "anon"
+   body_text = req.body
+   tx_res = db::sqlite_tx(sq, (tx_sq => sqlite_insert_tx_step(author, body_text, tx_sq)))
+   db::sqlite_close(sq)
+   tx_res
+      | ok =>
+         cnt = db::row_int(ok.rows(0)!!, "cnt")!!
+         edvin::ok_text("notes_count:${str::from_int(cnt)}")
+      | err => http::response_error(400, "sqlite_tx_aborted")
+
+sqlite_get_notes_handler: String => (edvin::OwnedRequest => edvin::Response)
+sqlite_get_notes_handler = sq_path => req =>
+   sq = db::sqlite_open(sq_path)!!
+   q_res = db::sqlite_query(sq, "SELECT id, author, body FROM notes ORDER BY id ASC")
+   db::sqlite_close(sq)
+   q_res
+      | ok =>
+         items = db::decode_rows(NoteItem, ok.rows)!!
+         ?items == 0
+            | edvin::ok_text("empty")
+            |
+               last = items(?items - 1)!!
+               edvin::ok_text("${str::from_int(?items)}:${last.author}:${last.body}")
+      | err => http::response_error(500, err.message)
+
+slow_val_next: < db::ExecResult | db::DbError > => handler::TaskStep
+slow_val_next = res =>
+   res
+      | ok => edvin::task_done(edvin::ok_text(db::row_str(ok.rows(0)!!, "val")!!))
+      | err => edvin::task_done(edvin::db_error_to_response(err))
+
+pg_slow_timeout_handler: db::PgPool => (edvin::RequestContext => handler::TaskStep)
+pg_slow_timeout_handler = slow_pool => ctx =>
+   edvin::task_await_pg_query_with_timeout(
+      slow_pool,
+      "SELECT val FROM items WHERE id = 1",
+      db::SqlParams(),
+      40,
+      slow_val_next,
+      <-->
+   )
+
+pg_normal_handler: db::PgPool => (edvin::RequestContext => handler::TaskStep)
+pg_normal_handler = slow_pool => ctx =>
+   edvin::task_await_pg_query_with_timeout(
+      slow_pool,
+      "SELECT val FROM items WHERE id = 1",
+      db::SqlParams(),
+      1000,
+      slow_val_next,
+      <-->
+   )
+
+client_connect: Int => Int
+client_connect = port =>
+   fd = net::tcp_connect("127.0.0.1", port) | s => s | -1
+   assert(fd !< 0, "client connected to worker")
+   net::set_nonblocking(fd, <+>)
+   fd
+
+client_send_str: Int, String => ()
+client_send_str = fd, msg =>
+   sent = net::send_str(fd, msg)
+   assert(sent == ?msg, "all request bytes sent")
+
+pump_until_response: worker::Worker, Int, Int => String
+pump_until_response = w, client_fd, max_ticks =>
+   acc = {1024}
+   rb = {4096}
+   0..max_ticks @ tick =>
+      worker::worker_step(w, 0)
+      worker::worker_check_timeouts(w, conn::monotonic_sec!)
+      n = Int(i32(libc::recv(client_fd, &rb, 4096, 0)))
+      n > 0
+         |
+            ?rb = n
+            acc += rb(0..n)
+            s = acc(0..?acc)
+            found_hdr = str::find(s, "\r\n\r\n")
+            <>(found_hdr)
+               |
+                  // Reap the completed OP_SEND_TAG CQE so keep-alive connection resets for next request
+                  worker::worker_step(w, 0)
+                  -->
+      time::sleep_ms(2)
+   +acc
+
+accept_client_on: worker::Worker, Int => Int
+accept_client_on = w, port =>
+   cfd = client_connect(port)
+   10 @
+      worker::worker_step(w, 0)
+      time::sleep_ms(1)
+   cfd
+
+main: () => Int
+main = !=>
+   test::suite("edvin: PostgreSQL + SQLite + Bounded Pooling + Transactions (DVA-87)")
+
+   // --- 1. Setup PostgreSQL v3 Mock Server & Migrations ---
+   pg_srv = db::pg_mock_start(db::mock_auth_scram_sha256("edvin_secret"), "", 0, 0)!!
+   pg_cfg = db::pg_default_config("127.0.0.1", pg_srv.port, "postgres", "edvin_secret", "edvindb")
+   // Bounded pool: max_conns = 1, max_waiters = 1 so we can deterministically test queueing and 503 exhaustion
+   pool_cfg = (
+      pg = pg_cfg,
+      max_conns = 1,
+      max_waiters = 1,
+      acquire_timeout_ms = 500,
+      idle_timeout_ms = 60000
+   )
+   pg_pool = db::pg_pool_new(pool_cfg)
+
+   pg_migs = db::Migrations()
+   pg_migs += db::migration(
+      1,
+      "create_accounts",
+      "CREATE TABLE accounts (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INTEGER NOT NULL, note TEXT);",
+      "DROP TABLE accounts;"
+   )
+   pg_migs += db::migration(
+      2,
+      "seed_accounts",
+      "INSERT INTO accounts (id, owner, balance, note) VALUES (1, 'Alice', 1000, 'founder'); " +
+      "INSERT INTO accounts (id, owner, balance, note) VALUES (2, 'Bob', 500, NULL);",
+      "DELETE FROM accounts;"
+   )
+   mig_cnt = db::pg_pool_migrate(pg_pool, pg_migs)
+   assert(<>(mig_cnt) && mig_cnt!! == 2, "pg_pool_migrate applied 2 schema migrations")
+
+   // --- 2. Setup Temporary SQLite Database (WAL mode) & Migrations ---
+   sq_path = "/tmp/edvin_sqlite_dva87_${str::from_int(os::pid!)}.sqlite3"
+   fs::remove(sq_path)
+   sq_conn = db::sqlite_open(sq_path)!!
+   sq_migs = db::Migrations()
+   sq_migs += db::migration(
+      1,
+      "create_notes",
+      "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, author TEXT NOT NULL, body TEXT NOT NULL);",
+      "DROP TABLE notes;"
+   )
+   sq_mig_cnt = db::sqlite_migrate(sq_conn, sq_migs)
+   assert(<>(sq_mig_cnt) && sq_mig_cnt!! == 1, "sqlite_migrate applied 1 migration")
+   db::sqlite_close(sq_conn)
+
+   // --- 3. Build Edvin App with Fast, Nonblocking PG Task, and Isolated SQLite Blocking Routes ---
+   test_port = 19287
+   a = edvin::app("127.0.0.1", test_port)
+   edvin::get(a, "/health", health_handler)
+   edvin::get_task(a, "/pg/account", pg_account_handler(pg_pool))
+   edvin::post_task(a, "/pg/transfer/commit", pg_transfer_commit_handler(pg_pool))
+   edvin::post_task(a, "/pg/transfer/fail", pg_transfer_fail_handler(pg_pool))
+   edvin::post_task(a, "/pg/transfer/explicit-rollback", pg_transfer_explicit_rb_handler(pg_pool))
+   edvin::post_blocking(a, "/sqlite/notes", sqlite_post_note_handler(sq_path))
+   edvin::get_blocking(a, "/sqlite/notes", sqlite_get_notes_handler(sq_path))
+
+   cfg = edvin::build_config(a)
+   w = worker::worker_new(0, 0, cfg, a.registry)!!
+
+   // --- 4. Verify Parameterized PostgreSQL Queries, Prepared Statement Cache Reuse & SQL Injection Safety ---
+   c1 = accept_client_on(w, test_port)
+   client_send_str(c1, "GET /pg/account?owner=Alice HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   res1 = pump_until_response(w, c1, 60)
+   assert(str::starts_with(res1, "HTTP/1.1 200 OK\r\n"), "GET /pg/account?owner=Alice returned 200")
+   assert(str::ends_with(res1, "\r\n\r\nAlice:1000:founder"), "Alice row decoded with note=founder")
+
+   // Repeat query on keep-alive connection to exercise prepared statement cache hit on pooled PG connection
+   client_send_str(c1, "GET /pg/account?owner=Bob HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   res2 = pump_until_response(w, c1, 60)
+   assert(str::ends_with(res2, "\r\n\r\nBob:500:none"), "Bob row decoded with NULL note -> none")
+   assert(pg_pool.total_connects == 1, "single pooled PostgreSQL connection reused across requests")
+
+   // SQL injection attempt in query parameter must NOT bypass WHERE clause or corrupt schema
+   client_send_str(c1, "GET /pg/account?owner='OR%201=1-- HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   res_inj = pump_until_response(w, c1, 60)
+   assert(str::starts_with(res_inj, "HTTP/1.1 404 Not Found\r\n"), "SQL injection attempt safely matched 0 rows (404)")
+
+   // --- 5. Verify Multi-Step PostgreSQL Transactions: Commit, Automatic Rollback on Error, and Explicit Rollback ---
+   client_send_str(c1, "POST /pg/transfer/commit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+   res_tx_ok = pump_until_response(w, c1, 60)
+   assert(str::ends_with(res_tx_ok, "\r\n\r\ntransferred"), "POST /pg/transfer/commit succeeded")
+
+   // Failing transaction must roll back Alice's -300 debit
+   client_send_str(c1, "POST /pg/transfer/fail HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+   res_tx_fail = pump_until_response(w, c1, 60)
+   assert(str::starts_with(res_tx_fail, "HTTP/1.1 409 Conflict\r\n"), "POST /pg/transfer/fail returned 409 after rollback")
+
+   // Explicit rollback transaction must also preserve Alice's balance at 800
+   client_send_str(c1, "POST /pg/transfer/explicit-rollback HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+   res_tx_rb = pump_until_response(w, c1, 60)
+   assert(str::ends_with(res_tx_rb, "\r\n\r\nexplicitly_aborted"), "POST /pg/transfer/explicit-rollback returned 200")
+
+   // Verify Alice is 800 and Bob is 700
+   client_send_str(c1, "GET /pg/account?owner=Alice HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   res_alice_after = pump_until_response(w, c1, 60)
+   assert(str::ends_with(res_alice_after, "\r\n\r\nAlice:800:founder"), "Alice balance is 800 (failed & aborted txs rolled back)")
+
+   client_send_str(c1, "GET /pg/account?owner=Bob HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   res_bob_after = pump_until_response(w, c1, 60)
+   assert(str::ends_with(res_bob_after, "\r\n\r\nBob:700:none"), "Bob balance is 700")
+
+   // --- 6. Verify Bounded Pool Saturation (max_conns=1, max_waiters=1 -> Queueing + 503 PoolExhausted) ---
+   c2 = accept_client_on(w, test_port)
+   c3 = accept_client_on(w, test_port)
+   // Send 3 concurrent PostgreSQL queries before pumping backend completions:
+   // - c1 acquires slot 0
+   // - c2 is queued in FIFO waiter slot (1/1)
+   // - c3 exceeds max_conns (1) + max_waiters (1) -> immediate 503 Service Unavailable
+   client_send_str(c1, "GET /pg/account?owner=Alice HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   client_send_str(c2, "GET /pg/account?owner=Bob HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   client_send_str(c3, "GET /pg/account?owner=Alice HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+   r_c3 = pump_until_response(w, c3, 80)
+   r_c1 = pump_until_response(w, c1, 80)
+   r_c2 = pump_until_response(w, c2, 80)
+   assert(str::starts_with(r_c3, "HTTP/1.1 503 Service Unavailable\r\n"), "3rd concurrent request rejected with 503 PoolExhausted")
+   assert(str::ends_with(r_c1, "\r\n\r\nAlice:800:founder"), "1st concurrent request completed with 200")
+   assert(str::ends_with(r_c2, "\r\n\r\nBob:700:none"), "2nd queued request inherited released slot and completed with 200")
+
+   // --- 7. Verify Isolated SQLite Blocking Routes (Parameterized Insert, SQL Injection Safety & Transaction Rollback) ---
+   inj_payload = "hello'); DROP TABLE notes;--"
+   client_send_str(
+      c1,
+      "POST /sqlite/notes HTTP/1.1\r\nHost: localhost\r\nX-Author: Ada\r\nContent-Length: ${str::from_int(?inj_payload)}\r\n\r\n${inj_payload}"
+   )
+   res_sq1 = pump_until_response(w, c1, 80)
+   assert(str::ends_with(res_sq1, "\r\n\r\nnotes_count:1"), "SQLite parameterized insert committed")
+
+   // Aborted SQLite transaction must roll back its insert
+   abort_body = "ABORT_TX"
+   client_send_str(
+      c1,
+      "POST /sqlite/notes HTTP/1.1\r\nHost: localhost\r\nX-Author: Eve\r\nContent-Length: ${str::from_int(?abort_body)}\r\n\r\n${abort_body}"
+   )
+   res_sq_abort = pump_until_response(w, c1, 80)
+   assert(str::starts_with(res_sq_abort, "HTTP/1.1 400 Bad Request\r\n"), "SQLite aborted tx returned 400")
+
+   client_send_str(c1, "GET /sqlite/notes HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   res_sq_get = pump_until_response(w, c1, 80)
+   assert(str::ends_with(res_sq_get, "\r\n\r\n1:Ada:${inj_payload}"), "SQLite notes table intact and aborted tx rolled back")
+
+   libc::close(c1)
+   libc::close(c2)
+   libc::close(c3)
+   worker::worker_close(w)
+   db::pg_pool_close(pg_pool)
+   db::pg_mock_stop(pg_srv)
+
+   // --- 8. Verify Stalled Query Timeout (504), Client Disconnect Eviction, Reconnect & Unrelated Route Progress ---
+   init_sql =
+      "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL); " +
+      "INSERT INTO items (id, val) VALUES (1, 'initial');"
+   slow_srv = db::pg_mock_start(db::mock_auth_trust!, init_sql, 100, 0)!!
+   slow_pg_cfg = db::pg_default_config("127.0.0.1", slow_srv.port, "postgres", "", "slowdb")
+   slow_pool = db::pg_pool_new(db::pg_pool_default_config(slow_pg_cfg, 1))
+
+   port2 = 19288
+   a2 = edvin::app("127.0.0.1", port2)
+   edvin::get(a2, "/health", fast_ok_handler)
+   edvin::get_task(a2, "/pg/slow", pg_slow_timeout_handler(slow_pool))
+   edvin::get_task(a2, "/pg/normal", pg_normal_handler(slow_pool))
+
+   cfg2 = edvin::build_config(a2)
+   w2 = worker::worker_new(0, 0, cfg2, a2.registry)!!
+
+   cslow = accept_client_on(w2, port2)
+   cfast = accept_client_on(w2, port2)
+
+   // Start stalled query on cslow, and immediately send /health on cfast
+   client_send_str(cslow, "GET /pg/slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   client_send_str(cfast, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+
+   // Fast /health route must complete immediately while /pg/slow is still waiting!
+   r_fast = pump_until_response(w2, cfast, 10)
+   assert(str::ends_with(r_fast, "\r\n\r\nfast_ok"), "unrelated /health request succeeded without waiting for stalled DB query")
+
+   // Stalled query times out after 40ms with 504 Gateway Timeout and evicts the stalled connection
+   r_slow = pump_until_response(w2, cslow, 60)
+   assert(str::starts_with(r_slow, "HTTP/1.1 504 Gateway Timeout\r\n"), "stalled PostgreSQL query timed out with 504")
+   assert(db::pg_pool_evictions(slow_pool) !< 1, "timed-out connection evicted from pool")
+
+   // Subsequent normal query on the same pool transparently opens a fresh connection and succeeds
+   client_send_str(cslow, "GET /pg/normal HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   r_recovered = pump_until_response(w2, cslow, 200)
+   assert(str::ends_with(r_recovered, "\r\n\r\ninitial"), "pool recovered and served next request after timeout eviction")
+
+   // Abrupt client disconnect while an in-flight query is running must evict the connection
+   // and allow a subsequent client to acquire a healthy connection from the pool.
+   evictions_before = db::pg_pool_evictions(slow_pool)
+   c_drop = accept_client_on(w2, port2)
+   client_send_str(c_drop, "GET /pg/normal HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   // Pump once so the query is in-flight on the worker, then abruptly close the client socket
+   3 @
+      worker::worker_step(w2, 0)
+      time::sleep_ms(2)
+   libc::close(c_drop)
+   10 @
+      worker::worker_step(w2, 0)
+      worker::worker_check_timeouts(w2, conn::monotonic_sec!)
+      time::sleep_ms(2)
+
+   client_send_str(cslow, "GET /pg/normal HTTP/1.1\r\nHost: localhost\r\n\r\n")
+   r_after_drop = pump_until_response(w2, cslow, 200)
+   assert(str::ends_with(r_after_drop, "\r\n\r\ninitial"), "pool recovered cleanly after abrupt client disconnect mid-query")
+   assert(db::pg_pool_evictions(slow_pool) > evictions_before, "abrupt client disconnect evicted in-flight pooled connection")
+
+   libc::close(cslow)
+   libc::close(cfast)
+   worker::worker_close(w2)
+   db::pg_pool_close(slow_pool)
+   db::pg_mock_stop(slow_srv)
+
+   fs::remove(sq_path)
+   fs::remove("${sq_path}-wal")
+   fs::remove("${sq_path}-shm")
+
+   test::finish!
+   0
+
+main!

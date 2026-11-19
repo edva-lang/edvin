@@ -1,3 +1,7 @@
 name = edvin
 version = 0.2.0
-edva = 1.4.9
+edva = 1.6.2
+
+dependencies =
+  db =
+    path = ../db

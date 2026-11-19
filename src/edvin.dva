@@ -22,6 +22,7 @@
 #use ./fs
 #use ./server
 #use ./process_workers
+#use ../../db/src/db
 
 #public
 
@@ -40,6 +41,7 @@
 #type OutboundOutcome handler::OutboundOutcome
 #type TaskStep handler::TaskStep
 #type TaskCleanup handler::TaskCleanup
+#type PgTxStep handler::PgTxStep
 #type WsHandler handler::WsHandler
 #type WsFrame ws::DecodedFrame
 #type SseEvent http::SseEvent
@@ -196,6 +198,46 @@ task_await_http = req, next => handler::task_await_http(req, next)
 task_await_http_with_cleanup: handler::OutboundRequest, (handler::OutboundOutcome => handler::TaskStep), (() => ()) => handler::TaskStep
 task_await_http_with_cleanup = req, next, cleanup =>
    handler::task_await_http_with_cleanup(req, next, cleanup)
+
+task_await_pg_query: db::PgPool, String, db::SqlParams, (< db::ExecResult | db::DbError > => handler::TaskStep) => handler::TaskStep
+task_await_pg_query = pool, sql, params, next =>
+   handler::task_await_pg_query(pool, sql, params, next)
+
+task_await_pg_query_with_timeout: db::PgPool, String, db::SqlParams, Int, (< db::ExecResult | db::DbError > => handler::TaskStep), < (() => ()) | > => handler::TaskStep
+task_await_pg_query_with_timeout = pool, sql, params, timeout_ms, next, cleanup =>
+   handler::task_await_pg_query_with_timeout(pool, sql, params, timeout_ms, next, cleanup)
+
+pg_tx_query: String, db::SqlParams, (db::ExecResult => handler::PgTxStep) => handler::PgTxStep
+pg_tx_query = sql, params, next =>
+   handler::pg_tx_query(sql, params, next)
+
+pg_tx_commit: http::Response => handler::PgTxStep
+pg_tx_commit = res =>
+   handler::pg_tx_commit(res)
+
+pg_tx_rollback: http::Response => handler::PgTxStep
+pg_tx_rollback = res =>
+   handler::pg_tx_rollback(res)
+
+pg_tx_commit_then: handler::TaskStep => handler::PgTxStep
+pg_tx_commit_then = step =>
+   handler::pg_tx_commit_then(step)
+
+pg_tx_rollback_then: handler::TaskStep => handler::PgTxStep
+pg_tx_rollback_then = step =>
+   handler::pg_tx_rollback_then(step)
+
+task_await_pg_tx: db::PgPool, handler::PgTxStep, (db::DbError => handler::TaskStep) => handler::TaskStep
+task_await_pg_tx = pool, initial, on_error =>
+   handler::task_await_pg_tx(pool, initial, on_error)
+
+task_await_pg_tx_with_timeout: db::PgPool, handler::PgTxStep, (db::DbError => handler::TaskStep), Int, < (() => ()) | > => handler::TaskStep
+task_await_pg_tx_with_timeout = pool, initial, on_error, timeout_ms, cleanup =>
+   handler::task_await_pg_tx_with_timeout(pool, initial, on_error, timeout_ms, cleanup)
+
+db_error_to_response: db::DbError => http::Response
+db_error_to_response = err =>
+   handler::db_error_to_response(err)
 
 static_dir: App, String => App
 static_dir = a, dir =>

@@ -1,5 +1,8 @@
 lock = 1
 
 packages =
+  db@path =
+    path = ../db
 
 root =
+  db = db@path

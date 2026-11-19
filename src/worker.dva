@@ -20,6 +20,7 @@
 #use ./ring_buf
 #use ./ws
 #use ./fs
+#use ../../db/src/db
 
 #public
 
@@ -759,12 +760,23 @@ worker_check_timeouts = w, now =>
                 [WaitingHandler]
                    c.task_state [Suspended]
                       |
-                         expired_ms = c.outbound_deadline_ms > 0 && now_ms !< c.outbound_deadline_ms
-                         expired_sec = c.outbound_deadline_ms > 0 && (now * 1000) !< c.outbound_deadline_ms
-                         (expired_ms || expired_sec)
+                         peer_closed' = <->
+                         c.fd !< 0
                             |
-                               resume_outbound_timeout(w, c)
-                               closed_count' = closed_count' + 1
+                               peek_b = 0u8
+                               pr = cabi::c_int(libc::recv(c.fd, &peek_b, 1, 0x42))
+                               perr = pr < 0 | libc::errno! | 0
+                               (pr == 0 || (pr < 0 && perr ![EAGAIN, EINTR]))
+                                  | peer_closed' = <+>
+                         peer_closed'
+                            | timed_out' = <+>
+                            |
+                               expired_ms = c.outbound_deadline_ms > 0 && now_ms !< c.outbound_deadline_ms
+                               expired_sec = c.outbound_deadline_ms > 0 && (now * 1000) !< c.outbound_deadline_ms
+                               (expired_ms || expired_sec)
+                                  |
+                                     resume_outbound_timeout(w, c)
+                                     closed_count' = closed_count' + 1
                       |
                          timed_out' = now - c.job_started_ts !< w.config.limits.blocking_handler_deadline
                 [WritingResponse]
@@ -777,6 +789,7 @@ worker_check_timeouts = w, now =>
                      | w.outbound_count = w.outbound_count - 1
                   conn::table_remove(w.conns, c.conn_id)
                   closed_count' = closed_count' + 1
+   worker_check_pg_waiters(w)
    closed_count'
 
 // Earliest absolute deadline (monotonic seconds) among live connections, or -1
@@ -826,7 +839,9 @@ worker_drain = w =>
             handle_cqe(w, cqe.user_data, cqe.res)
             reaped' = reaped' + 1
          | -->
-   reaped' + dispatch_buffered(w)
+   total = reaped' + dispatch_buffered(w)
+   worker_check_pg_waiters(w)
+   total
 
 // Dispatches buffered completions in order until none remain. Returns the count.
 dispatch_buffered: Worker => Int
@@ -1186,6 +1201,19 @@ submit_outbound_send = w, c =>
    queued | conn::table_begin_outbound_io(w.conns, c)
    queued
 
+submit_pg_send: Worker, conn::Connection, db::PgConn => <>
+submit_pg_send = w, c, pgc =>
+   !w.is_running || conn::is_closed(c) || pgc.fd < 0 | --| <->
+   rem = ?pgc.out_buf - pgc.out_pos
+   rem !> 0 | --| <->
+   !reserve_sqe(w) | --| <->
+   c.outbound_fd = pgc.fd
+   ud = make_user_data(OP_OUTBOUND_SEND_TAG, c.conn_id)
+   buf_addr = &pgc.out_buf + pgc.out_pos
+   queued = uring::prep_send(w.ring, pgc.fd, buf_addr, rem, 0x4000, ud)
+   queued | conn::table_begin_outbound_io(w.conns, c)
+   queued
+
 submit_outbound_recv: Worker, conn::Connection => <>
 submit_outbound_recv = w, c =>
    !w.is_running || conn::is_closed(c) || c.outbound_fd < 0 | --| <->
@@ -1198,14 +1226,271 @@ submit_outbound_recv = w, c =>
 // Closes or shuts down the current outbound descriptor before resuming the task step.
 retire_current_outbound_fd: conn::Connection => ()
 retire_current_outbound_fd = c =>
-   c.outbound_fd !< 0
+   conn::conn_retire_outbound_fd(c)
+
+// Releases the connection's leased PostgreSQL pool slot and wakes any queued FIFO waiter
+// that inherited the slot.
+release_pg_slot_and_wake: Worker, conn::Connection, <> => ()
+release_pg_slot_and_wake = w, c, force_evict =>
+   conn::conn_release_pg_slot(c, force_evict)
+   retire_current_outbound_fd(c)
+   worker_check_pg_waiters(w)
+
+// Checks if any connection suspended in `WaitPool` has been assigned a leased slot
+// by `db::pg_pool_release` (including after another client's disconnect/cancellation).
+worker_check_pg_waiters: Worker => ()
+worker_check_pg_waiters = w =>
+   w.conns.conns @ c =>
+      (c.registered && !conn::is_closed(c) && (c.task_state [Suspended]) && (c.pg_phase [WaitPool]) && c.pg_slot_id < 0)
+         |
+            c.pg_pool | pool =>
+               pool.slots @ s =>
+                  ((s.state [Leased]) && s.owner_tag == c.conn_id)
+                     |
+                        c.pg_slot_id = s.slot_id
+                        begin_pg_on_acquired_slot(w, c)
+
+// Resumes a PostgreSQL query task (`AwaitPgQuery`) with `res` inside `c.req_arena`.
+finish_pg_query_task: Worker, conn::Connection, < db::ExecResult | db::DbError >, <> => ()
+finish_pg_query_task = w, c, res, force_evict =>
+   w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
+   next_fn = c.pg_query_next
+   release_pg_slot_and_wake(w, c, force_evict)
+   c.task_state = conn::task_state_active
+   prev = mem::set_current(c.req_arena.raw)
+   site = find_site(w, c, c.parser.head)
+   next_step = next_fn(res)
+   start_task_step(w, c, c.parser.head, site.host, "pg_query", next_step)
+   mem::set_current(prev)
+
+// Finishes a PostgreSQL transaction task (`AwaitPgTx`) by transitioning to `next_step`.
+finish_pg_tx_task: Worker, conn::Connection, handler::TaskStep, <> => ()
+finish_pg_tx_task = w, c, next_step, force_evict =>
+   w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
+   release_pg_slot_and_wake(w, c, force_evict)
+   c.task_state = conn::task_state_active
+   prev = mem::set_current(c.req_arena.raw)
+   site = find_site(w, c, c.parser.head)
+   start_task_step(w, c, c.parser.head, site.host, "pg_tx", next_step)
+   mem::set_current(prev)
+
+// Finishes a failed PostgreSQL transaction task (`AwaitPgTx`) by invoking `c.pg_tx_on_error(err)`.
+finish_pg_tx_error: Worker, conn::Connection, db::DbError, <> => ()
+finish_pg_tx_error = w, c, err, force_evict =>
+   w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
+   err_fn = c.pg_tx_on_error
+   release_pg_slot_and_wake(w, c, force_evict)
+   c.task_state = conn::task_state_active
+   prev = mem::set_current(c.req_arena.raw)
+   site = find_site(w, c, c.parser.head)
+   next_step = err_fn(err)
+   start_task_step(w, c, c.parser.head, site.host, "pg_tx", next_step)
+   mem::set_current(prev)
+
+// Advances to the next `PgTxStep` inside an active `BEGIN` transaction on `pgc`.
+advance_pg_tx_step: Worker, conn::Connection, db::PgConn, handler::PgTxStep => ()
+advance_pg_tx_step = w, c, pgc, tx_step =>
+   tx_step
+      [Query qspec]
+         c.pg_phase = conn::pg_phase_tx_query
+         c.pg_tx_query_next = qspec.next
+         prev_a = mem::set_current(sys::addr_null)
+         q_res = db::pg_begin_query(pgc, qspec.sql, qspec.params)
+         mem::set_current(prev_a)
+         q_res
+            | drive_pg_slot(w, c)
+            | err => handle_pg_error(w, c, err)
+      [Commit res]
+         c.pg_phase = conn::pg_phase_tx_commit
+         c.pg_tx_after_step = handler::TaskStep(Done, res)
+         prev_a = mem::set_current(sys::addr_null)
+         c_res = db::pg_begin_simple_query(pgc, "COMMIT")
+         mem::set_current(prev_a)
+         c_res
+            | drive_pg_slot(w, c)
+            | err => handle_pg_error(w, c, err)
+      [CommitThen next_task_step]
+         c.pg_phase = conn::pg_phase_tx_commit
+         c.pg_tx_after_step = next_task_step
+         prev_a = mem::set_current(sys::addr_null)
+         c_res = db::pg_begin_simple_query(pgc, "COMMIT")
+         mem::set_current(prev_a)
+         c_res
+            | drive_pg_slot(w, c)
+            | err => handle_pg_error(w, c, err)
+      [Rollback res]
+         c.pg_phase = conn::pg_phase_tx_rollback_explicit
+         c.pg_tx_after_step = handler::TaskStep(Done, res)
+         prev_a = mem::set_current(sys::addr_null)
+         rb_res = db::pg_begin_simple_query(pgc, "ROLLBACK")
+         mem::set_current(prev_a)
+         rb_res
+            | drive_pg_slot(w, c)
+            | err => finish_pg_tx_task(w, c, c.pg_tx_after_step, <+>)
+      [RollbackThen next_task_step]
+         c.pg_phase = conn::pg_phase_tx_rollback_explicit
+         c.pg_tx_after_step = next_task_step
+         prev_a = mem::set_current(sys::addr_null)
+         rb_res = db::pg_begin_simple_query(pgc, "ROLLBACK")
+         mem::set_current(prev_a)
+         rb_res
+            | drive_pg_slot(w, c)
+            | err => finish_pg_tx_task(w, c, c.pg_tx_after_step, <+>)
+
+// Handles a PostgreSQL wire, socket, or query error on `c`, including transparent single-retry
+// reconnection when a previously idle pooled socket dropped before the first query exchange,
+// and automatic `ROLLBACK` (or connection eviction) when an error occurs inside `AwaitPgTx`.
+handle_pg_error: Worker, conn::Connection, db::DbError => ()
+handle_pg_error = w, c, err =>
+   !<>(c.pg_pool) || c.pg_slot_id < 0
       |
-         c.outbound_pending_ops > 0
-            | libc::shutdown(c.outbound_fd, 2)
+         c.outbound_kind [PgQuery]
+            | finish_pg_query_task(w, c, <- err +>, <+>)
+            | finish_pg_tx_error(w, c, err, <+>)
+         --|
+   pool = c.pg_pool!!
+   s = pool.slots(c.pg_slot_id)!!
+   pgc = s.conn
+   // If a reused idle connection failed with ConnectError before query execution or right at TxBegin/RunQuery,
+   // transparently reconnect once.
+   can_retry = !c.pg_retried && s.lease_gen > 1 && (err.kind [ConnectError]) && (c.pg_phase [RunQuery, TxBegin])
+   can_retry
+      |
+         c.pg_retried = <+>
+         db::pg_close(pgc)
+         s.evictions = s.evictions + 1
+         pool.total_evictions = pool.total_evictions + 1
+         prev_a = mem::set_current(sys::addr_null)
+         conn_res = db::pg_connect_start(pool.cfg.pg)
+         mem::set_current(prev_a)
+         conn_res
+            | new_c =>
+               s.conn = new_c
+               c.outbound_fd = new_c.fd
+               s.connects = s.connects + 1
+               pool.total_connects = pool.total_connects + 1
+               c.pg_phase = conn::pg_phase_connect_auth
+               drive_pg_slot(w, c)
+            | conn_err =>
+               c.outbound_kind [PgQuery]
+                  | finish_pg_query_task(w, c, <- conn_err +>, <+>)
+                  | finish_pg_tx_error(w, c, conn_err, <+>)
+         --|
+   c.outbound_kind [PgQuery]
+      |
+         is_clean_query_err = (err.kind [QueryError]) && (pgc.phase [Idle]) && pgc.tx_status == 'I
+         finish_pg_query_task(w, c, <- err +>, !is_clean_query_err)
+      |
+         // Inside AwaitPgTx: if we were in TxQuery or TxCommit and the wire protocol reached ReadyForQuery (Idle),
+         // issue an automatic ROLLBACK over io_uring before returning the connection to the pool.
+         ((c.pg_phase [TxQuery, TxCommit]) && (pgc.phase [Idle]) && pgc.fd !< 0)
             |
-               libc::close(c.outbound_fd)
-               c.outbound_fd = -1
-   c.outbound_deadline_ms = 0
+               c.pg_tx_err = err
+               c.pg_phase = conn::pg_phase_tx_rollback_err
+               prev_a = mem::set_current(sys::addr_null)
+               rb_res = db::pg_begin_simple_query(pgc, "ROLLBACK")
+               mem::set_current(prev_a)
+               rb_res
+                  | drive_pg_slot(w, c)
+                  | rb_err => finish_pg_tx_error(w, c, err, <+>)
+            |
+               orig_err = (c.pg_phase [TxRollbackErr]) | c.pg_tx_err | err
+               finish_pg_tx_error(w, c, orig_err, <+>)
+
+// Drives `db::pg_step(pgc)` on connection `c`'s leased pool slot, submitting `io_uring`
+// connect poll, send, or recv operations as needed.
+drive_pg_slot: Worker, conn::Connection => ()
+drive_pg_slot = w, c =>
+   !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
+   pool = c.pg_pool!!
+   s = pool.slots(c.pg_slot_id)!!
+   pgc = s.conn
+   c.outbound_fd = pgc.fd
+   prev_a = mem::set_current(sys::addr_null)
+   st = db::pg_step(pgc)
+   mem::set_current(prev_a)
+   st
+      [WantConnectPoll]
+         !submit_outbound_connect_poll(w, c)
+            | handle_pg_error(w, c, db::err_connect("Failed to submit PostgreSQL connect poll"))
+      [WantSend]
+         !submit_pg_send(w, c, pgc)
+            | handle_pg_error(w, c, db::err_connect("Failed to submit PostgreSQL send"))
+      [WantRecv]
+         !submit_outbound_recv(w, c)
+            | handle_pg_error(w, c, db::err_connect("Failed to submit PostgreSQL recv"))
+      [Failed err]
+         handle_pg_error(w, c, err)
+      [Ready exec_res]
+         c.pg_phase
+            [ConnectAuth]
+               c.outbound_kind [PgQuery]
+                  |
+                     c.pg_phase = conn::pg_phase_run_query
+                     prev_q = mem::set_current(sys::addr_null)
+                     q_res = db::pg_begin_query(pgc, c.pg_sql, c.pg_params)
+                     mem::set_current(prev_q)
+                     q_res
+                        | drive_pg_slot(w, c)
+                        | qerr => handle_pg_error(w, c, qerr)
+                  |
+                     c.pg_phase = conn::pg_phase_tx_begin
+                     prev_b = mem::set_current(sys::addr_null)
+                     b_res = db::pg_begin_simple_query(pgc, "BEGIN")
+                     mem::set_current(prev_b)
+                     b_res
+                        | drive_pg_slot(w, c)
+                        | berr => handle_pg_error(w, c, berr)
+            [RunQuery]
+               finish_pg_query_task(w, c, <+ exec_res ->, <->)
+            [TxBegin]
+               advance_pg_tx_step(w, c, pgc, c.pg_tx_step)
+            [TxQuery]
+               qnext = c.pg_tx_query_next
+               prev = mem::set_current(c.req_arena.raw)
+               next_tx_step = qnext(exec_res)
+               mem::set_current(prev)
+               c.pg_tx_step = next_tx_step
+               advance_pg_tx_step(w, c, pgc, next_tx_step)
+            [TxCommit]
+               finish_pg_tx_task(w, c, c.pg_tx_after_step, <->)
+            [TxRollbackExplicit]
+               finish_pg_tx_task(w, c, c.pg_tx_after_step, <->)
+            [TxRollbackErr]
+               finish_pg_tx_error(w, c, c.pg_tx_err, <->)
+            |
+               handle_pg_error(w, c, db::err_protocol("Unexpected PostgreSQL task phase on Ready"))
+
+// Starts driving a newly acquired (or handed-off) pool slot `c.pg_slot_id` on `c`.
+begin_pg_on_acquired_slot: Worker, conn::Connection => ()
+begin_pg_on_acquired_slot = w, c =>
+   !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
+   pool = c.pg_pool!!
+   s = pool.slots(c.pg_slot_id)!!
+   pgc = s.conn
+   c.outbound_fd = pgc.fd
+   pgc.phase [Idle]
+      |
+         c.outbound_kind [PgQuery]
+            |
+               c.pg_phase = conn::pg_phase_run_query
+               prev_q = mem::set_current(sys::addr_null)
+               q_res = db::pg_begin_query(pgc, c.pg_sql, c.pg_params)
+               mem::set_current(prev_q)
+               q_res
+                  | drive_pg_slot(w, c)
+                  | qerr => handle_pg_error(w, c, qerr)
+            |
+               c.pg_phase = conn::pg_phase_tx_begin
+               prev_b = mem::set_current(sys::addr_null)
+               b_res = db::pg_begin_simple_query(pgc, "BEGIN")
+               mem::set_current(prev_b)
+               b_res
+                  | drive_pg_slot(w, c)
+                  | berr => handle_pg_error(w, c, berr)
+      |
+         c.pg_phase = conn::pg_phase_connect_auth
+         drive_pg_slot(w, c)
 
 // Starts or advances a suspendable TaskStep on connection `c`.
 start_task_step: Worker, conn::Connection, http::RequestHead, String, String, handler::TaskStep => ()
@@ -1284,6 +1569,107 @@ start_task_step = w, c, head, site_host, route_name, step =>
                retire_current_outbound_fd(c)
                next_step = spec.next(handler::OutboundOutcome(ConnectError, "Failed to queue outbound I/O"))
                start_task_step(w, c, head, site_host, route_name, next_step)
+      [AwaitPgQuery spec]
+         w.outbound_count !< w.max_outbound_tasks
+            |
+               spec.cleanup | cb =>
+                  c.task_cleanup = <+ cb +>
+                  c.task_cleanup_ran = <->
+               conn::conn_cancel_task(c)
+               log_access(head.method, head.path, site_host, route_name, 503)
+               res503 = http::response_error(503, "Outbound task concurrency limit reached")
+               out = c.out_buf
+               ?out = 0
+               serializer::serialize_into(res503, <+ head +>, out)
+               c.state = conn::state_writing_response
+               submit_send(w, c)
+               --|
+         spec.cleanup | cb =>
+            c.task_cleanup = <+ cb +>
+            c.task_cleanup_ran = <->
+         now_ms = conn::monotonic_ms!
+         timeout_ms = spec.timeout_ms > 0
+            | spec.timeout_ms
+            | (spec.pool.cfg.pg.query_timeout_ms > 0 | spec.pool.cfg.pg.query_timeout_ms | 5000)
+         c.outbound_kind = conn::outbound_kind_pg_query
+         c.pg_pool = <+ spec.pool +>
+         c.pg_slot_id = -1
+         c.pg_sql = spec.sql
+         c.pg_params = spec.params
+         c.pg_retried = <->
+         c.pg_query_next = spec.next
+         c.outbound_fd = -1
+         c.outbound_deadline_ms = now_ms + timeout_ms
+         c.outbound_gen = c.task_gen
+         c.task_state = conn::task_state_suspended
+         c.state = conn::state_waiting_handler
+         prev_a = mem::set_current(sys::addr_null)
+         acq = db::pg_pool_try_acquire(spec.pool, c.conn_id, now_ms)
+         mem::set_current(prev_a)
+         acq
+            [Exhausted err]
+               c.pg_pool = <-->
+               c.pg_phase = conn::pg_phase_none
+               c.task_state = conn::task_state_active
+               next_step = spec.next(<- err +>)
+               start_task_step(w, c, head, site_host, route_name, next_step)
+            [Queued]
+               c.pg_phase = conn::pg_phase_wait_pool
+               w.outbound_count = w.outbound_count + 1
+            [Acquired sid]
+               c.pg_slot_id = sid
+               w.outbound_count = w.outbound_count + 1
+               begin_pg_on_acquired_slot(w, c)
+      [AwaitPgTx spec]
+         w.outbound_count !< w.max_outbound_tasks
+            |
+               spec.cleanup | cb =>
+                  c.task_cleanup = <+ cb +>
+                  c.task_cleanup_ran = <->
+               conn::conn_cancel_task(c)
+               log_access(head.method, head.path, site_host, route_name, 503)
+               res503 = http::response_error(503, "Outbound task concurrency limit reached")
+               out = c.out_buf
+               ?out = 0
+               serializer::serialize_into(res503, <+ head +>, out)
+               c.state = conn::state_writing_response
+               submit_send(w, c)
+               --|
+         spec.cleanup | cb =>
+            c.task_cleanup = <+ cb +>
+            c.task_cleanup_ran = <->
+         now_ms = conn::monotonic_ms!
+         timeout_ms = spec.timeout_ms > 0
+            | spec.timeout_ms
+            | (spec.pool.cfg.pg.query_timeout_ms > 0 | spec.pool.cfg.pg.query_timeout_ms | 5000)
+         c.outbound_kind = conn::outbound_kind_pg_tx
+         c.pg_pool = <+ spec.pool +>
+         c.pg_slot_id = -1
+         c.pg_retried = <->
+         c.pg_tx_step = spec.initial
+         c.pg_tx_on_error = spec.on_error
+         c.outbound_fd = -1
+         c.outbound_deadline_ms = now_ms + timeout_ms
+         c.outbound_gen = c.task_gen
+         c.task_state = conn::task_state_suspended
+         c.state = conn::state_waiting_handler
+         prev_a = mem::set_current(sys::addr_null)
+         acq = db::pg_pool_try_acquire(spec.pool, c.conn_id, now_ms)
+         mem::set_current(prev_a)
+         acq
+            [Exhausted err]
+               c.pg_pool = <-->
+               c.pg_phase = conn::pg_phase_none
+               c.task_state = conn::task_state_active
+               next_step = spec.on_error(err)
+               start_task_step(w, c, head, site_host, route_name, next_step)
+            [Queued]
+               c.pg_phase = conn::pg_phase_wait_pool
+               w.outbound_count = w.outbound_count + 1
+            [Acquired sid]
+               c.pg_slot_id = sid
+               w.outbound_count = w.outbound_count + 1
+               begin_pg_on_acquired_slot(w, c)
 
 // Resumes a suspended connection's task continuation with the given OutboundOutcome
 // inside `c.req_arena`.
@@ -1304,7 +1690,19 @@ resume_outbound_timeout = w, c =>
    // Advance task_gen so the in-flight kernel CQE on the cancelled outbound socket
    // is ignored when it drains after shutdown(outbound_fd, 2).
    c.task_gen = c.task_gen + 1
-   resume_outbound_task(w, c, handler::OutboundOutcome(Timeout))
+   c.outbound_kind
+      [Http]
+         resume_outbound_task(w, c, handler::OutboundOutcome(Timeout))
+      [PgQuery]
+         t_err = (c.pg_phase [WaitPool])
+            | db::err_timeout("Timed out waiting for available PostgreSQL pool connection")
+            | db::err_timeout("PostgreSQL query timed out")
+         finish_pg_query_task(w, c, <- t_err +>, <+>)
+      [PgTx]
+         t_err = (c.pg_phase [WaitPool])
+            | db::err_timeout("Timed out waiting for available PostgreSQL pool connection")
+            | db::err_timeout("PostgreSQL transaction timed out")
+         finish_pg_tx_error(w, c, t_err, <+>)
 
 handle_outbound_connect: Worker, Int, Int => ()
 handle_outbound_connect = w, cid, res =>
@@ -1312,16 +1710,29 @@ handle_outbound_connect = w, cid, res =>
    c_opt
       | c =>
          !conn::conn_verify_outbound_completion(c, c.outbound_gen) | --|
-         // Check poll result and SO_ERROR (SOL_SOCKET = 1, SO_ERROR = 4)
-         so_err = 0i32
-         so_len = 4i32
-         rc = cabi::c_int(libc::getsockopt(c.outbound_fd, 1, 4, &so_err, &so_len))
-         (res < 0 || ((res .&. (POLLERR .|. POLLHUP .|. POLLNVAL)) != 0) || rc < 0 || so_err != 0i32)
+         c.outbound_kind [Http]
             |
-               resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream connection refused or failed"))
-               --|
-         !submit_outbound_send(w, c)
-            | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Failed to submit outbound request send"))
+               // Check poll result and SO_ERROR (SOL_SOCKET = 1, SO_ERROR = 4)
+               so_err = 0i32
+               so_len = 4i32
+               rc = cabi::c_int(libc::getsockopt(c.outbound_fd, 1, 4, &so_err, &so_len))
+               (res < 0 || ((res .&. (POLLERR .|. POLLHUP .|. POLLNVAL)) != 0) || rc < 0 || so_err != 0i32)
+                  |
+                     resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream connection refused or failed"))
+                     --|
+               !submit_outbound_send(w, c)
+                  | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Failed to submit outbound request send"))
+            |
+               !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
+               pgc = c.pg_pool!!.slots(c.pg_slot_id)!!.conn
+               (res < 0 || ((res .&. (POLLERR .|. POLLHUP .|. POLLNVAL)) != 0))
+                  |
+                     db::pg_close(pgc)
+                     handle_pg_error(w, c, db::err_connect("PostgreSQL async connect poll failed"))
+                     --|
+               db::pg_finish_connect(pgc)
+                  | drive_pg_slot(w, c)
+                  | cerr => handle_pg_error(w, c, cerr)
       | --|
 
 handle_outbound_send: Worker, Int, Int => ()
@@ -1330,18 +1741,30 @@ handle_outbound_send = w, cid, bytes_sent =>
    c_opt
       | c =>
          !conn::conn_verify_outbound_completion(c, c.outbound_gen) | --|
-         bytes_sent !> 0
+         c.outbound_kind [Http]
             |
-               resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream send failed"))
-               --|
-         c.outbound_out_pos = c.outbound_out_pos + bytes_sent
-         c.outbound_out_pos < ?c.outbound_out_buf
+               bytes_sent !> 0
+                  |
+                     resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream send failed"))
+                     --|
+               c.outbound_out_pos = c.outbound_out_pos + bytes_sent
+               c.outbound_out_pos < ?c.outbound_out_buf
+                  |
+                     !submit_outbound_send(w, c)
+                        | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream partial send failed"))
+                  |
+                     !submit_outbound_recv(w, c)
+                        | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Failed to submit upstream response recv"))
             |
-               !submit_outbound_send(w, c)
-                  | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream partial send failed"))
-            |
-               !submit_outbound_recv(w, c)
-                  | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Failed to submit upstream response recv"))
+               !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
+               pgc = c.pg_pool!!.slots(c.pg_slot_id)!!.conn
+               bytes_sent !> 0
+                  |
+                     db::pg_close(pgc)
+                     handle_pg_error(w, c, db::err_connect("PostgreSQL socket send failed"))
+                     --|
+               pgc.out_pos = pgc.out_pos + bytes_sent
+               drive_pg_slot(w, c)
       | --|
 
 handle_outbound_recv: Worker, Int, Int => ()
@@ -1350,35 +1773,49 @@ handle_outbound_recv = w, cid, bytes_read =>
    c_opt
       | c =>
          !conn::conn_verify_outbound_completion(c, c.outbound_gen) | --|
-         bytes_read < 0
+         c.outbound_kind [Http]
             |
-               resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Upstream recv failed"))
-               --|
-         prev = mem::set_current(c.req_arena.raw)
-         bytes_read > 0
+               bytes_read < 0
+                  |
+                     resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Upstream recv failed"))
+                     --|
+               prev = mem::set_current(c.req_arena.raw)
+               bytes_read > 0
+                  |
+                     rb = c.recv_buf
+                     ?rb = bytes_read
+                     ob_in = c.outbound_in_buf
+                     ob_in += rb(0..bytes_read)
+               ob_in = c.outbound_in_buf
+               ?ob_in > MAX_OUTBOUND_RESPONSE
+                  |
+                     mem::set_current(prev)
+                     resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Upstream response exceeded maximum size"))
+                     --|
+               raw_str = +ob_in
+               is_eof = bytes_read == 0
+               parsed_res = parse_outbound_response(raw_str, is_eof)
+               mem::set_current(prev)
+               parsed_res
+                  | opt_resp =>
+                     opt_resp
+                        | resp =>
+                           resume_outbound_task(w, c, handler::OutboundOutcome(Response, resp))
+                        |
+                           !submit_outbound_recv(w, c)
+                              | resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Failed to continue upstream recv"))
+                  | perr =>
+                     resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, perr))
             |
+               !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
+               pgc = c.pg_pool!!.slots(c.pg_slot_id)!!.conn
+               bytes_read !> 0
+                  |
+                     db::pg_close(pgc)
+                     handle_pg_error(w, c, db::err_connect("PostgreSQL backend closed connection"))
+                     --|
                rb = c.recv_buf
                ?rb = bytes_read
-               ob_in = c.outbound_in_buf
-               ob_in += rb(0..bytes_read)
-         ob_in = c.outbound_in_buf
-         ?ob_in > MAX_OUTBOUND_RESPONSE
-            |
-               mem::set_current(prev)
-               resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Upstream response exceeded maximum size"))
-               --|
-         raw_str = +ob_in
-         is_eof = bytes_read == 0
-         parsed_res = parse_outbound_response(raw_str, is_eof)
-         mem::set_current(prev)
-         parsed_res
-            | opt_resp =>
-               opt_resp
-                  | resp =>
-                     resume_outbound_task(w, c, handler::OutboundOutcome(Response, resp))
-                  |
-                     !submit_outbound_recv(w, c)
-                        | resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Failed to continue upstream recv"))
-            | perr =>
-               resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, perr))
+               mem::escape( !=> db::pg_feed_recv(pgc, rb(0..bytes_read)))
+               drive_pg_slot(w, c)
       | --|

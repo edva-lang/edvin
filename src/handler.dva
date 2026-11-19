@@ -6,6 +6,7 @@
 #use crypto
 #use ./ring_buf
 #use ./http
+#use ../../db/src/db
 
 #public
 
@@ -58,9 +59,46 @@
    cleanup: < TaskCleanup | >
 )
 
+// --- PostgreSQL Nonblocking Query & Transaction Task Step Specs (DVA-87) ---
+
+#type PgStepNext (< db::ExecResult | db::DbError > => TaskStep)
+
+#type AwaitPgQuerySpec: (
+   pool: db::PgPool,
+   sql: String,
+   params: db::SqlParams,
+   timeout_ms: Int,
+   next: PgStepNext,
+   cleanup: < TaskCleanup | >
+)
+
+#type PgTxQuerySpec: (
+   sql: String,
+   params: db::SqlParams,
+   next: (db::ExecResult => PgTxStep)
+)
+
+#type PgTxStep <
+   Query(PgTxQuerySpec),
+   Commit(http::Response),
+   Rollback(http::Response),
+   CommitThen(TaskStep),
+   RollbackThen(TaskStep)
+>
+
+#type AwaitPgTxSpec: (
+   pool: db::PgPool,
+   initial: PgTxStep,
+   on_error: (db::DbError => TaskStep),
+   timeout_ms: Int,
+   cleanup: < TaskCleanup | >
+)
+
 #type TaskStep <
    Done(http::Response),
-   AwaitHttp(AwaitHttpSpec)
+   AwaitHttp(AwaitHttpSpec),
+   AwaitPgQuery(AwaitPgQuerySpec),
+   AwaitPgTx(AwaitPgTxSpec)
 >
 
 #type TaskHandler (RequestContext => TaskStep)
@@ -135,6 +173,90 @@ task_await_http = req, next =>
 task_await_http_with_cleanup: OutboundRequest, (OutboundOutcome => TaskStep), TaskCleanup => TaskStep
 task_await_http_with_cleanup = req, next, cleanup =>
    TaskStep(AwaitHttp, (req = req, next = next, cleanup = <+ cleanup +>))
+
+// --- PostgreSQL Nonblocking Query & Transaction TaskStep Constructors (DVA-87) ---
+
+task_await_pg_query: db::PgPool, String, db::SqlParams, (< db::ExecResult | db::DbError > => TaskStep) => TaskStep
+task_await_pg_query = pool, sql, params, next =>
+   TaskStep(
+      AwaitPgQuery,
+      (
+         pool = pool,
+         sql = sql,
+         params = params,
+         timeout_ms = pool.cfg.pg.query_timeout_ms,
+         next = next,
+         cleanup = <-->
+      )
+   )
+
+task_await_pg_query_with_timeout: db::PgPool, String, db::SqlParams, Int, (< db::ExecResult | db::DbError > => TaskStep), < TaskCleanup | > => TaskStep
+task_await_pg_query_with_timeout = pool, sql, params, timeout_ms, next, cleanup =>
+   TaskStep(
+      AwaitPgQuery,
+      (
+         pool = pool,
+         sql = sql,
+         params = params,
+         timeout_ms = timeout_ms,
+         next = next,
+         cleanup = cleanup
+      )
+   )
+
+pg_tx_query: String, db::SqlParams, (db::ExecResult => PgTxStep) => PgTxStep
+pg_tx_query = sql, params, next =>
+   PgTxStep(Query, (sql = sql, params = params, next = next))
+
+pg_tx_commit: http::Response => PgTxStep
+pg_tx_commit = res =>
+   PgTxStep(Commit, res)
+
+pg_tx_rollback: http::Response => PgTxStep
+pg_tx_rollback = res =>
+   PgTxStep(Rollback, res)
+
+pg_tx_commit_then: TaskStep => PgTxStep
+pg_tx_commit_then = step =>
+   PgTxStep(CommitThen, step)
+
+pg_tx_rollback_then: TaskStep => PgTxStep
+pg_tx_rollback_then = step =>
+   PgTxStep(RollbackThen, step)
+
+task_await_pg_tx: db::PgPool, PgTxStep, (db::DbError => TaskStep) => TaskStep
+task_await_pg_tx = pool, initial, on_error =>
+   TaskStep(
+      AwaitPgTx,
+      (
+         pool = pool,
+         initial = initial,
+         on_error = on_error,
+         timeout_ms = pool.cfg.pg.query_timeout_ms,
+         cleanup = <-->
+      )
+   )
+
+task_await_pg_tx_with_timeout: db::PgPool, PgTxStep, (db::DbError => TaskStep), Int, < TaskCleanup | > => TaskStep
+task_await_pg_tx_with_timeout = pool, initial, on_error, timeout_ms, cleanup =>
+   TaskStep(
+      AwaitPgTx,
+      (
+         pool = pool,
+         initial = initial,
+         on_error = on_error,
+         timeout_ms = timeout_ms,
+         cleanup = cleanup
+      )
+   )
+
+db_error_to_response: db::DbError => http::Response
+db_error_to_response = err =>
+   err.kind
+      [PoolExhausted] http::response_error(503, err.message)
+      [Timeout]       http::response_error(504, err.message)
+      [ConnectError, AuthError, ProtocolError] http::response_error(502, err.message)
+      | http::response_error(500, err.message)
 
 // Explicit ownership transfer (DVA-84): deep-copies borrowed RingBuf header spans,
 // request target/path/query, route params, and request body into independent

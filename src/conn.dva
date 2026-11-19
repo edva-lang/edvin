@@ -10,6 +10,7 @@
 #use ./parser
 #use ./http
 #use ./handler
+#use ../../db/src/db
 
 #public
 
@@ -30,6 +31,24 @@
    Completed
 >
 
+#type OutboundKind <
+   Http,
+   PgQuery,
+   PgTx
+>
+
+#type PgTaskPhase <
+   None,
+   WaitPool,
+   ConnectAuth,
+   RunQuery,
+   TxBegin,
+   TxQuery,
+   TxCommit,
+   TxRollbackErr,
+   TxRollbackExplicit
+>
+
 // Enum construction allocates in the current arena. Reuse immutable states so
 // resets, closure, and slot reuse never accumulate values in the worker arena.
 state_reading_head = ConnState(ReadingHead)
@@ -45,12 +64,42 @@ task_state_suspended = TaskState(Suspended)
 task_state_cancelling = TaskState(Cancelling)
 task_state_completed = TaskState(Completed)
 
+outbound_kind_http = OutboundKind(Http)
+outbound_kind_pg_query = OutboundKind(PgQuery)
+outbound_kind_pg_tx = OutboundKind(PgTx)
+
+pg_phase_none = PgTaskPhase(None)
+pg_phase_wait_pool = PgTaskPhase(WaitPool)
+pg_phase_connect_auth = PgTaskPhase(ConnectAuth)
+pg_phase_run_query = PgTaskPhase(RunQuery)
+pg_phase_tx_begin = PgTaskPhase(TxBegin)
+pg_phase_tx_query = PgTaskPhase(TxQuery)
+pg_phase_tx_commit = PgTaskPhase(TxCommit)
+pg_phase_tx_rollback_err = PgTaskPhase(TxRollbackErr)
+pg_phase_tx_rollback_explicit = PgTaskPhase(TxRollbackExplicit)
+
 noop_ws_cb: String => < String | >
 noop_ws_cb = msg => <-->
 
 noop_task_next: handler::OutboundOutcome => handler::TaskStep
 noop_task_next = outc =>
    handler::TaskStep(Done, http::response_error(500, "No active task continuation"))
+
+noop_pg_query_next: < db::ExecResult | db::DbError > => handler::TaskStep
+noop_pg_query_next = res =>
+   handler::TaskStep(Done, http::response_error(500, "No active PostgreSQL query continuation"))
+
+noop_pg_tx_query_next: db::ExecResult => handler::PgTxStep
+noop_pg_tx_query_next = res =>
+   handler::PgTxStep(Rollback, http::response_error(500, "No active PostgreSQL transaction step continuation"))
+
+noop_pg_tx_on_error: db::DbError => handler::TaskStep
+noop_pg_tx_on_error = err =>
+   handler::TaskStep(Done, handler::db_error_to_response(err))
+
+default_done_step = handler::TaskStep(Done, http::response_error(500, "No active task step"))
+default_pg_tx_step = handler::PgTxStep(Rollback, http::response_error(500, "No active PostgreSQL transaction step"))
+default_db_error = db::err_protocol("No error")
 
 #type TimeSpec (
    sec: Int,
@@ -93,12 +142,28 @@ noop_task_next = outc =>
    cleanup_count: Int,
    outbound_fd: Int,
    outbound_pending_ops: Int,
+   outbound_stale_ops: Int,
+   outbound_stale_fd: Int,
    outbound_gen: Int,
    outbound_deadline_ms: Int,
    outbound_out_buf: Builder,
    outbound_out_pos: Int,
    outbound_in_buf: Builder,
-   outbound_next: (handler::OutboundOutcome => handler::TaskStep)
+   outbound_next: (handler::OutboundOutcome => handler::TaskStep),
+   // DVA-87: pooled PostgreSQL query & transaction state machine on io_uring
+   outbound_kind: OutboundKind,
+   pg_phase: PgTaskPhase,
+   pg_pool: < db::PgPool | >,
+   pg_slot_id: Int,
+   pg_sql: String,
+   pg_params: db::SqlParams,
+   pg_retried: <>,
+   pg_query_next: (< db::ExecResult | db::DbError > => handler::TaskStep),
+   pg_tx_step: handler::PgTxStep,
+   pg_tx_query_next: (db::ExecResult => handler::PgTxStep),
+   pg_tx_after_step: handler::TaskStep,
+   pg_tx_on_error: (db::DbError => handler::TaskStep),
+   pg_tx_err: db::DbError
 )
 
 #type Connections Connection{}
@@ -175,12 +240,27 @@ conn_new = fd, cid, in_cap, limits =>
       cleanup_count = 0,
       outbound_fd = -1,
       outbound_pending_ops = 0,
+      outbound_stale_ops = 0,
+      outbound_stale_fd = -1,
       outbound_gen = 0,
       outbound_deadline_ms = 0,
       outbound_out_buf = {8192},
       outbound_out_pos = 0,
       outbound_in_buf = {8192},
-      outbound_next = noop_task_next
+      outbound_next = noop_task_next,
+      outbound_kind = outbound_kind_http,
+      pg_phase = pg_phase_none,
+      pg_pool = <-->,
+      pg_slot_id = -1,
+      pg_sql = "",
+      pg_params = db::SqlParams(),
+      pg_retried = <->,
+      pg_query_next = noop_pg_query_next,
+      pg_tx_step = default_pg_tx_step,
+      pg_tx_query_next = noop_pg_tx_query_next,
+      pg_tx_after_step = default_done_step,
+      pg_tx_on_error = noop_pg_tx_on_error,
+      pg_tx_err = default_db_error
    ) ->
 
 // Runs the connection's registered task cleanup callback at most once per task lifecycle.
@@ -193,6 +273,61 @@ conn_run_task_cleanup = c =>
       cb!
    c.task_cleanup = <-->
 
+// Retires `c.outbound_fd`: if active SQEs are still in flight on `c.outbound_fd`, shuts it down
+// and parks the descriptor in `c.outbound_stale_fd` (`c.outbound_stale_ops = c.outbound_pending_ops`)
+// so `table_complete_outbound` ignores its late CQE and closes the descriptor when drained.
+conn_retire_outbound_fd: Connection => ()
+conn_retire_outbound_fd = c =>
+   c.outbound_fd !< 0
+      |
+         active_ops = c.outbound_pending_ops - c.outbound_stale_ops
+         active_ops > 0
+            |
+               libc::shutdown(c.outbound_fd, 2)
+               c.outbound_stale_fd !< 0 && c.outbound_stale_fd != c.outbound_fd
+                  | libc::close(c.outbound_stale_fd)
+               c.outbound_stale_fd = c.outbound_fd
+               c.outbound_stale_ops = c.outbound_pending_ops
+               c.outbound_fd = -1
+            |
+               libc::close(c.outbound_fd)
+               c.outbound_fd = -1
+   c.outbound_deadline_ms = 0
+
+// Releases or evicts the connection's currently leased PostgreSQL pool slot (or cancels its pool waiter).
+// If `force_evict` is `<+>` and `c.outbound_pending_ops > c.outbound_stale_ops`, detaches `s.conn.fd = -1` first so
+// `conn_retire_outbound_fd` retains the descriptor until the pending kernel SQE drains via `table_complete_outbound`.
+conn_release_pg_slot: Connection, <> => < (Int, Int) | >
+conn_release_pg_slot = c, force_evict =>
+   c.pg_pool
+      | pool =>
+         now_ms = monotonic_ms!
+         c.pg_slot_id < 0
+            |
+               prev_a = mem::set_current(sys::addr_null)
+               db::pg_pool_cancel_waiter(pool, c.conn_id)
+               mem::set_current(prev_a)
+               c.pg_pool = <-->
+               c.pg_phase = pg_phase_none
+               <-->
+            |
+               sid = c.pg_slot_id
+               c.pg_slot_id = -1
+               c.pg_pool = <-->
+               c.pg_phase = pg_phase_none
+               s = pool.slots(sid)!!
+               active_ops = c.outbound_pending_ops - c.outbound_stale_ops
+               (force_evict && active_ops > 0)
+                  |
+                     s.conn.fd = -1
+                  |
+                     c.outbound_fd = -1
+               prev_a = mem::set_current(sys::addr_null)
+               res = db::pg_pool_release(pool, sid, force_evict, now_ms)
+               mem::set_current(prev_a)
+               res
+      | <-->
+
 // Begins a new request task on a connection, advancing task_gen and installing an optional
 // cleanup callback. Returns the new task generation.
 conn_begin_task: Connection, < (() => ()) | > => Int
@@ -202,6 +337,10 @@ conn_begin_task = c, cleanup_opt =>
    c.task_cleanup = cleanup_opt
    c.task_cleanup_ran = <->
    c.outbound_gen = c.task_gen
+   c.outbound_kind = outbound_kind_http
+   c.pg_phase = pg_phase_none
+   c.pg_pool = <-->
+   c.pg_slot_id = -1
    c.task_gen
 
 // Transitions an active task into Suspended state while awaiting an outbound descriptor
@@ -211,6 +350,7 @@ conn_suspend_task = c, out_fd, deadline_ms, next_fn, cleanup_opt =>
    cleanup_opt | cb =>
       c.task_cleanup = <+ cb +>
       c.task_cleanup_ran = <->
+   c.outbound_kind = outbound_kind_http
    c.outbound_fd = out_fd
    c.outbound_deadline_ms = deadline_ms
    c.outbound_gen = c.task_gen
@@ -221,19 +361,17 @@ conn_suspend_task = c, out_fd, deadline_ms, next_fn, cleanup_opt =>
 // Marks a task as completed and runs its cleanup callback once if registered.
 conn_complete_task: Connection => ()
 conn_complete_task = c =>
+   conn_release_pg_slot(c, <->)
    conn_run_task_cleanup(c)
-   c.outbound_fd !< 0
-      |
-         c.outbound_pending_ops > 0
-            | libc::shutdown(c.outbound_fd, 2)
-            |
-               libc::close(c.outbound_fd)
-               c.outbound_fd = -1
-   c.outbound_deadline_ms = 0
+   conn_retire_outbound_fd(c)
    c.outbound_next = noop_task_next
+   c.pg_query_next = noop_pg_query_next
+   c.pg_tx_query_next = noop_pg_tx_query_next
+   c.pg_tx_on_error = noop_pg_tx_on_error
    c.task_state = task_state_completed
 
 // Cancels an in-flight or suspended task on a connection:
+// - Evicts any in-flight PostgreSQL pool connection (or cancels queued pool waiter)
 // - Runs task cleanup exactly once
 // - Advances task_gen so any late outbound completion from the cancelled generation is rejected
 // - Wakes or closes the outbound socket (retaining the fd number if kernel SQEs are still pending)
@@ -241,17 +379,14 @@ conn_cancel_task: Connection => ()
 conn_cancel_task = c =>
    c.task_state [Idle, Completed] | --|
    c.task_state = task_state_cancelling
+   conn_release_pg_slot(c, <+>)
    conn_run_task_cleanup(c)
    c.task_gen = c.task_gen + 1
-   c.outbound_deadline_ms = 0
+   conn_retire_outbound_fd(c)
    c.outbound_next = noop_task_next
-   c.outbound_fd !< 0
-      |
-         c.outbound_pending_ops > 0
-            | libc::shutdown(c.outbound_fd, 2)
-            |
-               libc::close(c.outbound_fd)
-               c.outbound_fd = -1
+   c.pg_query_next = noop_pg_query_next
+   c.pg_tx_query_next = noop_pg_tx_query_next
+   c.pg_tx_on_error = noop_pg_tx_on_error
    c.outbound_pending_ops == 0 | c.task_state = task_state_idle
 
 // Verifies whether an outbound completion matching expected_gen is still valid for this connection.
@@ -302,7 +437,7 @@ conn_reset_for_next = c =>
          c.parser.body_consumed > 65536 || ?c.out_buf > 65536 || ?c.outbound_in_buf > 65536
             | mem::release(c.req_arena)
          mem::restore_to(c.req_arena, 0)
-         mem::with(c.req_arena, !=> parser::reset_for_next(c.parser))
+   mem::with(c.req_arena, !=> parser::reset_for_next(c.parser))
    reset_output(c)
    c.out_pos = 0
    c.requests_served = c.requests_served + 1
@@ -406,9 +541,24 @@ table_add = tbl, fd, in_cap, limits =>
          c.task_cleanup_ran = <->
          c.outbound_fd = -1
          c.outbound_pending_ops = 0
+         c.outbound_stale_ops = 0
+         c.outbound_stale_fd = -1
          c.outbound_gen = c.task_gen
          c.outbound_deadline_ms = 0
          c.outbound_next = noop_task_next
+         c.outbound_kind = outbound_kind_http
+         c.pg_phase = pg_phase_none
+         c.pg_pool = <-->
+         c.pg_slot_id = -1
+         c.pg_sql = ""
+         c.pg_params = db::SqlParams()
+         c.pg_retried = <->
+         c.pg_query_next = noop_pg_query_next
+         c.pg_tx_step = default_pg_tx_step
+         c.pg_tx_query_next = noop_pg_tx_query_next
+         c.pg_tx_after_step = default_done_step
+         c.pg_tx_on_error = noop_pg_tx_on_error
+         c.pg_tx_err = default_db_error
          tbl.active_count = tbl.active_count + 1
          <+ c ->
       |
@@ -498,6 +648,16 @@ table_complete_outbound = tbl, cid =>
    c.outbound_pending_ops !> 0 |-->
    c.outbound_pending_ops = c.outbound_pending_ops - 1
    tbl.pending_count = tbl.pending_count - 1
+   c.outbound_stale_ops > 0
+      |
+         c.outbound_stale_ops = c.outbound_stale_ops - 1
+         c.outbound_stale_ops == 0 && c.outbound_stale_fd !< 0
+            |
+               libc::close(c.outbound_stale_fd)
+               c.outbound_stale_fd = -1
+         !c.registered && c.pending_ops == 0 && c.outbound_pending_ops == 0
+            | table_release(tbl, c)
+         --| <-->
    c.outbound_pending_ops == 0 && (c.task_state [Cancelling, Completed, Idle] || !c.registered)
       |
          c.outbound_fd !< 0

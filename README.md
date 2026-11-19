@@ -126,6 +126,22 @@ a = app("127.0.0.1", 8080)
 get_task(a, "/profile/:id", fetch_profile)
 ```
 
+## PostgreSQL & SQLite Integration, Bounded Pooling & Transactions (`db` & `edvin`)
+
+Edvin integrates with the standalone **`db` package (`../db`)** (`DVA-87`) to provide parameterized queries, compile-time typed row decoding (`db::decode_rows`), bounded connection pooling, schema migrations, and transaction lifecycle management for **PostgreSQL** and **SQLite**:
+
+### 1. Nonblocking PostgreSQL Queries & Transactions (`task_await_pg_query` / `task_await_pg_tx`)
+- **Pure-Edva PostgreSQL v3 Wire Protocol (`db::pg`)**: Drives nonblocking connections directly on the worker's `io_uring` event loop (`OP_OUTBOUND_CONNECT_TAG`, `OP_OUTBOUND_SEND_TAG`, `OP_OUTBOUND_RECV_TAG`) using the Extended Query protocol (`Parse` / `Bind` / `Describe` / `Execute` / `Close` / `Sync`) with out-of-line `$1..$N` parameter binding, SCRAM-SHA-256 / MD5 / cleartext authentication, and a per-connection LRU prepared statement cache.
+- **Bounded Connection Pooling (`db::PgPool`)**: Enforces `max_conns`, `max_waiters`, `acquire_timeout_ms`, and `idle_timeout_ms`. When all `max_conns` slots are leased, up to `max_waiters` requests queue in FIFO order on the worker loop; requests beyond `max_conns + max_waiters` fail immediately with `PoolExhausted` (`503 Service Unavailable` via `edvin::db_error_to_response`). Released slots are handed off directly to the next queued FIFO waiter.
+- **Automatic Transaction Rollback & Fault Recovery (`task_await_pg_tx`)**: Multi-step nonblocking transactions (`pg_tx_query`, `pg_tx_commit`, `pg_tx_rollback`) execute inside `BEGIN` ... `COMMIT` on a single leased pool connection. If any step returns a query error, times out (`504 Gateway Timeout`), or the client abruptly disconnects (`conn_cancel_task`), Edvin automatically issues `ROLLBACK` (or evicts and closes the socket if mid-wire) before returning the slot to the pool. Broken idle connections transparently reconnect once on retry.
+
+### 2. Isolated SQLite Execution (`db::sqlite` + `BlockingHandler`)
+- **WAL & Single-Writer Concurrency**: `db::sqlite_open` configures `PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;` and `sqlite3_busy_timeout` (default `5000ms`), with `?1..?N` parameter binding and a per-connection LRU `sqlite3_stmt*` cache.
+- **Worker Event-Loop Isolation**: Blocking SQLite disk I/O runs inside Edvin's isolated `BlockingHandler` routes (`get_blocking`, `post_blocking`) with `db::sqlite_tx` / `db::sqlite_with_tx` (`BEGIN IMMEDIATE` ... `COMMIT` / `ROLLBACK`), ensuring unrelated fast HTTP routes on the `io_uring` worker loop never stall on disk I/O.
+
+### 3. Schema Migrations (`db::migrate`)
+- Supports both in-memory `db::Migrations` and directory-based `NNNN_name.sql` files (`db::load_migrations_dir`) tracked in `_edva_migrations` with transactional execution and SHA-256 checksum verification (`db::pg_pool_migrate`, `db::sqlite_migrate`).
+
 ## Standalone Server Quickstart
 
 ### Build
