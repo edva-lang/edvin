@@ -1,0 +1,287 @@
+// src/edvin_cli.dva - Dedicated CLI for scaffolding, dev, build, and test workflows (DVA-90).
+//
+// Keeps the standalone `edvin` server binary strictly serve-only while providing:
+//   edvin-cli new <dir> [--template api|fullstack] [--edvin-path <p>] [--vid-path <p>] [--git]
+//   edvin-cli dev [dir] [--watch]
+//   edvin-cli build [dir] [--release]
+//   edvin-cli test [dir]
+
+#use fs
+#use io
+#use os
+#use path
+#use str
+#use sys
+#use ./scaffold
+
+EDVIN_CLI_VERSION = "0.2.0"
+
+find_edva_bin: () => String
+find_edva_bin = !=>
+   env_b = os::env_or("EDVA", "")
+   ?env_b > 0 | --| env_b
+   os::which("edva") |_| "edva"
+
+find_vid_bin: () => < String | >
+find_vid_bin = !=>
+   env_v = os::env_or("VID", "")
+   ?env_v > 0 | --| <+ env_v +>
+   os::which("vid")
+
+print_usage: () => ()
+print_usage = !=>
+   io::out $ """
+   edvin-cli ${EDVIN_CLI_VERSION} — Edvin (+ optional vid) project scaffolding & workflow CLI
+
+   Usage:
+     edvin-cli new <dir> [--template api|fullstack] [--edvin-path <p>] [--vid-path <p>] [--git]
+     edvin-cli dev [dir] [--watch]
+     edvin-cli build [dir] [--release]
+     edvin-cli test [dir]
+     edvin-cli --version | --help
+
+   Templates:
+     api        API-only Edvin service (zero vid dependency, typed contracts, OpenAPI, socket-free tests)
+     fullstack  Edvin + vid SSR/Wasm project with shared contract types and socket-free tests
+   """
+
+run_in_dir: String, String, os::Args => Int
+run_in_dir = dir, bin, args =>
+   opts = os::with_cwd(os::spawn_opts!, dir)
+   os::exec_opts(bin, args, opts, "")
+      | res =>
+         ?res.stdout > 0 | io::outs(res.stdout)
+         ?res.stderr > 0 | io::errs(res.stderr)
+         res.status
+      |
+         io::err $ "[edvin-cli] Failed to execute '${bin}' in '${dir}'"
+         1
+
+compile_vid_assets: String => Int
+compile_vid_assets = dir =>
+   views_dir = path::join(dir, "views")
+   client_entry = path::join(dir, "client/app.dva")
+   has_views = fs::exists(views_dir)
+   has_client = fs::exists(client_entry)
+   !has_views && !has_client | --| 0
+
+   has_views
+      |
+         home_vid = path::join(views_dir, "home.vid")
+         fs::exists(home_vid)
+            |
+               find_vid_bin!
+                  | vbin =>
+                     gen_dir = path::join(dir, "src/views")
+                     _ok = fs::create_dir_all(gen_dir)
+                     out_dva = path::join(gen_dir, "home.dva")
+                     io::out $ "[edvin-cli] Compiling ${home_vid} -> ${out_dva}"
+                     rc = run_in_dir(dir, vbin, os::Args("views/home.vid", "-o", "src/views/home.dva"))
+                     rc != 0 | --| rc
+                  |
+                     io::err $ "[edvin-cli] Note: 'vid' CLI not found on PATH (set VID=/path/to/vid to compile views/*.vid)"
+
+   has_client
+      |
+         pub_dir = path::join(dir, "public")
+         _ok2 = fs::create_dir_all(pub_dir)
+         edva_bin = find_edva_bin!
+         io::out $ "[edvin-cli] Building Wasm client -> public/app.wasm"
+         rc = run_in_dir(dir, edva_bin, os::Args("build", "--target", "wasm32-unknown-unknown", "-o", "public/app.wasm", "client/app.dva"))
+         rc != 0 | --| rc
+   0
+
+cmd_new: String{} => Int
+cmd_new = args =>
+   ?args < 2
+      |
+         io::err $ "[edvin-cli] Missing target directory. Usage: edvin-cli new <dir> [--template api|fullstack]"
+         --| 2
+
+   target_dir' = ++""
+   tmpl_raw' = ++"api"
+   edvin_path' = ++"../edvin"
+   vid_path' = ++"../vid"
+   use_git' = <->
+
+   i' = 1
+   0.. @
+      i' !< ?args | -->
+      a = args(i')!!
+      a
+         ["--template", "-t"]
+            i' + 1 !< ?args
+               |
+                  io::err $ "[edvin-cli] --template requires a value ('api' or 'fullstack')"
+                  --| 2
+            tmpl_raw' = ++args(i' + 1)!!
+            i' = i' + 2
+         ["--edvin-path"]
+            i' + 1 !< ?args
+               |
+                  io::err $ "[edvin-cli] --edvin-path requires a path"
+                  --| 2
+            edvin_path' = ++args(i' + 1)!!
+            i' = i' + 2
+         ["--vid-path"]
+            i' + 1 !< ?args
+               |
+                  io::err $ "[edvin-cli] --vid-path requires a path"
+                  --| 2
+            vid_path' = ++args(i' + 1)!!
+            i' = i' + 2
+         ["--git"]
+            use_git' = <+>
+            i' = i' + 1
+         |
+            str::starts_with(a, "-")
+               |
+                  io::err $ "[edvin-cli] Unknown flag '${a}'"
+                  --| 2
+            target_dir' = ++a
+            i' = i' + 1
+
+   ?target_dir' == 0
+      |
+         io::err $ "[edvin-cli] Missing target directory for 'new'"
+         --| 2
+
+   tmpl_res = scaffold::parse_template_kind(tmpl_raw')
+   tmpl_res
+      | tmpl =>
+         app_name = scaffold::sanitize_pkg_name(path::basename(target_dir'))
+         opts = scaffold::ScaffoldOptions(
+            target_dir',
+            app_name,
+            tmpl,
+            edvin_path',
+            vid_path',
+            use_git'
+         )
+         scaffold::scaffold_project(opts)
+            | files =>
+               io::out $ "[edvin-cli] Created ${tmpl_raw'} project '${app_name}' in ${target_dir'}:"
+               files @ f => io::out $ "  + ${f}"
+               0
+            | err =>
+               io::err $ "[edvin-cli] ${err}"
+               1
+      | err =>
+         io::err $ "[edvin-cli] ${err}"
+         2
+
+cmd_build: String{} => Int
+cmd_build = args =>
+   dir' = ++"."
+   release' = <->
+   i' = 1
+   0.. @
+      i' !< ?args | -->
+      a = args(i')!!
+      a
+         ["--release", "-r"]
+            release' = <+>
+            i' = i' + 1
+         |
+            dir' = ++a
+            i' = i' + 1
+
+   rc_vid = compile_vid_assets(dir')
+   rc_vid != 0 | --| rc_vid
+
+   edva_bin = find_edva_bin!
+   b_args = release' | os::Args("build", "--release") | os::Args("build")
+   io::out $ "[edvin-cli] Building Edvin package in ${dir'}"
+   run_in_dir(dir', edva_bin, b_args)
+
+cmd_test: String{} => Int
+cmd_test = args =>
+   dir = ?args > 1 | args(1)!! | "."
+   edva_bin = find_edva_bin!
+   io::out $ "[edvin-cli] Running socket-free & package tests in ${dir}"
+   rc = run_in_dir(dir, edva_bin, os::Args("test"))
+   rc != 0 | --| rc
+   client_entry = path::join(dir, "client/app.dva")
+   fs::exists(client_entry)
+      |
+         io::out $ "[edvin-cli] Typechecking Wasm client (wasm32-unknown-unknown)"
+         --| run_in_dir(dir, edva_bin, os::Args("check", "--target", "wasm32-unknown-unknown", "client/app.dva"))
+   0
+
+cmd_dev: String{} => Int
+cmd_dev = args =>
+   dir' = ++"."
+   watch' = <->
+   i' = 1
+   0.. @
+      i' !< ?args | -->
+      a = args(i')!!
+      a
+         ["--watch", "-w"]
+            watch' = <+>
+            i' = i' + 1
+         |
+            dir' = ++a
+            i' = i' + 1
+
+   watch'
+      |
+         // DVA-49 owns live-reload watching (`vid watch`); delegate when available rather than duplicating a watcher.
+         find_vid_bin!
+            | vbin =>
+               probe = os::exec_args(vbin, os::Args("watch", "--help"))
+               has_watch = probe | r => r.status == 0 && str::contains(r.stdout, "watch") | <->
+               has_watch
+                  |
+                     io::out $ "[edvin-cli] Delegating live reload to '${vbin} watch' (DVA-49)"
+                     --| run_in_dir(dir', vbin, os::Args("watch"))
+                  |
+                     io::err $ "[edvin-cli] Live-reload watcher ('vid watch', DVA-49) is not yet available in '${vbin}'."
+                     io::err $ "[edvin-cli] Run 'edvin-cli dev ${dir'}' for single-shot build & run, or upgrade 'vid' once DVA-49 lands."
+                     --| 1
+            |
+               io::err $ "[edvin-cli] '--watch' requires 'vid watch' (DVA-49), which is not on PATH."
+               io::err $ "[edvin-cli] Run 'edvin-cli dev ${dir'}' for single-shot build & run."
+               --| 1
+
+   build_args = String{}()
+   build_args += "build"
+   build_args += dir'
+   rc_b = cmd_build(build_args)
+   rc_b != 0 | --| rc_b
+
+   abs_dir = dir' == "." | os::cwd! | (path::is_abs(dir') | dir' | path::join(os::cwd!, dir'))
+   pkg_name = scaffold::sanitize_pkg_name(path::basename(abs_dir))
+   bin_path = path::join(dir', pkg_name)
+   !fs::exists(bin_path)
+      |
+         io::out $ "[edvin-cli] Build succeeded in ${dir'}. Start your binary with EDVIN_PORT=8080 ./<name>."
+         --| 0
+   io::out $ "[edvin-cli] Starting ${bin_path} (dev mode)"
+   run_in_dir(dir', "./${pkg_name}", os::Args())
+
+run_cli: () => Int
+run_cli = !=>
+   args = String{}()
+   1..sys::argc @ i => args += sys::argv_string(i)
+   ?args == 0
+      |
+         print_usage!
+         --| 0
+   sub = args(0)!!
+   sub
+      ["new"] cmd_new(args)
+      ["build"] cmd_build(args)
+      ["test"] cmd_test(args)
+      ["dev"] cmd_dev(args)
+      ["--version", "-v", "version"]
+         io::out $ "edvin-cli ${EDVIN_CLI_VERSION}"
+         0
+      ["--help", "-h", "help"]
+         print_usage!
+         0
+      |
+         io::err $ "[edvin-cli] Unknown subcommand '${sub}'. Run 'edvin-cli --help'."
+         2
+
+sys::exit(run_cli!)

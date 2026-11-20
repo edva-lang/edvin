@@ -1,0 +1,165 @@
+// tests/test_app_harness.dva - Socket-free application test harness & scaffolding tests (DVA-90).
+
+#use fs
+#use path
+#use str
+#use json
+#use test
+#use ../src/edvin
+#use ../src/http
+#use ../src/handler
+#use ../src/contract
+#use ../src/scaffold
+
+#type CreateWidgetReq: (
+   title: String,
+   count: Int
+)
+
+#type WidgetResp: (
+   id: Int,
+   title: String,
+   count: Int
+)
+
+#type ApiHdr: (
+   x_client_id: String,
+   x_trace: < String | >
+)
+
+ping_handler: handler::RequestContext => < http::Response | http::HttpError >
+ping_handler = ctx =>
+   _c = ctx
+   <+ edvin::ok_json("{\"pong\":true}") ->
+
+boom_handler: handler::RequestContext => < http::Response | http::HttpError >
+boom_handler = ctx =>
+   _c = ctx
+   <- edvin::err_internal("internal secret Bearer tok_xyz_999") +>
+
+stream_handler: handler::RequestContext => < http::Response | http::HttpError >
+stream_handler = ctx =>
+   _c = ctx
+   chunks = String{}()
+   chunks += "hello "
+   chunks += "stream"
+   <+ http::ok_stream_chunks("text/plain", chunks) ->
+
+test_socket_free_harness: () => ()
+test_socket_free_harness = !=>
+   a0 = edvin::app("127.0.0.1", 0)
+   a1 = edvin::with_api_info(a0, "Harness API", "1.0.0", "Socket-free test app")
+   a2 = edvin::get(a1, "/ping", (edvin::with_security_headers, edvin::with_request_id, ping_handler))
+   a3 = edvin::get(a2, "/boom", (edvin::with_request_id, boom_handler))
+   a4 = edvin::get(a3, "/stream", stream_handler)
+
+   rules = contract::FieldRules()
+   rules += contract::rule_len("body", "title", 2, 40)
+   rules += contract::rule_int_range("body", "count", 1, 100)
+
+   a5 = edvin::endpoint_with(
+      Int, contract::Empty, ApiHdr, CreateWidgetReq, WidgetResp,
+      a4,
+      http::Method(Post),
+      "/api/v1/orgs/:org_id/widgets",
+      "create_widget",
+      "Create widget",
+      201,
+      rules,
+      contract::ErrorDocs(),
+      <-->,
+      (org_id, _q, _h, body =>
+         org_id == 999 | --| <- contract::err_not_found("org not found") +>
+         <+ WidgetResp(org_id * 10, body.title, body.count) ->
+      )
+   )
+   a6 = edvin::serve_openapi(a5, "/openapi.json")
+
+   // Zero sockets, zero io_uring!
+   tc = edvin::test_client(a6)
+
+   // 1. Middleware + security headers + X-Request-Id
+   r_ping = edvin::test_get(tc, "/ping")
+   test::check(r_ping.status == 200, "GET /ping -> 200")
+   test::check(r_ping.body == "{\"pong\":true}", "GET /ping body")
+   test::check(<>(edvin::test_header_opt(r_ping, "X-Request-Id")), "X-Request-Id present")
+   test::check((edvin::test_header_opt(r_ping, "X-Frame-Options") | v => v == "DENY" | <->), "security header applied")
+   test::check(str::contains(r_ping.raw_http, "HTTP/1.1 200 OK\r\n"), "serialized raw HTTP/1.1")
+
+   // 2. Typed contract POST with path + header + JSON body -> 201
+   hdrs = http::Headers()
+   hdrs += ("X-Client-Id", "cli-7")
+   r_ok = edvin::test_post_json_with_headers(tc, "/api/v1/orgs/5/widgets", hdrs, "{\"title\":\"gear\",\"count\":3}")
+   test::check(r_ok.status == 201, "POST widget -> 201")
+   dec = edvin::test_json_decode(WidgetResp, r_ok)
+   dec
+      | w => test::check(w.id == 50 && w.title == "gear" && w.count == 3, "decoded WidgetResp")
+      | err => test::check(<->, "decode failed: ${err}")
+
+   // 3. Validation error -> 422
+   r_val = edvin::test_post_json_with_headers(tc, "/api/v1/orgs/5/widgets", hdrs, "{\"title\":\"x\",\"count\":0}")
+   test::check(r_val.status == 422, "constraint violation -> 422")
+   test::check(str::contains(r_val.body, "\"error\":\"validation_error\""), "structured ApiError")
+
+   // 4. Malformed JSON -> 400
+   r_mal = edvin::test_post_json_with_headers(tc, "/api/v1/orgs/5/widgets", hdrs, "{bad")
+   test::check(r_mal.status == 400, "malformed JSON -> 400")
+
+   // 5. Missing required header -> 422
+   r_nohdr = edvin::test_post_json(tc, "/api/v1/orgs/5/widgets", "{\"title\":\"gear\",\"count\":3}")
+   test::check(r_nohdr.status == 422, "missing required header -> 422")
+
+   // 6. Documented 404 from handler & unknown route 404
+   r_404h = edvin::test_post_json_with_headers(tc, "/api/v1/orgs/999/widgets", hdrs, "{\"title\":\"gear\",\"count\":3}")
+   test::check(r_404h.status == 404, "handler err_not_found -> 404")
+
+   r_404r = edvin::test_get(tc, "/does-not-exist")
+   test::check(r_404r.status == 404, "unmatched route -> 404")
+
+   // 7. Secret-safe 500 error via with_request_id
+   r_boom = edvin::test_get(tc, "/boom")
+   test::check(r_boom.status == 500, "/boom -> 500")
+   test::check(!str::contains(r_boom.body, "tok_xyz_999"), "/boom never leaks secret")
+
+   // 8. Streamed response materialized in memory
+   r_str = edvin::test_get(tc, "/stream")
+   test::check(r_str.status == 200 && r_str.body == "hello stream", "streamed body materialized")
+
+   // 9. Raw HTTP/1.1 protocol rejection (bare LF) via dispatch_raw
+   r_bare_lf = edvin::test_dispatch_raw(tc, "GET /ping HTTP/1.1\nHost: localhost\n\n")
+   test::check(r_bare_lf.status == 400, "bare LF rejected by real HTTP/1.1 parser")
+
+   // 10. OpenAPI served in-memory
+   r_oa = edvin::test_get(tc, "/openapi.json")
+   test::check(r_oa.status == 200 && str::contains(r_oa.body, "\"create_widget\""), "OpenAPI served")
+
+test_scaffolding_templates: () => ()
+test_scaffolding_templates = !=>
+   api_dir = "/tmp/edvin_test_scaffold_api"
+   full_dir = "/tmp/edvin_test_scaffold_full"
+
+   api_opts = scaffold::ScaffoldOptions(api_dir, "demo_api", scaffold::TemplateKind(Api), "../edvin", "../vid", <->)
+   scaffold::scaffold_project(api_opts)
+      | files =>
+         test::check(?files == 5, "api template writes 5 files")
+         ccl = fs::read_to_string(path::join(api_dir, "edva.ccl")) |_| ""
+         test::check(str::contains(ccl, "edvin ="), "api edva.ccl depends on edvin")
+         test::check(!str::contains(ccl, "vid ="), "api template has zero vid dependency")
+      | err => test::check(<->, "api scaffold failed: ${err}")
+
+   full_opts = scaffold::ScaffoldOptions(full_dir, "demo_full", scaffold::TemplateKind(Fullstack), "../edvin", "../vid", <+>)
+   scaffold::scaffold_project(full_opts)
+      | files =>
+         test::check(?files == 8, "fullstack template writes 8 files")
+         ccl = fs::read_to_string(path::join(full_dir, "edva.ccl")) |_| ""
+         test::check(str::contains(ccl, "github.com/edva-lang/edvin.git"), "git mode uses edvin git URL")
+         test::check(str::contains(ccl, "github.com/edva-lang/vid.git"), "git mode uses vid git URL")
+         test::check(fs::exists(path::join(full_dir, "client/app.dva")), "fullstack includes Wasm client")
+         test::check(fs::exists(path::join(full_dir, "views/home.vid")), "fullstack includes .vid template")
+      | err => test::check(<->, "fullstack scaffold failed: ${err}")
+
+main: () => Int
+main = !=>
+   test_socket_free_harness!
+   test_scaffolding_templates!
+   test::summary! | 0 | 1

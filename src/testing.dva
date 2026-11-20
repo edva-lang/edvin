@@ -1,0 +1,212 @@
+// src/testing.dva - Socket-free in-memory HTTP/1.1 application test harness (DVA-90).
+//
+// Exercises Edvin's real HTTP/1.1 parser, router, middleware, typed contract validation,
+// error mapping, and response serializer without binding a listening socket or io_uring.
+
+#use str
+#use json
+#use ./ring_buf
+#use ./http
+#use ./parser
+#use ./serializer
+#use ./router
+#use ./handler
+#use ./config
+
+#public
+
+#type TestClient: (
+   router: router::Router,
+   registry: handler::Registry,
+   limits: parser::ParserLimits
+)
+
+#type TestResponse: (
+   status: Int,
+   headers: http::Headers,
+   body: String,
+   raw_http: String
+)
+
+client_new: router::Router, handler::Registry, config::ServerLimits => TestClient
+client_new = r, reg, lim =>
+   router::bind_handlers(r, reg)
+   plim = (
+      lim.max_req_line,
+      lim.max_headers_size,
+      lim.max_headers_count,
+      lim.max_body_size
+   )
+   TestClient(r, reg, plim)
+
+#private
+
+materialize_response_body: http::ResponseBody => String
+materialize_response_body = rb =>
+   rb
+      [Empty] ""
+      [Bytes s] s
+      [Streamed prod]
+         acc = {512}
+         0..1024 @
+            prod!
+               | chunk => acc += chunk
+               | -->
+         +acc
+      | ""
+
+to_test_response: http::Response, < http::RequestHead | > => TestResponse
+to_test_response = res, head_opt =>
+   body_str = materialize_response_body(res.body)
+   raw = serializer::serialize_response(res, head_opt)
+   TestResponse(res.status, res.headers, body_str, raw)
+
+build_raw_http_request: String, String, http::Headers, String => String
+build_raw_http_request = method, target, headers, body =>
+   b = {512}
+   b += "${method} ${target} HTTP/1.1\r\n"
+   has_host' = <->
+   has_cl' = <->
+   headers @ h =>
+      http::ascii_eq_ci(h.name, "Host") | has_host' = <+>
+      http::ascii_eq_ci(h.name, "Content-Length") | has_cl' = <+>
+      b += "${h.name}: ${h.value}\r\n"
+   !has_host' | b += "Host: localhost\r\n"
+   !has_cl' && ?body > 0
+      | b += "Content-Length: ${str::from_int(?body)}\r\n"
+   b += "\r\n"
+   b += body
+   +b
+
+#public
+
+// Feeds a raw HTTP/1.1 wire request through parser -> router -> handler/middleware -> serializer
+// entirely in memory without opening any sockets.
+dispatch_raw: TestClient, String => TestResponse
+dispatch_raw = tc, raw_http =>
+   cap = ?raw_http + 256
+   rb = ring_buf::new(cap)
+   _w = ring_buf::write_str(rb, raw_http)
+   p = parser::new_parser(tc.limits)
+   body_buf = {256}
+   have_head' = <->
+   head' = parser::empty_head!
+   0..4096 @
+      outc = parser::step(p, rb)
+      outc
+         [NeedMore]
+            !have_head'
+               | --| to_test_response(http::response_error(400, "Incomplete HTTP request"), <-->)
+            -->
+         [HeadReady h]
+            have_head' = <+>
+            head' = h
+            head'.peer_ip = "127.0.0.1"
+         [BodyChunk ch]
+            ch.len > 0 | body_buf += ring_buf::extract_string(rb, ch.offset, ch.len)
+         [EndOfBody]
+            -->
+         [Error ep]
+            --| to_test_response(http::response_error(ep.status, ep.msg), <-->)
+
+   !have_head'
+      | --| to_test_response(http::response_error(400, "No HTTP request head parsed"), <-->)
+
+   rmatch_opt = router::match_route(tc.router, head'.method, head'.path)
+   rmatch_opt
+      | rmatch =>
+         r = rmatch.route
+         ctx = (head = head', params = rmatch.params, raw_buf = rb, body = +body_buf)
+         r.mode
+            [Fast, Stream]
+               h_opt = r.fast_cb | h => <+ h +> | handler::get_fast(tc.registry, r.handler_name)
+               h_opt
+                  | h_fn =>
+                     fout = h_fn(ctx)
+                     fout
+                        [Respond res]
+                           to_test_response(res, <+ head' +>)
+                        [Stream cons]
+                           final_res' = http::response_empty(204)
+                           aborted' = <->
+                           ?ctx.body > 0
+                              |
+                                 on_c = cons.on_chunk
+                                 on_c(ctx.body) !| early_r =>
+                                    final_res' = early_r
+                                    aborted' = <+>
+                           !aborted'
+                              |
+                                 on_e = cons.on_end
+                                 final_res' = on_e!
+                           to_test_response(final_res', <+ head' +>)
+                        [WebSocket ws_up]
+                           to_test_response(ws_up.res, <+ head' +>)
+                        [Suspend step]
+                           step
+                              [Done res] to_test_response(res, <+ head' +>)
+                              | to_test_response(http::response_error(501, "Suspended outbound I/O requires a live server loop"), <+ head' +>)
+                  | to_test_response(http::response_error(500, "Handler missing: ${r.handler_name}"), <+ head' +>)
+            [Blocking]
+               b_opt = r.blocking_cb | b => <+ b +> | handler::get_blocking(tc.registry, r.handler_name)
+               b_opt
+                  | b_fn =>
+                     owned = handler::detach_request(ctx)
+                     to_test_response(b_fn(owned), <+ head' +>)
+                  | to_test_response(http::response_error(500, "Blocking handler missing: ${r.handler_name}"), <+ head' +>)
+      | to_test_response(http::response_error(404, "Not Found"), <+ head' +>)
+
+request: TestClient, String, String, http::Headers, String => TestResponse
+request = tc, method, target, headers, body =>
+   raw = build_raw_http_request(method, target, headers, body)
+   dispatch_raw(tc, raw)
+
+get: TestClient, String => TestResponse
+get = tc, target =>
+   request(tc, "GET", target, http::Headers(), "")
+
+get_with_headers: TestClient, String, http::Headers => TestResponse
+get_with_headers = tc, target, headers =>
+   request(tc, "GET", target, headers, "")
+
+post_json: TestClient, String, String => TestResponse
+post_json = tc, target, json_body =>
+   hdrs = http::Headers()
+   hdrs += ("Content-Type", "application/json")
+   request(tc, "POST", target, hdrs, json_body)
+
+post_json_with_headers: TestClient, String, http::Headers, String => TestResponse
+post_json_with_headers = tc, target, headers, json_body =>
+   hdrs = http::Headers()
+   has_ct' = <->
+   headers @ h =>
+      http::ascii_eq_ci(h.name, "Content-Type") | has_ct' = <+>
+      hdrs += h
+   !has_ct' | hdrs += ("Content-Type", "application/json")
+   request(tc, "POST", target, hdrs, json_body)
+
+post_json_val: #param T: Type, TestClient, String, T => TestResponse
+post_json_val = tc, target, val =>
+   post_json(tc, target, json::encode(T, val))
+
+put_json: TestClient, String, String => TestResponse
+put_json = tc, target, json_body =>
+   hdrs = http::Headers()
+   hdrs += ("Content-Type", "application/json")
+   request(tc, "PUT", target, hdrs, json_body)
+
+delete: TestClient, String => TestResponse
+delete = tc, target =>
+   request(tc, "DELETE", target, http::Headers(), "")
+
+header_opt: TestResponse, String => < String | >
+header_opt = res, name =>
+   res.headers @ h =>
+      http::ascii_eq_ci(h.name, name) | --| <+ h.value +>
+   <-->
+
+json_decode: #param T: Type, TestResponse => < T | String >
+json_decode = res =>
+   json::decode(T, res.body)
+      | v => <+ v ->
+      | err => <- err.msg +>

@@ -172,6 +172,12 @@ Edvin provides built-in, bounded-overhead observability (`src/observability.dva`
 - **Bounded-Cardinality Metrics & Worker Aggregation (`edvin::server_metrics`, `snapshot_with_pg_pool`, `render_prometheus`, `render_metrics_json`)**: Fixed-cardinality per-worker counters (zero per-request heap allocations, zero per-URL or per-request-ID label explosion) track status classes (`2xx`/`3xx`/`4xx`/`5xx`), latency histogram buckets (`<=1ms`..`>500ms`), active connections/jobs/tasks, rejections, timeouts, task cancellations, outbound counts/errors, active/capacity arena bytes, and optional `db::PgPool` occupancy. Multi-worker servers aggregate per-worker counters via `observability::snapshot_add` (and multi-process deployments aggregate per-process Prometheus/JSON snapshots at the scraper or parent boundary).
 - **Tracing Hooks (`TraceHook`, `SpanRecord`, `TraceEvent`)**: `with_observability` emits `RequestStart`, `RequestEnd`, and `Error` spans carrying the propagated `request_id`, route, status, and duration to user-provided tracing sinks.
 
+## Scaffolding, Dev Workflow & Socket-Free App Tests (`DVA-90`)
+
+- **Dedicated `edvin-cli` Binary (`src/edvin_cli.dva`, `src/scaffold.dva`)**: Keeps the `edvin` server binary strictly serve-only while providing `edvin-cli new <dir> [--template api|fullstack]`, `edvin-cli dev [dir] [--watch]`, `edvin-cli build [dir] [--release]`, and `edvin-cli test [dir]`. API-only projects remain 100% independent of `vid`; `--watch` delegates to `vid watch` (`DVA-49`) when available.
+- **Socket-Free Application Test Harness (`edvin::test_client` in `src/testing.dva`)**: Exercises Edvin's full in-memory HTTP/1.1 pipeline (`parser` -> `router` -> `middleware` -> `contract` validation -> handler -> `serializer`) with zero sockets or `io_uring` (`test_get`, `test_post_json`, `test_put_json`, `test_delete`, `test_dispatch_raw`, `test_header_opt`, `test_json_decode`).
+- **Deployment Guide**: See [DEPLOYMENT.md](DEPLOYMENT.md) for production builds, Nginx/Caddy/systemd reverse-proxy setup, and development-to-production differences.
+
 ## Standalone Server Quickstart
 
 ### Build

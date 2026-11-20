@@ -24,6 +24,7 @@
 #use ./process_workers
 #use ./contract
 #use ./observability
+#use ./testing
 #use ../../db/src/db
 
 #public
@@ -70,6 +71,8 @@
 #type SpanRecord observability::SpanRecord
 #type TraceHook observability::TraceHook
 #type MetricsSnapshot observability::MetricsSnapshot
+#type TestClient testing::TestClient
+#type TestResponse testing::TestResponse
 
 #type App: (
    address: String,
@@ -842,6 +845,45 @@ error_to_response = err => observability::error_to_response(err)
 
 error_to_log_json: Int, observability::AppError => String
 error_to_log_json = ts_ms, err => observability::error_to_log_json(ts_ms, err)
+
+// --- Socket-Free Application Test Harness (DVA-90) ---
+
+test_client: App => testing::TestClient
+test_client = a => testing::client_new(a.router, a.registry, a.limits)
+
+test_dispatch_raw: testing::TestClient, String => testing::TestResponse
+test_dispatch_raw = tc, raw_http => testing::dispatch_raw(tc, raw_http)
+
+test_request: testing::TestClient, String, String, http::Headers, String => testing::TestResponse
+test_request = tc, method, target, headers, body => testing::request(tc, method, target, headers, body)
+
+test_get: testing::TestClient, String => testing::TestResponse
+test_get = tc, target => testing::get(tc, target)
+
+test_get_with_headers: testing::TestClient, String, http::Headers => testing::TestResponse
+test_get_with_headers = tc, target, headers => testing::get_with_headers(tc, target, headers)
+
+test_post_json: testing::TestClient, String, String => testing::TestResponse
+test_post_json = tc, target, json_body => testing::post_json(tc, target, json_body)
+
+test_post_json_with_headers: testing::TestClient, String, http::Headers, String => testing::TestResponse
+test_post_json_with_headers = tc, target, headers, json_body => testing::post_json_with_headers(tc, target, headers, json_body)
+
+test_post_json_val: #param T: Type, testing::TestClient, String, T => testing::TestResponse
+test_post_json_val = tc, target, val => testing::post_json_val(T, tc, target, val)
+
+test_put_json: testing::TestClient, String, String => testing::TestResponse
+test_put_json = tc, target, json_body => testing::put_json(tc, target, json_body)
+
+test_delete: testing::TestClient, String => testing::TestResponse
+test_delete = tc, target => testing::delete(tc, target)
+
+test_header_opt: testing::TestResponse, String => < String | >
+test_header_opt = res, name => testing::header_opt(res, name)
+
+test_json_decode: #param T: Type, testing::TestResponse => < T | String >
+test_json_decode = res => testing::json_decode(T, res)
+
 
 
 

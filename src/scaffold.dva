@@ -1,0 +1,418 @@
+// src/scaffold.dva - API-only and Edvin+vid fullstack project scaffolding templates (DVA-90).
+
+#use fs
+#use path
+#use str
+
+#public
+
+#type TemplateKind <
+   Api,
+   Fullstack
+>
+
+#type ScaffoldOptions: (
+   target_dir: String,
+   app_name: String,
+   template: TemplateKind,
+   edvin_path: String,
+   vid_path: String,
+   use_git: <>
+)
+
+parse_template_kind: String => < TemplateKind | String >
+parse_template_kind = raw =>
+   str::lower(str::trim(raw))
+      ["api", "api-only"] <+ TemplateKind(Api) ->
+      ["fullstack", "vid", "web"] <+ TemplateKind(Fullstack) ->
+      | <- "Unknown template '${raw}'. Expected 'api' or 'fullstack'." +>
+
+sanitize_pkg_name: String => String
+sanitize_pkg_name = raw =>
+   b = {?raw + 4}
+   raw @ c =>
+      c ['a...'z, '0...'9, '_]
+         | b += c
+         | c ['A...'Z]
+            | b += (c + 32)
+            | c ['-, '., '\s]
+               | b += '_
+   out = +b
+   ?out == 0 | "edvin_app" | out
+
+#private
+
+write_project_file: String, String, String => < | String >
+write_project_file = root, rel_path, content =>
+   full = path::join(root, rel_path)
+   dir = path::dirname(full)
+   (?dir > 0 && dir != "." && !fs::create_dir_all(dir))
+      | --| <- "Failed to create directory '${dir}'" ->
+   fs::write_file(full, content)
+      | <++>
+      | <- "Failed to write '${full}'" ->
+
+render_api_edva_ccl: ScaffoldOptions => String
+render_api_edva_ccl = opts =>
+   dep = opts.use_git
+      | "    git = https://github.com/edva-lang/edvin.git"
+      | "    path = ${opts.edvin_path}"
+   """
+   name = ${opts.app_name}
+   version = 0.1.0
+   edva = 1.6.2
+
+   dependencies =
+     edvin =
+   ${dep}
+   """
+
+render_fullstack_edva_ccl: ScaffoldOptions => String
+render_fullstack_edva_ccl = opts =>
+   edvin_dep = opts.use_git
+      | "    git = https://github.com/edva-lang/edvin.git"
+      | "    path = ${opts.edvin_path}"
+   vid_dep = opts.use_git
+      | "    git = https://github.com/edva-lang/vid.git"
+      | "    path = ${opts.vid_path}"
+   """
+   name = ${opts.app_name}
+   version = 0.1.0
+   edva = 1.6.2
+
+   dependencies =
+     edvin =
+   ${edvin_dep}
+     vid =
+   ${vid_dep}
+   """
+
+render_api_app_dva: ScaffoldOptions => String
+render_api_app_dva = opts =>
+   """
+   // src/app.dva - Application router, contracts, and middleware (${opts.app_name}).
+
+   #use @edvin
+   #use @edvin/http
+   #use @edvin/contract
+   #use @edvin/handler
+
+   #public
+
+   #type CreateItemReq: (
+      name: String,
+      quantity: Int
+   )
+
+   #type ItemResp: (
+      id: Int,
+      name: String,
+      quantity: Int
+   )
+
+   health_handler: handler::RequestContext => < http::Response | http::HttpError >
+   health_handler = ctx =>
+      _c = ctx
+      <+ edvin::ok_json("{\\"status\\":\\"ok\\"}") ->
+
+   build_app: String, Int => edvin::App
+   build_app = host, port =>
+      a0 = edvin::app(host, port)
+      a1 = edvin::with_api_info(a0, "${opts.app_name}", "0.1.0", "Edvin API service")
+      a2 = edvin::get(a1, "/health", (edvin::with_security_headers, edvin::with_request_id, health_handler))
+
+      rules = contract::FieldRules()
+      rules += contract::rule_len("body", "name", 1, 64)
+      rules += contract::rule_int_range("body", "quantity", 1, 10000)
+
+      a3 = edvin::endpoint_with(
+         contract::Empty, contract::Empty, contract::Empty, CreateItemReq, ItemResp,
+         a2,
+         http::Method(Post),
+         "/api/v1/items",
+         "create_item",
+         "Create a new item",
+         201,
+         rules,
+         contract::ErrorDocs(),
+         <-->,
+         (_p, _q, _h, body =>
+            <+ ItemResp(1, body.name, body.quantity) ->
+         )
+      )
+      edvin::serve_openapi(a3, "/openapi.json")
+   """
+
+render_api_main_dva: () => String
+render_api_main_dva = !=>
+   """
+   // src/main.dva - Production/development server entry point.
+
+   #use os
+   #use sys
+   #use @edvin
+   #use @edvin/handler
+   #use ./app
+
+   run: () => Int
+   run = !=>
+      host = os::env_or("EDVIN_HOST", "127.0.0.1")
+      port = handler::parse_int_strict(os::env_or("EDVIN_PORT", "8080")) |_| 8080
+      workers = handler::parse_int_strict(os::env_or("EDVIN_WORKERS", "1")) |_| 1
+      a = app::build_app(host, port)
+      edvin::serve(a, workers)
+
+   sys::exit(run!)
+   """
+
+render_api_test_dva: () => String
+render_api_test_dva = !=>
+   """
+   // tests/test_app.dva - Socket-free application tests using edvin::test_client.
+
+   #use str
+   #use test
+   #use @edvin
+   #use ../src/app
+
+   main: () => Int
+   main = !=>
+      a = app::build_app("127.0.0.1", 0)
+      tc = edvin::test_client(a)
+
+      r_health = edvin::test_get(tc, "/health")
+      test::check(r_health.status == 200, "GET /health returns 200")
+      test::check(str::contains(r_health.body, "\\"status\\":\\"ok\\""), "health body")
+      test::check(<>(edvin::test_header_opt(r_health, "X-Request-Id")), "X-Request-Id set")
+
+      r_ok = edvin::test_post_json(tc, "/api/v1/items", "{\\"name\\":\\"widget\\",\\"quantity\\":5}")
+      test::check(r_ok.status == 201, "POST /api/v1/items returns 201")
+      test::check(str::contains(r_ok.body, "\\"name\\":\\"widget\\""), "created item returned")
+
+      r_bad = edvin::test_post_json(tc, "/api/v1/items", "{\\"name\\":\\"\\",\\"quantity\\":0}")
+      test::check(r_bad.status == 422, "invalid payload returns 422")
+
+      r_mal = edvin::test_post_json(tc, "/api/v1/items", "{not json")
+      test::check(r_mal.status == 400, "malformed JSON returns 400")
+
+      r_oa = edvin::test_get(tc, "/openapi.json")
+      test::check(r_oa.status == 200 && str::contains(r_oa.body, "\\"openapi\\":\\"3.1.0\\""), "OpenAPI served")
+
+      r_404 = edvin::test_get(tc, "/missing")
+      test::check(r_404.status == 404, "unknown route returns 404")
+
+      test::summary! | 0 | 1
+   """
+
+render_fullstack_shared_dva: () => String
+render_fullstack_shared_dva = !=>
+   """
+   // src/shared.dva - Target-neutral shared contract types for Edvin server and Wasm vid client.
+
+   #public
+
+   #type CreateNoteReq: (
+      title: String,
+      body: String
+   )
+
+   #type NoteResp: (
+      id: Int,
+      title: String,
+      body: String
+   )
+   """
+
+render_fullstack_app_dva: ScaffoldOptions => String
+render_fullstack_app_dva = opts =>
+   """
+   // src/app.dva - Edvin + vid fullstack application (${opts.app_name}).
+
+   #use @edvin
+   #use @edvin/http
+   #use @edvin/contract
+   #use @edvin/handler
+   #use ./shared
+
+   #public
+
+   home_handler: handler::RequestContext => < http::Response | http::HttpError >
+   home_handler = ctx =>
+      _c = ctx
+      page = edvin::html_page(
+         "${opts.app_name}",
+         "<main><h1>${opts.app_name}</h1><p>Edvin + vid fullstack app</p><div id=\\"app\\"></div></main>"
+      )
+      <+ edvin::ok_html(page) ->
+
+   build_app: String, Int => edvin::App
+   build_app = host, port =>
+      a0 = edvin::app(host, port)
+      a1 = edvin::with_api_info(a0, "${opts.app_name}", "0.1.0", "Edvin + vid fullstack application")
+      a2 = edvin::static_dir(a1, "public")
+      a3 = edvin::get(a2, "/", (edvin::with_security_headers, edvin::with_request_id, home_handler))
+
+      rules = contract::FieldRules()
+      rules += contract::rule_len("body", "title", 1, 80)
+      rules += contract::rule_non_empty("body", "body")
+
+      a4 = edvin::endpoint_with(
+         contract::Empty, contract::Empty, contract::Empty, shared::CreateNoteReq, shared::NoteResp,
+         a3,
+         http::Method(Post),
+         "/api/v1/notes",
+         "create_note",
+         "Create a note",
+         201,
+         rules,
+         contract::ErrorDocs(),
+         <-->,
+         (_p, _q, _h, body =>
+            <+ shared::NoteResp(1, body.title, body.body) ->
+         )
+      )
+      edvin::serve_openapi(a4, "/openapi.json")
+   """
+
+render_fullstack_vid_template: ScaffoldOptions => String
+render_fullstack_vid_template = opts =>
+   """
+   #param title: String = "${opts.app_name}"
+
+   main
+     h1 {title}
+     p "Powered by Edvin + vid"
+   """
+
+render_fullstack_client_dva: () => String
+render_fullstack_client_dva = !=>
+   """
+   // client/app.dva - Wasm-safe @vid/fetch client sharing src/shared.dva contract types.
+
+   #use @vid/fetch
+   #use ../src/shared
+
+   #type Empty <
+      None,
+      Unit
+   >
+
+   #public
+
+   create_note_url: String => String
+   create_note_url = base_url =>
+      fetch::build_contract_url(Empty, Empty, base_url, "/api/v1/notes", Empty(None), Empty(None))
+
+   submit_note: String, shared::CreateNoteReq, (fetch::Result(shared::NoteResp) => ()) => Int
+   submit_note = base_url, req, on_done =>
+      fetch::call_contract(
+         Empty, Empty, Empty, shared::CreateNoteReq, shared::NoteResp,
+         fetch::Method(Post),
+         base_url,
+         "/api/v1/notes",
+         Empty(None),
+         Empty(None),
+         Empty(None),
+         req,
+         on_done
+      )
+
+   main: () => Int
+   main = !=>
+      _u = create_note_url("")
+      0
+   """
+
+render_fullstack_test_dva: () => String
+render_fullstack_test_dva = !=>
+   """
+   // tests/test_app.dva - Socket-free fullstack application tests.
+
+   #use str
+   #use test
+   #use @edvin
+   #use ../src/app
+
+   main: () => Int
+   main = !=>
+      a = app::build_app("127.0.0.1", 0)
+      tc = edvin::test_client(a)
+
+      r_home = edvin::test_get(tc, "/")
+      test::check(r_home.status == 200, "GET / returns 200 HTML")
+      test::check(str::contains(r_home.body, "<main>"), "HTML body rendered")
+
+      r_ok = edvin::test_post_json(tc, "/api/v1/notes", "{\\"title\\":\\"Hello\\",\\"body\\":\\"World\\"}")
+      test::check(r_ok.status == 201, "POST /api/v1/notes returns 201")
+      test::check(str::contains(r_ok.body, "\\"title\\":\\"Hello\\""), "note returned")
+
+      r_bad = edvin::test_post_json(tc, "/api/v1/notes", "{\\"title\\":\\"\\",\\"body\\":\\"\\"}")
+      test::check(r_bad.status == 422, "empty note rejected with 422")
+
+      r_oa = edvin::test_get(tc, "/openapi.json")
+      test::check(r_oa.status == 200 && str::contains(r_oa.body, "create_note"), "OpenAPI documents create_note")
+
+      test::summary! | 0 | 1
+   """
+
+render_readme: ScaffoldOptions => String
+render_readme = opts =>
+   tmpl_label = opts.template [Api] "API-only (zero `vid` dependency)" | "Edvin + vid fullstack"
+   """
+   # ${opts.app_name}
+
+   Scaffolded with `edvin-cli` (${tmpl_label}).
+
+   ## Commands
+
+   ```bash
+   # Run socket-free application tests
+   edva test
+
+   # Build native binary
+   edva build
+
+   # Run locally
+   EDVIN_HOST=127.0.0.1 EDVIN_PORT=8080 ./${opts.app_name}
+   ```
+   """
+
+#public
+
+scaffold_project: ScaffoldOptions => < String{} | String >
+scaffold_project = opts =>
+   created = String{}()
+   !fs::create_dir_all(opts.target_dir)
+      | --| <- "Failed to create target directory '${opts.target_dir}'" +>
+
+   opts.template
+      [Api]
+         write_project_file(opts.target_dir, "edva.ccl", render_api_edva_ccl(opts))--!
+         created += "edva.ccl"
+         write_project_file(opts.target_dir, "src/app.dva", render_api_app_dva(opts))--!
+         created += "src/app.dva"
+         write_project_file(opts.target_dir, "src/main.dva", render_api_main_dva!)--!
+         created += "src/main.dva"
+         write_project_file(opts.target_dir, "tests/test_app.dva", render_api_test_dva!)--!
+         created += "tests/test_app.dva"
+         write_project_file(opts.target_dir, "README.md", render_readme(opts))--!
+         created += "README.md"
+         <+ created ->
+      [Fullstack]
+         write_project_file(opts.target_dir, "edva.ccl", render_fullstack_edva_ccl(opts))--!
+         created += "edva.ccl"
+         write_project_file(opts.target_dir, "src/shared.dva", render_fullstack_shared_dva!)--!
+         created += "src/shared.dva"
+         write_project_file(opts.target_dir, "src/app.dva", render_fullstack_app_dva(opts))--!
+         created += "src/app.dva"
+         write_project_file(opts.target_dir, "src/main.dva", render_api_main_dva!)--!
+         created += "src/main.dva"
+         write_project_file(opts.target_dir, "views/home.vid", render_fullstack_vid_template(opts))--!
+         created += "views/home.vid"
+         write_project_file(opts.target_dir, "client/app.dva", render_fullstack_client_dva!)--!
+         created += "client/app.dva"
+         write_project_file(opts.target_dir, "tests/test_app.dva", render_fullstack_test_dva!)--!
+         created += "tests/test_app.dva"
+         write_project_file(opts.target_dir, "README.md", render_readme(opts))--!
+         created += "README.md"
+         <+ created ->

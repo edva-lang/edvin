@@ -3,6 +3,7 @@ build/
 *.ll
 *.o
 edvin
+edvin-cli
 .edva/
 __pycache__/
 PERFORMANCE_PLAN.md
