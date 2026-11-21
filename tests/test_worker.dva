@@ -2,6 +2,7 @@
 // keep-alive recycling, deadlines, and connection lifecycle.
 
 #use libc
+#use mem
 #use os
 #use io
 #use str
@@ -240,16 +241,12 @@ main = !=>
    large = +large_builder
    client_send_str(cfd, "POST /submit HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n" + large)
    reply = {201024}
-   received' = 0
    started_large = conn::monotonic_sec!
    0.. @
       assert(conn::monotonic_sec! - started_large < 5, "large body echo stalled")
       worker::worker_step(w, 0)
-      n = libc::recv(cfd, &reply + received', 201024 - received', 64)
-      n > 0
-         | received' = received' + n
-         | w.conns.conns(0)!!.requests_served == 6 | -->
-   ?reply = received'
+      n = mem::write_tail(reply, 201024 - ?reply, (dst, avail => libc::recv(cfd, dst, avail, 64)))
+      n !> 0 && w.conns.conns(0)!!.requests_served == 6 | -->
    reply_str = +reply
    assert(str_ends_with(reply_str, large), "large body echoed exactly")
 

@@ -250,7 +250,7 @@ conn_new = fd, cid, in_cap, limits =>
       last_active_ts = monotonic_sec!,
       header_started_ts = monotonic_sec!,
       request_body = {0},
-      recv_buf = {4096},
+      recv_buf = mem::zero_buf(4096),
       registered = <+>,
       pending_ops = 0,
       free_next = -1,
@@ -308,7 +308,7 @@ conn_new = fd, cid, in_cap, limits =>
 conn_set_req_id: Connection, String => ()
 conn_set_req_id = c, id =>
    rb = c.req_id_buf
-   ?rb = 0
+   mem::clear(rb)
    n = ?id > 128 | 128 | ?id
    n > 0 | rb += id(0..n)
 
@@ -459,21 +459,21 @@ reset_output = c =>
          prev_a = mem::set_current(sys::addr_null)
          c.out_buf = {65536}
          mem::set_current(prev_a)
-      | ?out = 0
+      | mem::clear(out)
    ob_out = c.outbound_out_buf
    ?ob_out > 65536
       |
          prev_a = mem::set_current(sys::addr_null)
          c.outbound_out_buf = {8192}
          mem::set_current(prev_a)
-      | ?ob_out = 0
+      | mem::clear(ob_out)
    ob_in = c.outbound_in_buf
    ?ob_in > 65536
       |
          prev_a = mem::set_current(sys::addr_null)
          c.outbound_in_buf = {8192}
          mem::set_current(prev_a)
-      | ?ob_in = 0
+      | mem::clear(ob_in)
    c.outbound_out_pos = 0
 
 // Resets connection state to receive the next keep-alive request.
@@ -485,7 +485,7 @@ conn_reset_for_next = c =>
          c.task_gen = c.task_gen + 1
          c.task_state = task_state_idle
    rid = c.req_id_buf
-   ?rid = 0
+   mem::clear(rid)
    c.req_started_ms = 0
    c.upload_active
       |
@@ -635,8 +635,7 @@ table_add = tbl, fd, in_cap, limits =>
          <>(c.pg_pool) | c.pg_pool = <-->
          c.pg_slot_id = -1
          c.pg_sql = ""
-         pgp = c.pg_params
-         ?pgp = 0
+         c.pg_params = db::SqlParams()
          c.pg_retried = <->
          c.peer_ip = "127.0.0.1"
          c.upload_active

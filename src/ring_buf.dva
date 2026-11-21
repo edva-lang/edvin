@@ -17,8 +17,7 @@
 new: Int => RingBuf
 new = capacity =>
    cap_safe = capacity < 16 | 16 | capacity
-   b = {cap_safe}
-   ?b = cap_safe
+   b = mem::zero_buf(cap_safe)
    (b, cap_safe, 0, 0, 0)
 
 cap: RingBuf => Int
@@ -171,10 +170,9 @@ drop_middle = rb, start, end =>
 grow: RingBuf, Int => ()
 grow = rb, capacity =>
    capacity !> rb.cap | --|
-   b = {capacity}
+   b = mem::zero_buf(capacity)
    rb.count @ i =>
-      b += rb.buf((rb.r_head + i) % rb.cap)
-   ?b = capacity
+      %memset(&b + i, u8(rb.buf((rb.r_head + i) % rb.cap)), 1)
    rb.buf = b
    rb.cap = capacity
    rb.r_head = 0

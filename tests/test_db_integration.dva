@@ -3,6 +3,7 @@
 // automatic rollback on error/timeout/disconnect, pool saturation (503), and reconnection (DVA-87).
 
 #use libc
+#use mem
 #use io
 #use fs
 #use os
@@ -242,15 +243,12 @@ client_send_str = fd, msg =>
 pump_until_response: worker::Worker, Int, Int => String
 pump_until_response = w, client_fd, max_ticks =>
    acc = {1024}
-   rb = {4096}
    0..max_ticks @ tick =>
       worker::worker_step(w, 0)
       worker::worker_check_timeouts(w, conn::monotonic_sec!)
-      n = Int(i32(libc::recv(client_fd, &rb, 4096, 0)))
+      n = mem::write_tail(acc, 4096, (dst, avail => Int(i32(libc::recv(client_fd, dst, avail, 0)))))
       n > 0
          |
-            ?rb = n
-            acc += rb(0..n)
             s = acc(0..?acc)
             found_hdr = str::find(s, "\r\n\r\n")
             <>(found_hdr)

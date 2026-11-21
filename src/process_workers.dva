@@ -1,5 +1,6 @@
 // Standalone process supervisor. Each child owns one independent server/ring.
 #use libc
+#use mem
 #use ./cabi
 #use log
 #use str
@@ -127,8 +128,7 @@ close_roots = cfg =>
 await_ready: Children => <>
 await_ready = children =>
    deadline = conn::monotonic_sec! + 10
-   byte = {1}
-   ?byte = 1
+   byte = mem::zero_buf(1)
    0.. @
       stopping || reap_children(children) | --| <->
       all_ready' = <+>
@@ -160,8 +160,7 @@ run_child = cfg, reg, control, owner =>
    created
       | srv =>
          ready = libc::send(control, "R", 1, 0x4000)
-         byte = {1}
-         ?byte = 1
+         byte = mem::zero_buf(1)
          go' = 0
          ready == 1
             |

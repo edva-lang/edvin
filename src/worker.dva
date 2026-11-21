@@ -224,8 +224,7 @@ worker_new = wid, cpuid, cfg, reg =>
                jobs = Jobs()
                max_j @ jobs += 0
                max_out = cfg.limits.max_outbound_tasks > 0 | cfg.limits.max_outbound_tasks | 64
-               acc_buf = {32}
-               ?acc_buf = 32
+               acc_buf = mem::zero_buf(32)
                w = (
                   worker_id = wid,
                   cpu_id = cpuid,
@@ -817,7 +816,7 @@ assign_accepted_peer_ip = w, c =>
       |
          prev_a = mem::set_current(c.req_arena.raw)
          pb = c.peer_ip_buf
-         ?pb = 0
+         mem::clear(pb)
          pb += "${str::from_int(b0)}.${str::from_int(b1)}.${str::from_int(b2)}.${str::from_int(b3)}"
          c.peer_ip = pb(0..?pb)
          mem::set_current(prev_a)
@@ -953,9 +952,8 @@ handle_cold_read = w, cid, bytes_read =>
                conn::table_remove(w.conns, cid)
             |
                rb = c.recv_buf
-               ?rb = bytes_read
                out = c.out_buf
-               ?out = 0
+               mem::clear(out)
                c.out_pos = 0
                out += rb(0..bytes_read)
                c.file_offset = c.file_offset + bytes_read
@@ -1069,7 +1067,7 @@ handle_send = w, cid, bytes_sent =>
                            c.stream_active
                               |
                                  out = c.out_buf
-                                 ?out = 0
+                                 mem::clear(out)
                                  c.out_pos = 0
                                  prev_a = mem::set_current(c.req_arena.raw)
                                  fill_stream_buffer(w, c)
@@ -1294,8 +1292,7 @@ worker_close = w =>
    drain_ms = %max(1, w.config.limits.drain_timeout) * 1000
    start_ms = conn::monotonic_ms!
    forced_fds' = <->
-   pfd = {8}
-   ?pfd = 8
+   pfd = mem::zero_buf(8)
    @[&pfd] = i32(w.ring.fd)
    @[&pfd + 4] = 1i16
    @[&pfd + 6] = 0i16
@@ -1379,7 +1376,7 @@ job_error = w, c, status =>
    c.job_fd !< 0 | libc::close(c.job_fd)
    c.job_fd = -1
    out = c.out_buf
-   ?out = 0
+   mem::clear(out)
    c.is_keep_alive = <->
    c.parser.head.is_keep_alive = <->
    site = find_site(w, c, c.parser.head)
@@ -1449,12 +1446,11 @@ start_blocking = w, c, callback, req =>
             | res = http::response_error(501, "Blocking handlers must return bytes or an empty body")
          payload = serializer::serialize_response(res, <+ req.head +>)
          ?payload > MAX_BLOCKING_RESPONSE | os::exit_now(1)
-         frame = {?payload + 8}
+         frame = mem::zero_buf(?payload + 8)
          raw = &frame
          len_hdr = ?payload
          libc::memcpy(raw, &len_hdr, 8)
          libc::memcpy(raw + 8, &payload, ?payload)
-         ?frame = ?payload + 8
          frame_str = +frame
          pos' = 0
          0.. @
@@ -1485,7 +1481,6 @@ handle_job = w, cid, n =>
          | job_error(w, c, 500)
          |
             rb = c.recv_buf
-            ?rb = n
             out = c.out_buf
             out += rb(0..n)
             c.job_expected < 0 && ?out !< 8
@@ -1500,7 +1495,7 @@ handle_job = w, cid, n =>
                      |
                         // Drop the IPC length prefix before sending to the client.
                         libc::memmove(&out, &out + 8, ?out - 8)
-                        ?out = ?out - 8
+                        mem::truncate(out, ?out - 8)
                         libc::close(c.job_fd)
                         c.job_fd = -1
                         c.job_pid = 0
@@ -1517,7 +1512,7 @@ handle_job = w, cid, n =>
 
 serialize_outbound_request: handler::OutboundRequest, Builder => ()
 serialize_outbound_request = req, out =>
-   ?out = 0
+   mem::clear(out)
    path_str = ?req.path > 0 | req.path | "/"
    host_hdr = req.port [80, 443]
       | req.host
@@ -1954,7 +1949,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
          conn::conn_complete_task(c)
          log_access(head.method, head.path, site_host, route_name, res.status)
          out = c.out_buf
-         ?out = 0
+         mem::clear(out)
          begin_response_send(w, c, res, <+ head +>)
       [AwaitHttp spec]
          w.outbound_count !< w.max_outbound_tasks
@@ -1967,7 +1962,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
                log_access(head.method, head.path, site_host, route_name, 503)
                res503 = http::with_header(http::response_error(503, "Outbound task concurrency limit reached"), "Retry-After", "1")
                out = c.out_buf
-               ?out = 0
+               mem::clear(out)
                serializer::serialize_into(res503, <+ head +>, out)
                c.state = conn::state_writing_response
                submit_send(w, c)
@@ -2019,7 +2014,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
          serialize_outbound_request(req, c.outbound_out_buf)
          c.outbound_out_pos = 0
          ob_in = c.outbound_in_buf
-         ?ob_in = 0
+         mem::clear(ob_in)
          timeout_ms = req.timeout_ms > 0 | req.timeout_ms | 5000
          deadline_ms = conn::monotonic_ms! + timeout_ms
          conn::conn_suspend_task(c, sfd, deadline_ms, spec.next, spec.cleanup)
@@ -2044,7 +2039,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
                log_access(head.method, head.path, site_host, route_name, 503)
                res503 = http::with_header(http::response_error(503, "Outbound task concurrency limit reached"), "Retry-After", "1")
                out = c.out_buf
-               ?out = 0
+               mem::clear(out)
                serializer::serialize_into(res503, <+ head +>, out)
                c.state = conn::state_writing_response
                submit_send(w, c)
@@ -2096,7 +2091,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
                log_access(head.method, head.path, site_host, route_name, 503)
                res503 = http::with_header(http::response_error(503, "Outbound task concurrency limit reached"), "Retry-After", "1")
                out = c.out_buf
-               ?out = 0
+               mem::clear(out)
                serializer::serialize_into(res503, <+ head +>, out)
                c.state = conn::state_writing_response
                submit_send(w, c)
@@ -2252,7 +2247,6 @@ handle_outbound_recv = w, cid, bytes_read =>
                bytes_read > 0
                   |
                      rb = c.recv_buf
-                     ?rb = bytes_read
                      ob_in = c.outbound_in_buf
                      ob_in += rb(0..bytes_read)
                ob_in = c.outbound_in_buf
@@ -2284,7 +2278,6 @@ handle_outbound_recv = w, cid, bytes_read =>
                      handle_pg_error(w, c, db::err_connect("PostgreSQL backend closed connection"))
                      --|
                rb = c.recv_buf
-               ?rb = bytes_read
                prev_g = mem::set_current(sys::addr_null)
                db::pg_feed_recv(pgc, rb(0..bytes_read))
                mem::set_current(prev_g)

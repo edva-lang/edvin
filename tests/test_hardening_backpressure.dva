@@ -6,6 +6,7 @@
 // 5. Trusted reverse-proxy resolution (`X-Forwarded-*`, RFC 7239 `Forwarded`) and CSRF / Cookie / Auth boundaries
 
 #use libc
+#use mem
 #use net
 #use os
 #use str
@@ -57,14 +58,11 @@ send_all = fd, data =>
 pump_until_substr: server::Server, Int, String, Int => String
 pump_until_substr = srv, cfd, marker, max_ticks =>
    acc = {4096}
-   tmp = {4096}
    0..max_ticks @
       server::server_step(srv, 0)
-      n = cabi::c_int(libc::recv(cfd, &tmp, 4096, 0x40))
+      n = mem::write_tail(acc, 4096, (dst, avail => cabi::c_int(libc::recv(cfd, dst, avail, 0x40))))
       n > 0
          |
-            ?tmp = n
-            acc += tmp(0..n)
             cur = acc(0..?acc)
             str::contains(cur, marker) | --| +acc
          | time::sleep_ms(2)
@@ -272,7 +270,7 @@ main = !=>
    saw_final_chunk' = <->
    total_dl_bytes' = 0
    tail_win' = ++""
-   drain_tmp = {32768}
+   drain_tmp = mem::zero_buf(32768)
    0..1000 @
       server::server_step(srv, 0)
       got_any' = <->
@@ -281,7 +279,6 @@ main = !=>
          n !> 0 | -->
          got_any' = <+>
          total_dl_bytes' = total_dl_bytes' + n
-         ?drain_tmp = n
          piece = drain_tmp(0..n)
          !saw_chunked_hdr' && str::contains(piece, "Transfer-Encoding: chunked\r\n")
             | saw_chunked_hdr' = <+>
