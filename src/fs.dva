@@ -6,14 +6,13 @@
 #use ./cabi
 #use path
 #use str
-#use sys
 #use time
 #use ./http
 #use ./router
 #use ./ring_buf
 
 #foreign("c")
-   calloc : (count: Int, size: Int) => Addr
+   calloc : (count: Int, size: Int) => < Addr | >
    memcmp : (s1: Addr, s2: Addr, n: Int) => i32
    pread  : (fd: Int, buf: Addr, count: Int, offset: Int) => Int
 
@@ -156,8 +155,8 @@ open_beneath = dir_fd, rel_path =>
          resolve = RESOLVE_BENEATH .|. RESOLVE_NO_MAGICLINKS
          how = OpenHow(u64(flags), 0u64, u64(resolve))
 
-         fd = libc::syscall(SYS_OPENAT2, Addr(dir_fd), &c_path, &how, Addr(#size OpenHow),
-            sys::addr_null, sys::addr_null)
+         fd = libc::syscall(SYS_OPENAT2, ptr(dir_fd), &c_path, &how, ptr(#size OpenHow),
+            ptr(0), ptr(0))
          fd < 0
             | <- "File not found or resolution rejected" +>
             | <+ fd ->
@@ -262,19 +261,19 @@ read_text_file = path =>
 // lookup uses freshly obtained fstat metadata; no stale size or descriptor is reused.
 // Layout: packed CacheSlotHeader (96 bytes), path (4096), ETag (256), HTTP date (64), MIME (128).
 CACHE_SLOT_SIZE = 4640
-#type MetaCache: (slots: Addr, capacity: Int, hits: Int, misses: Int)
+#type MetaCache: (slots: < Addr | >, capacity: Int, hits: Int, misses: Int)
 #type ResponseMeta: (etag: String, modified: String, content_type: String)
 
 meta_cache_new: Int => MetaCache
 meta_cache_new = capacity =>
    count = capacity < 0 | 0 | (capacity > 4096 | 4096 | capacity)
-   slots = count == 0 | sys::addr_null | calloc(count, CACHE_SLOT_SIZE)
+   slots = count == 0 | <--> | calloc(count, CACHE_SLOT_SIZE)
    (slots = slots, capacity = count, hits = 0, misses = 0)
 
 meta_cache_close: MetaCache => ()
 meta_cache_close = cache =>
-   libc::free(cache.slots)
-   cache.slots = sys::addr_null
+   cache.slots | slots => libc::free(slots)
+   cache.slots = <-->
    cache.capacity = 0
 
 cache_string_read: Addr, Int => String
@@ -296,11 +295,11 @@ response_meta_new = path, meta =>
 
 response_meta_cached: MetaCache, Int, String, FileMeta => ResponseMeta
 response_meta_cached = cache, root_fd, path, meta =>
-   cache.capacity == 0 || cache.slots == sys::addr_null || ?path > 4096
-      | --| response_meta_new(path, meta)
+   cache.capacity == 0 || ?path > 4096 | --| response_meta_new(path, meta)
+   slots = cache.slots | raw => raw | --| response_meta_new(path, meta)
    hash' = root_fd .&. const::max_i32
    path @ ch_ => hash' = (hash' * 31 + Int(ch_)) .&. const::max_i32
-   slot = cache.slots + (hash' % cache.capacity) * CACHE_SLOT_SIZE
+   slot = slots + (hash' % cache.capacity) * CACHE_SLOT_SIZE
    hdr = CacheSlotHeader(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
    libc::memcpy(&hdr, slot, #size CacheSlotHeader)
    same = hdr.key_len == ?path + 1 && hdr.root_fd == root_fd &&
