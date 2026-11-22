@@ -504,7 +504,7 @@ decode_kv = pairs, location, rules, case_insensitive =>
                issues += issue(location, "value", "required", "missing required ${location} parameter")
                <- issues +>
             |
-               p0 = pairs(0)!!
+               p0 = pairs(0).expect("missing pairs")
                decode_scalar_str(String, p0.value, location, p0.name, rules, issues)
                   | v =>
                      ?issues == 0 | <+ v -> | <- issues +>
@@ -515,7 +515,7 @@ decode_kv = pairs, location, rules, case_insensitive =>
                issues += issue(location, "value", "required", "missing required ${location} parameter")
                <- issues +>
             |
-               p0 = pairs(0)!!
+               p0 = pairs(0).expect("missing pairs")
                decode_scalar_str(Int, p0.value, location, p0.name, rules, issues)
                   | v =>
                      ?issues == 0 | <+ v -> | <- issues +>
@@ -526,7 +526,7 @@ decode_kv = pairs, location, rules, case_insensitive =>
                issues += issue(location, "value", "required", "missing required ${location} parameter")
                <- issues +>
             |
-               p0 = pairs(0)!!
+               p0 = pairs(0).expect("missing pairs")
                decode_scalar_str(Float, p0.value, location, p0.name, rules, issues)
                   | v =>
                      ?issues == 0 | <+ v -> | <- issues +>
@@ -537,7 +537,7 @@ decode_kv = pairs, location, rules, case_insensitive =>
                issues += issue(location, "value", "required", "missing required ${location} parameter")
                <- issues +>
             |
-               p0 = pairs(0)!!
+               p0 = pairs(0).expect("missing pairs")
                decode_scalar_str(<>, p0.value, location, p0.name, rules, issues)
                   | v =>
                      ?issues == 0 | <+ v -> | <- issues +>
@@ -1001,19 +1001,19 @@ collect_param_docs = location, path_pattern, rules, out =>
       [()] noop!
       [String]
          pnames = extract_path_params(path_pattern)
-         pname = ?pnames > 0 | pnames(0)!! | "value"
+         pname = ?pnames > 0 | pnames(0).expect("missing pnames") | "value"
          out += ParamDoc(pname, location, <+>, schema_for_type(String, rules, location, pname))
       [Int]
          pnames = extract_path_params(path_pattern)
-         pname = ?pnames > 0 | pnames(0)!! | "value"
+         pname = ?pnames > 0 | pnames(0).expect("missing pnames") | "value"
          out += ParamDoc(pname, location, <+>, schema_for_type(Int, rules, location, pname))
       [Float]
          pnames = extract_path_params(path_pattern)
-         pname = ?pnames > 0 | pnames(0)!! | "value"
+         pname = ?pnames > 0 | pnames(0).expect("missing pnames") | "value"
          out += ParamDoc(pname, location, <+>, schema_for_type(Float, rules, location, pname))
       [<>]
          pnames = extract_path_params(path_pattern)
-         pname = ?pnames > 0 | pnames(0)!! | "value"
+         pname = ?pnames > 0 | pnames(0).expect("missing pnames") | "value"
          out += ParamDoc(pname, location, <+>, schema_for_type(<>, rules, location, pname))
       [(..)]
          #members T @ f =>

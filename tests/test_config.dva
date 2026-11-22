@@ -58,7 +58,7 @@ main = !=>
          assert(cfg.limits.max_headers_size == 32768, "default limit max_headers_size")
          assert(?cfg.sites == 1, "1 site defined")
 
-         site = cfg.sites(0)!!
+         site = cfg.sites(0).expect("missing sites")
          assert(site.host == "example.test", "site host")
          assert(site.root == "public", "site root")
          assert(?site.router == 2, "2 routes registered")

@@ -131,7 +131,7 @@ main = !=>
    upstream_port = 19195
 
    // Create a nonblocking mock upstream listener controlled directly by the test
-   up_lfd = net::create_listener("127.0.0.1", upstream_port, 128)!!
+   up_lfd = net::create_listener("127.0.0.1", upstream_port, 128).expect("missing create listener")
    net::set_nonblocking(up_lfd, <+>)
 
    cfg_text = """
@@ -165,13 +165,13 @@ main = !=>
               mode = fast
       """
 
-   cfg = config::parse_config(cfg_text, "test_suspend_outbound.ccl")!!
+   cfg = config::parse_config(cfg_text, "test_suspend_outbound.ccl").expect("missing parse config")
    reg = handler::registry_new!
    handler::register_fast(reg, "app::ping", fast_ping_handler)
    handler::register_task(reg, "app::pipeline", pipeline_task_handler(upstream_port))
    handler::register_task(reg, "app::stall", stall_task_handler(upstream_port))
 
-   w = worker::worker_new(0, 0, cfg, reg)!!
+   w = worker::worker_new(0, 0, cfg, reg).expect("missing worker new")
 
    // 1. Sequential multi-hop outbound HTTP per request WHILE unrelated fast requests progress.
    c_pipe = client_connect(worker_port)
@@ -247,7 +247,7 @@ main = !=>
 
    // Drive worker to send the final combined response to `c_pipe`
    0..50 @
-      w.outbound_count == 0 && w.conns.conns(0)!!.requests_served == 1 | -->
+      w.outbound_count == 0 && w.conns.conns(0).expect("missing conns").requests_served == 1 | -->
       worker::worker_step(w, 0)
       time::sleep_ms(1)
 
@@ -271,7 +271,7 @@ main = !=>
    timed_out_n = worker::worker_check_timeouts(w, conn::monotonic_sec!)
    assert(timed_out_n == 1, "worker_check_timeouts detected expired outbound deadline")
    0..20 @
-      w.conns.conns(0)!!.requests_served == 2 | -->
+      w.conns.conns(0).expect("missing conns").requests_served == 2 | -->
       worker::worker_step(w, 0)
       time::sleep_ms(1)
    stall_res = client_read_str(c_pipe)

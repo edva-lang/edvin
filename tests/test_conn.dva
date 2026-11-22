@@ -16,16 +16,16 @@ main: () => Int
 main = !=>
    test::suite("edvin::conn")
    ts = conn::TimeSpec(0, 0)
-   rc = libc::syscall(228, Addr(1), &ts, Addr(0), Addr(0), Addr(0), Addr(0))
+   rc = libc::syscall(228, Addr(1), &ts, ptr(0), ptr(0), ptr(0), ptr(0))
    assert(rc == 0, "reference monotonic clock read succeeds")
    before = ts.sec
    now = conn::monotonic_sec!
    assert(now !< before && now - before < 2, "deadlines use monotonic time, not wall time")
    limits = parser::default_limits!
    tbl = conn::table_new(2)
-   first = conn::table_add(tbl, -1, 128, limits)!!
+   first = conn::table_add(tbl, -1, 128, limits).expect("missing table add")
    first_id = first.conn_id
-   second = conn::table_add(tbl, -1, 128, limits)!!
+   second = conn::table_add(tbl, -1, 128, limits).expect("missing table add")
    second_id = second.conn_id
    assert(tbl.active_count == 2, "two active connections")
    assert(!<>(conn::table_add(tbl, -1, 128, limits)), "capacity enforced")
@@ -39,7 +39,7 @@ main = !=>
    conn::table_remove(tbl, first_id)
    conn::table_remove(tbl, first_id)
    assert(tbl.active_count == 1, "close/remove counted once")
-   reused = conn::table_add(tbl, -1, 128, limits)!!
+   reused = conn::table_add(tbl, -1, 128, limits).expect("missing table add")
    reused_id = reused.conn_id
    assert((reused_id .&. 0xFFFF) == 1, "free slot reused")
    assert(reused_id == first_id + 0x10000, "generation advanced")
@@ -79,7 +79,7 @@ main = !=>
 
    // Churn far beyond capacity without timeout pruning or array growth.
    20000 @
-      c = conn::table_add(tbl, -1, 128, limits)!!
+      c = conn::table_add(tbl, -1, 128, limits).expect("missing table add")
       cid = c.conn_id
       conn::table_begin_io(tbl, c)
       assert(<>(conn::table_complete(tbl, cid)), "active completion dispatched")
@@ -91,7 +91,7 @@ main = !=>
 
    // Exhausted generations are retired permanently, never wrapped.
    exhausted = conn::table_new(1)
-   last = conn::table_add(exhausted, -1, 128, limits)!!
+   last = conn::table_add(exhausted, -1, 128, limits).expect("missing table add")
    exhausted_id = (0xFFFFFFFF .<. 16) .|. 1
    last.conn_id = exhausted_id
    conn::table_remove(exhausted, last.conn_id)

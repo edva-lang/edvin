@@ -67,14 +67,14 @@ main = !=>
       "
 
    cfg_res = config::parse_config(cfg_text, "test_server.ccl")
-   cfg = cfg_res!!
+   cfg = cfg_res.expect("missing cfg res")
 
    reg = handler::registry_new!
    handler::register_fast(reg, "app::hello", hello_handler)
 
    // Initialize server with 2 worker threads sharing port 19093 via SO_REUSEPORT
    srv_res = server::server_new(cfg, reg, 2)
-   srv = srv_res!!
+   srv = srv_res.expect("missing srv res")
 
    assert(srv.is_running, "server is running")
    assert(?srv.workers == 2, "server has 2 workers")

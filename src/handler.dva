@@ -639,10 +639,10 @@ parse_ipv4_host = raw =>
             digits' = digits' + 1
    digits' == 0 || ?octets != 3 | --| <-->
    octets += cur'
-   b0 = octets(0)!!
-   b1 = octets(1)!!
-   b2 = octets(2)!!
-   b3 = octets(3)!!
+   b0 = octets(0).expect("missing octets")
+   b1 = octets(1).expect("missing octets")
+   b2 = octets(2).expect("missing octets")
+   b3 = octets(3).expect("missing octets")
    <+ ((b0 .<. 24) .|. (b1 .<. 16) .|. (b2 .<. 8) .|. b3) +>
 
 // Parses an IPv4 address or CIDR range ("127.0.0.1" or "10.0.0.0/8").
@@ -745,9 +745,9 @@ client_ip = ctx, proxies =>
    n == 0 | --| peer
    // Walk right-to-left, stopping at the first untrusted address before our proxy perimeter.
    n @ rev_i =>
-      hop = hops'(n - 1 - rev_i)!!
+      hop = hops'(n - 1 - rev_i).expect("missing hops")
       !is_trusted_ip(proxies, hop) | --| hop
-   hops'(0)!!
+   hops'(0).expect("missing hops")
 
 // Resolves the effective request scheme (`"https"` or `"http"`), trusting `Forwarded` (`proto=`)
 // and `X-Forwarded-Proto` ONLY when `ctx.head.peer_ip` belongs to `proxies`.

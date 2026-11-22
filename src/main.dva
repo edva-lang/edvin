@@ -106,7 +106,7 @@ main = !=>
 
    ?p.args > 0
       |
-         pos0 = p.args(0)!!
+         pos0 = p.args(0).expect("missing args")
          str::ends_with(pos0, ".ccl") && !has_cfg'
             |
                cfg_path' = ++pos0

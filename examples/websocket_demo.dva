@@ -107,7 +107,7 @@ send_And_print = srv, cfd, msg =>
    net::send_str(cfd, edvin::ws_encode_client_text(msg))
    pump_server(srv)
    raw_reply = net::recv(cfd, 0x1000) | s => s | ""
-   decoded = edvin::ws_decode_frame(raw_reply)!!
+   decoded = edvin::ws_decode_frame(raw_reply).expect("missing ws decode frame")
    println("Client -> " + msg)
    println("Server <- [opcode=" + str::from_int(decoded.opcode) + "] " + decoded.payload)
 
@@ -135,7 +135,7 @@ main = !=>
    edvin::get(a, "/badge.png", badge_handler)
    edvin::ws(a, "/ws", on_ws_message)
 
-   srv = edvin::to_server(a, 1)!!
+   srv = edvin::to_server(a, 1).expect("missing to server")
    cfd = net::tcp_connect("127.0.0.1", port) | s => s | -1
 
    // 1. Perform HTTP/1.1 -> WebSocket (RFC 6455) upgrade handshake
@@ -162,7 +162,7 @@ main = !=>
    net::send_str(cfd, edvin::ws_encode_client_close!)
    pump_server(srv)
    raw_close = net::recv(cfd, 0x1000) | s => s | ""
-   close_frame = edvin::ws_decode_frame(raw_close)!!
+   close_frame = edvin::ws_decode_frame(raw_close).expect("missing ws decode frame")
    println("--- 3. Close Handshake ---")
    println("Server <- [opcode=" + str::from_int(close_frame.opcode) + "] (OP_CLOSE)")
 

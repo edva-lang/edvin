@@ -221,7 +221,7 @@ try_read_range_nowait = fd, offset, length =>
    out_b = {length}
    n = mem::write_tail(out_b, length, (dst, avail =>
       iov = IoVec(dst, avail)
-      libc::syscall(SYS_PREADV2, Addr(fd), &iov, Addr(1), Addr(offset), Addr(0), Addr(RWF_NOWAIT))
+      libc::syscall(SYS_PREADV2, ptr(fd), &iov, Addr(1), ptr(offset), ptr(0), ptr(RWF_NOWAIT))
    ))
    n == length | --| <+ +out_b ->
    n < 0
@@ -239,7 +239,7 @@ is_page_resident_nowait = fd, offset =>
    fd < 0 | --| <+>
    probe_b = ProbeWord(0u8, 0u8)
    iov = IoVec(&probe_b, 1)
-   n = libc::syscall(SYS_PREADV2, Addr(fd), &iov, Addr(1), Addr(offset), Addr(0), Addr(RWF_NOWAIT))
+   n = libc::syscall(SYS_PREADV2, ptr(fd), &iov, Addr(1), ptr(offset), ptr(0), ptr(RWF_NOWAIT))
    !(n < 0 && libc::errno! == 11)
 
 read_text_file: String => < String | String >
@@ -414,7 +414,7 @@ parse_http_date = value =>
    formats @ el_, i =>
       parsed = time::parse_tm(value, el_)
       !<>(parsed) | --^
-      tm' = parsed!!
+      tm' = parsed.expect("missing parsed")
       year' = Int(tm'.year) + 1900
       i == 1
          |

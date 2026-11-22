@@ -107,28 +107,28 @@ cmd_new = args =>
    i' = 1
    0.. @
       i' !< ?args | -->
-      a = args(i')!!
+      a = args(i').expect("missing args")
       a
          ["--template", "-t"]
             i' + 1 !< ?args
                |
                   io::err $ "[edvin-cli] --template requires a value ('api' or 'fullstack')"
                   --| 2
-            tmpl_raw' = ++args(i' + 1)!!
+            tmpl_raw' = ++args(i' + 1).expect("missing args")
             i' = i' + 2
          ["--edvin-path"]
             i' + 1 !< ?args
                |
                   io::err $ "[edvin-cli] --edvin-path requires a path"
                   --| 2
-            edvin_path' = ++args(i' + 1)!!
+            edvin_path' = ++args(i' + 1).expect("missing args")
             i' = i' + 2
          ["--vid-path"]
             i' + 1 !< ?args
                |
                   io::err $ "[edvin-cli] --vid-path requires a path"
                   --| 2
-            vid_path' = ++args(i' + 1)!!
+            vid_path' = ++args(i' + 1).expect("missing args")
             i' = i' + 2
          ["--git"]
             use_git' = <+>
@@ -177,7 +177,7 @@ cmd_build = args =>
    i' = 1
    0.. @
       i' !< ?args | -->
-      a = args(i')!!
+      a = args(i').expect("missing args")
       a
          ["--release", "-r"]
             release' = <+>
@@ -196,7 +196,7 @@ cmd_build = args =>
 
 cmd_test: String{} => Int
 cmd_test = args =>
-   dir = ?args > 1 | args(1)!! | "."
+   dir = ?args > 1 | args(1).expect("missing args") | "."
    edva_bin = find_edva_bin!
    io::out $ "[edvin-cli] Running socket-free & package tests in ${dir}"
    rc = run_in_dir(dir, edva_bin, os::Args("test"))
@@ -215,7 +215,7 @@ cmd_dev = args =>
    i' = 1
    0.. @
       i' !< ?args | -->
-      a = args(i')!!
+      a = args(i').expect("missing args")
       a
          ["--watch", "-w"]
             watch' = <+>
@@ -268,7 +268,7 @@ run_cli = !=>
       |
          print_usage!
          --| 0
-   sub = args(0)!!
+   sub = args(0).expect("missing args")
    sub
       ["new"] cmd_new(args)
       ["build"] cmd_build(args)

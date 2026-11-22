@@ -94,14 +94,14 @@ main = !=>
       "
 
    cfg_res = config::parse_config(cfg_text, "test_worker.ccl")
-   cfg = cfg_res!!
+   cfg = cfg_res.expect("missing cfg res")
 
    reg = handler::registry_new!
    handler::register_fast(reg, "app::greeting", hello_fast_handler)
    handler::register_blocking(reg, "app::submit", submit_blocking_handler)
 
    w_res = worker::worker_new(0, 0, cfg, reg)
-   w = w_res!!
+   w = w_res.expect("missing w res")
 
    assert(w.worker_id == 0, "worker_id is 0")
    assert(w.is_running, "worker is running")
@@ -159,10 +159,10 @@ main = !=>
    seen = u8{}
    overflow_nops @ i => seen += 0u8
    overflow_nops @ i =>
-      slot = w.cqe_buf((w.cqe_head + i) % worker::cqe_capacity!)!!
+      slot = w.cqe_buf((w.cqe_head + i) % worker::cqe_capacity!).expect("missing cqe buf")
       id = slot.ud
       assert(0 < id !> overflow_nops, "completion ID in range")
-      assert(seen(id - 1)!! == 0u8, "completion ID occurs once")
+      assert(seen(id - 1).expect("missing seen") == 0u8, "completion ID occurs once")
       seen(id - 1) = 1u8
       assert(slot.res == 0, "buffered NOP result preserved")
    assert(worker::worker_drain(w) == overflow_nops, "buffered completions dispatched once")
@@ -220,7 +220,7 @@ main = !=>
    client_send_str(cfd, req4)
 
    0.. @
-      w.conns.conns(0)!!.requests_served == 4 | -->
+      w.conns.conns(0).expect("missing conns").requests_served == 4 | -->
       worker::worker_step(w, 1)
 
    res4 = client_read_str(cfd)
@@ -230,7 +230,7 @@ main = !=>
    // Chunk framing must never reach the blocking handler, including trailers.
    client_send_str(cfd, "POST /submit HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: yes\r\n\r\n")
    0.. @
-      w.conns.conns(0)!!.requests_served == 5 | -->
+      w.conns.conns(0).expect("missing conns").requests_served == 5 | -->
       worker::worker_step(w, 1)
    echoed = client_read_str(cfd)
    assert(str_ends_with(echoed, "\r\n\r\nWikipedia"), "chunked body decoded exactly")
@@ -246,7 +246,7 @@ main = !=>
       assert(conn::monotonic_sec! - started_large < 5, "large body echo stalled")
       worker::worker_step(w, 0)
       n = mem::write_tail(reply, 201024 - ?reply, (dst, avail => libc::recv(cfd, dst, avail, 64)))
-      n !> 0 && w.conns.conns(0)!!.requests_served == 6 | -->
+      n !> 0 && w.conns.conns(0).expect("missing conns").requests_served == 6 | -->
    reply_str = +reply
    assert(str_ends_with(reply_str, large), "large body echoed exactly")
 
@@ -285,7 +285,7 @@ main = !=>
    worker::worker_step(w, 1)
    client_send_str(sender, req1)
    worker::worker_step(w, 1)
-   sending = w.conns.conns(0)!!
+   sending = w.conns.conns(0).expect("missing conns")
    sending_id = sending.conn_id
    assert(sending.pending_ops == 1, "send outstanding")
    encoded = worker::make_user_data(3, sending_id)
@@ -318,14 +318,14 @@ main = !=>
    worker::worker_step(w, 1)
    client_send_str(slow_client, "POST /submit?slow HTTP/1.1\r\nHost: x\r\n\r\n")
    worker::worker_step(w, 1)
-   slow = w.conns.conns(0)!!
+   slow = w.conns.conns(0).expect("missing conns")
    assert(slow.state [WaitingHandler], "blocking callback offloaded")
    quick_client = client_connect(test_port)
    worker::worker_step(w, 1)
    client_send_str(quick_client, req1)
    started = conn::monotonic_sec!
    0.. @
-      w.conns.conns(1)!!.requests_served > 0 | -->
+      w.conns.conns(1).expect("missing conns").requests_served > 0 | -->
       assert(conn::monotonic_sec! - started < 2, "fast request starved by blocking callback")
       worker::worker_step(w, 0)
    quick = client_read_str(quick_client)

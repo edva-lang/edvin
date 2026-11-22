@@ -21,9 +21,9 @@ str_starts_with = s, prefix => str::starts_with(s, prefix)
 
 main: () => Int
 main = !=>
-   assert(fs::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT")!! == 784111777, "standard HTTP date")
-   assert(fs::parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT")!! == 784111777, "legacy RFC850 date")
-   assert(fs::parse_http_date("Sun Nov  6 08:49:37 1994")!! == 784111777, "legacy asctime date")
+   assert(fs::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT").expect("missing parse http date") == 784111777, "standard HTTP date")
+   assert(fs::parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT").expect("missing parse http date") == 784111777, "legacy RFC850 date")
+   assert(fs::parse_http_date("Sun Nov  6 08:49:37 1994").expect("missing parse http date") == 784111777, "legacy asctime date")
    assert(!<>(fs::parse_http_date("Sun, 31 Feb 2094 08:49:37 GMT")), "impossible calendar date ignored")
    assert(!<>(fs::parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT junk")), "date suffix rejected")
    nul_date = {64}
@@ -36,8 +36,8 @@ main = !=>
    assert(fs::format_http_date(-86401) == "Tue, 30 Dec 1969 23:59:59 GMT", "negative day boundary")
    assert(fs::format_http_date(-2203891200) == "Thu, 01 Mar 1900 00:00:00 GMT", "1900 is not a leap year")
    assert(fs::format_http_date(951782400) == "Tue, 29 Feb 2000 00:00:00 GMT", "2000 leap day")
-   assert(fs::parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT")!! == -1, "minus one is a valid date")
-   assert(fs::parse_http_date("Thu, 01 Mar 1900 00:00:00 GMT")!! == -2203891200, "pre-epoch parsed")
+   assert(fs::parse_http_date("Wed, 31 Dec 1969 23:59:59 GMT").expect("missing parse http date") == -1, "minus one is a valid date")
+   assert(fs::parse_http_date("Thu, 01 Mar 1900 00:00:00 GMT").expect("missing parse http date") == -2203891200, "pre-epoch parsed")
    assert(fs::format_http_date(const::max_i64) == "", "out-of-range dates omitted in bounded time")
    malformed: String{}
    malformed += "bytes=0-4junk"

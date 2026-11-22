@@ -54,7 +54,7 @@ decode_account_next = res =>
                ?rows == 0
                   | edvin::task_done(http::response_error(404, "Account not found"))
                   |
-                     acc0 = rows(0)!!
+                     acc0 = rows(0).expect("missing rows")
                      note_s = acc0.note | n => n | "none"
                      edvin::task_done(
                         edvin::ok_text("${acc0.owner}:${str::from_int(acc0.balance)}:${note_s}")
@@ -174,36 +174,36 @@ sqlite_post_note_handler: String => (edvin::OwnedRequest => edvin::Response)
 sqlite_post_note_handler = sq_path => req =>
    c_res = db::sqlite_open(sq_path)
    !<>(c_res) | --| http::response_error(500, "sqlite open failed")
-   sq = c_res!!
+   sq = c_res.expect("missing c res")
    author = edvin::owned_header_opt(req, "X-Author") | s => s | "anon"
    body_text = req.body
    tx_res = db::sqlite_tx(sq, (tx_sq => sqlite_insert_tx_step(author, body_text, tx_sq)))
    db::sqlite_close(sq)
    tx_res
       | ok =>
-         cnt = db::row_int(ok.rows(0)!!, "cnt")!!
+         cnt = db::row_int(ok.rows(0).expect("missing rows"), "cnt").expect("missing row int")
          edvin::ok_text("notes_count:${str::from_int(cnt)}")
       | err => http::response_error(400, "sqlite_tx_aborted")
 
 sqlite_get_notes_handler: String => (edvin::OwnedRequest => edvin::Response)
 sqlite_get_notes_handler = sq_path => req =>
-   sq = db::sqlite_open(sq_path)!!
+   sq = db::sqlite_open(sq_path).expect("missing sqlite open")
    q_res = db::sqlite_query(sq, "SELECT id, author, body FROM notes ORDER BY id ASC")
    db::sqlite_close(sq)
    q_res
       | ok =>
-         items = db::decode_rows(NoteItem, ok.rows)!!
+         items = db::decode_rows(NoteItem, ok.rows).expect("missing decode rows")
          ?items == 0
             | edvin::ok_text("empty")
             |
-               last = items(?items - 1)!!
+               last = items(?items - 1).expect("missing items")
                edvin::ok_text("${str::from_int(?items)}:${last.author}:${last.body}")
       | err => http::response_error(500, err.message)
 
 slow_val_next: < db::ExecResult | db::DbError > => handler::TaskStep
 slow_val_next = res =>
    res
-      | ok => edvin::task_done(edvin::ok_text(db::row_str(ok.rows(0)!!, "val")!!))
+      | ok => edvin::task_done(edvin::ok_text(db::row_str(ok.rows(0).expect("missing rows"), "val").expect("missing row str")))
       | err => edvin::task_done(edvin::db_error_to_response(err))
 
 pg_slow_timeout_handler: db::PgPool => (edvin::RequestContext => handler::TaskStep)
@@ -272,7 +272,7 @@ main = !=>
    test::suite("edvin: PostgreSQL + SQLite + Bounded Pooling + Transactions (DVA-87)")
 
    // --- 1. Setup PostgreSQL v3 Mock Server & Migrations ---
-   pg_srv = db::pg_mock_start(db::mock_auth_scram_sha256("edvin_secret"), "", 0, 0)!!
+   pg_srv = db::pg_mock_start(db::mock_auth_scram_sha256("edvin_secret"), "", 0, 0).expect("missing pg mock start")
    pg_cfg = db::pg_default_config("127.0.0.1", pg_srv.port, "postgres", "edvin_secret", "edvindb")
    // Bounded pool: max_conns = 1, max_waiters = 1 so we can deterministically test queueing and 503 exhaustion
    pool_cfg = (
@@ -299,12 +299,12 @@ main = !=>
       "DELETE FROM accounts;"
    )
    mig_cnt = db::pg_pool_migrate(pg_pool, pg_migs)
-   assert(<>(mig_cnt) && mig_cnt!! == 2, "pg_pool_migrate applied 2 schema migrations")
+   assert(<>(mig_cnt) && mig_cnt.expect("missing mig cnt") == 2, "pg_pool_migrate applied 2 schema migrations")
 
    // --- 2. Setup Temporary SQLite Database (WAL mode) & Migrations ---
    sq_path = "/tmp/edvin_sqlite_dva87_${str::from_int(os::pid!)}.sqlite3"
    fs::remove(sq_path)
-   sq_conn = db::sqlite_open(sq_path)!!
+   sq_conn = db::sqlite_open(sq_path).expect("missing sqlite open")
    sq_migs = db::Migrations()
    sq_migs += db::migration(
       1,
@@ -313,7 +313,7 @@ main = !=>
       "DROP TABLE notes;"
    )
    sq_mig_cnt = db::sqlite_migrate(sq_conn, sq_migs)
-   assert(<>(sq_mig_cnt) && sq_mig_cnt!! == 1, "sqlite_migrate applied 1 migration")
+   assert(<>(sq_mig_cnt) && sq_mig_cnt.expect("missing sq mig cnt") == 1, "sqlite_migrate applied 1 migration")
    db::sqlite_close(sq_conn)
 
    // --- 3. Build Edvin App with Fast, Nonblocking PG Task, and Isolated SQLite Blocking Routes ---
@@ -328,7 +328,7 @@ main = !=>
    edvin::get_blocking(a, "/sqlite/notes", sqlite_get_notes_handler(sq_path))
 
    cfg = edvin::build_config(a)
-   w = worker::worker_new(0, 0, cfg, a.registry)!!
+   w = worker::worker_new(0, 0, cfg, a.registry).expect("missing worker new")
 
    // --- 4. Verify Parameterized PostgreSQL Queries, Prepared Statement Cache Reuse & SQL Injection Safety ---
    c1 = accept_client_on(w, test_port)
@@ -423,7 +423,7 @@ main = !=>
    init_sql =
       "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL); " +
       "INSERT INTO items (id, val) VALUES (1, 'initial');"
-   slow_srv = db::pg_mock_start(db::mock_auth_trust!, init_sql, 100, 0)!!
+   slow_srv = db::pg_mock_start(db::mock_auth_trust!, init_sql, 100, 0).expect("missing pg mock start")
    slow_pg_cfg = db::pg_default_config("127.0.0.1", slow_srv.port, "postgres", "", "slowdb")
    slow_pool = db::pg_pool_new(db::pg_pool_default_config(slow_pg_cfg, 1))
 
@@ -434,7 +434,7 @@ main = !=>
    edvin::get_task(a2, "/pg/normal", pg_normal_handler(slow_pool))
 
    cfg2 = edvin::build_config(a2)
-   w2 = worker::worker_new(0, 0, cfg2, a2.registry)!!
+   w2 = worker::worker_new(0, 0, cfg2, a2.registry).expect("missing worker new")
 
    cslow = accept_client_on(w2, port2)
    cfast = accept_client_on(w2, port2)

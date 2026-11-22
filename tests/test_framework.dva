@@ -140,7 +140,7 @@ main = !=>
 
          // Form body
          ctx_form = (head = head, params = params, raw_buf = rb, body = "user=alice+smith&role=admin%2Bops")
-         fps = edvin::form_body(ctx_form)!!
+         fps = edvin::form_body(ctx_form).expect("missing form body")
          assert((edvin::get_param(fps, "user") | s => s | "") == "alice smith", "form_body user")
          assert((edvin::get_param(fps, "role") | s => s | "") == "admin+ops", "form_body role")
 
@@ -196,7 +196,7 @@ main = !=>
       $> edvin::get("/html", html_greeting_handler)
       $> edvin::get("/events", sse_stream_handler)
 
-   srv = edvin::to_server(my_app, 1)!!
+   srv = edvin::to_server(my_app, 1).expect("missing to server")
 
    // 1. Valid GET /users/42?lang=fr with CORS, Security Headers, and Set-Cookie
    c1 = client_connect(port)
@@ -316,20 +316,20 @@ main = !=>
    client_send_str(c_ws, edvin::ws_encode_client_text("hello edvin"))
    pump_server(srv)
    ws_raw1 = client_read_str(c_ws)
-   ws_f1 = edvin::ws_decode_frame(ws_raw1)!!
+   ws_f1 = edvin::ws_decode_frame(ws_raw1).expect("missing ws decode frame")
    assert(ws_f1.opcode == 1, "WebSocket server reply opcode is OP_TEXT (1)")
    assert(ws_f1.payload == "echo:hello edvin", "WebSocket server echoed first frame")
 
    client_send_str(c_ws, edvin::ws_encode_client_text("second frame"))
    pump_server(srv)
    ws_raw2 = client_read_str(c_ws)
-   ws_f2 = edvin::ws_decode_frame(ws_raw2)!!
+   ws_f2 = edvin::ws_decode_frame(ws_raw2).expect("missing ws decode frame")
    assert(ws_f2.payload == "echo:second frame", "WebSocket server echoed second frame")
 
    client_send_str(c_ws, edvin::ws_encode_client_close!)
    pump_server(srv)
    ws_raw_close = client_read_str(c_ws)
-   ws_fclose = edvin::ws_decode_frame(ws_raw_close)!!
+   ws_fclose = edvin::ws_decode_frame(ws_raw_close).expect("missing ws decode frame")
    assert(ws_fclose.opcode == 8, "WebSocket server replied with OP_CLOSE (8)")
 
    libc::close(c_ws)

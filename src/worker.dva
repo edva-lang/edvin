@@ -317,7 +317,7 @@ buffer_ready_completions = w =>
    ring = w.ring
    0.. @
       w.cqe_tail - w.cqe_head !< cqe_capacity! | -->
-      slot = w.cqe_buf(w.cqe_tail % cqe_capacity!)!!
+      slot = w.cqe_buf(w.cqe_tail % cqe_capacity!).expect("missing cqe buf")
       pop_cqe_into(ring, slot)
          | w.cqe_tail = w.cqe_tail + 1
          | -->
@@ -326,8 +326,8 @@ buffer_ready_completions = w =>
 // Deliberately does not reap: reaping dispatches handlers that may submit again.
 flush_completion_overflow: Worker => ()
 flush_completion_overflow = w =>
-   libc::syscall(uring::SYS_IO_URING_ENTER, Addr(w.ring.fd), Addr(0), Addr(0),
-      Addr(uring::IORING_ENTER_GETEVENTS), sys::addr_null, sys::addr_null)
+   libc::syscall(uring::SYS_IO_URING_ENTER, ptr(w.ring.fd), ptr(0), ptr(0),
+      ptr(uring::IORING_ENTER_GETEVENTS), sys::addr_null, sys::addr_null)
 
 // Sleeps about one millisecond.
 pause_briefly: () => ()
@@ -447,7 +447,7 @@ submit_send = w, c =>
 // Selects the site config matching the request's Host header, or defaults to first site.
 find_site: Worker, conn::Connection, http::RequestHead => config::SiteConfig
 find_site = w, c, head =>
-   ?w.config.sites == 1 | --| w.config.sites(0)!!
+   ?w.config.sites == 1 | --| w.config.sites(0).expect("missing sites")
    host_opt = http::get_header(c.in_buf, head.headers, "host")
    host_val = host_opt | s => s | ""
    colon' = -1
@@ -456,7 +456,7 @@ find_site = w, c, head =>
       host_val(i) == ': | (colon' = i; -->)
    bare_host = colon' < 0 | host_val | host_val(0..colon')
 
-   match_site' = w.config.sites(0)!!
+   match_site' = w.config.sites(0).expect("missing sites")
    w.config.sites @ s =>
       (s.host == bare_host || s.host == "*")
          |
@@ -1235,7 +1235,7 @@ dispatch_buffered = w =>
    dispatched' = 0
    0.. @
       w.cqe_head == w.cqe_tail | -->
-      slot = w.cqe_buf(w.cqe_head % cqe_capacity!)!!
+      slot = w.cqe_buf(w.cqe_head % cqe_capacity!).expect("missing cqe buf")
       buffered_ud = slot.ud
       buffered_res = slot.res
       w.cqe_head = w.cqe_head + 1
@@ -1339,7 +1339,7 @@ worker_close = w =>
    // Children never own the parent's descriptors or arenas. Reap all killed
    // jobs on teardown; ordinary event-loop reaping is strictly nonblocking.
    ?w.jobs @ i =>
-      jpid = w.jobs(i)!!
+      jpid = w.jobs(i).expect("missing jobs")
       jpid > 0
          |
             os::kill_pid(jpid, 9)
@@ -1358,7 +1358,7 @@ reap_jobs: Worker => ()
 reap_jobs = w =>
    w.job_count == 0 | --|
    ?w.jobs @ i =>
-      jpid = w.jobs(i)!!
+      jpid = w.jobs(i).expect("missing jobs")
       jpid > 0
          |
             rc = cabi::c_int(libc::waitpid(jpid, sys::addr_null, 1))
@@ -1417,7 +1417,7 @@ start_blocking = w, c, callback, req =>
       |
          job_error(w, c, 503)
          --|
-   fds = pair!!
+   fds = pair.expect("missing pair")
    parent_fd = fds.0
    child_fd = fds.1
    owner = os::pid!
@@ -1434,10 +1434,10 @@ start_blocking = w, c, callback, req =>
          !os::set_parent_death_signal(9) || os::ppid! != owner | os::exit_now(1)
          // Keep stdio and IPC only; don't retain any listener/client/ring fd.
          !os::dup2(child_fd, 3) | os::exit_now(1)
-         rc = libc::syscall(436, Addr(4), Addr(0xFFFFFFFF), Addr(0), Addr(0), Addr(0), Addr(0))
+         rc = libc::syscall(436, Addr(4), Addr(0xFFFFFFFF), ptr(0), ptr(0), ptr(0), ptr(0))
          rc < 0 | os::exit_now(1)
-         libc::signal(2, Addr(0))
-         libc::signal(15, Addr(0))
+         libc::signal(2, ptr(0))
+         libc::signal(15, ptr(0))
          res = callback(req)
          unsupported' = <->
          res.body [Stream, Streamed] unsupported' = <+>
@@ -1797,8 +1797,8 @@ handle_pg_error = w, c, err =>
             | finish_pg_query_task(w, c, <- err +>, <+>)
             | finish_pg_tx_error(w, c, err, <+>)
          --|
-   pool = c.pg_pool!!
-   s = pool.slots(c.pg_slot_id)!!
+   pool = c.pg_pool.expect("missing pg pool")
+   s = pool.slots(c.pg_slot_id).expect("missing slots")
    pgc = s.conn
    // If a reused idle connection failed with ConnectError before query execution or right at TxBegin/RunQuery,
    // transparently reconnect once.
@@ -1851,8 +1851,8 @@ handle_pg_error = w, c, err =>
 drive_pg_slot: Worker, conn::Connection => ()
 drive_pg_slot = w, c =>
    !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
-   pool = c.pg_pool!!
-   s = pool.slots(c.pg_slot_id)!!
+   pool = c.pg_pool.expect("missing pg pool")
+   s = pool.slots(c.pg_slot_id).expect("missing slots")
    pgc = s.conn
    c.outbound_fd = pgc.fd
    prev_a = mem::set_global!
@@ -1914,8 +1914,8 @@ drive_pg_slot = w, c =>
 begin_pg_on_acquired_slot: Worker, conn::Connection => ()
 begin_pg_on_acquired_slot = w, c =>
    !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
-   pool = c.pg_pool!!
-   s = pool.slots(c.pg_slot_id)!!
+   pool = c.pg_pool.expect("missing pg pool")
+   s = pool.slots(c.pg_slot_id).expect("missing slots")
    pgc = s.conn
    c.outbound_fd = pgc.fd
    pgc.phase [Idle]
@@ -1987,7 +1987,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
                next_step = spec.next(handler::OutboundOutcome(ConnectError, "Invalid outbound host or port"))
                start_task_step(w, c, head, site_host, route_name, next_step)
                --|
-         ip_u32 = ip_opt!!
+         ip_u32 = ip_opt.expect("missing ip opt")
          // SOCK_STREAM (1) | SOCK_NONBLOCK (0o4000) | SOCK_CLOEXEC (0o2000000)
          sock_type = net::SOCK_STREAM .|. 0o4000 .|. 0o2000000
          sfd = cabi::c_int(libc::socket(net::AF_INET, sock_type, net::IPPROTO_TCP))
@@ -2188,7 +2188,7 @@ handle_outbound_connect = w, cid, res =>
                   | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Failed to submit outbound request send"))
             |
                !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
-               pgc = c.pg_pool!!.slots(c.pg_slot_id)!!.conn
+               pgc = c.pg_pool.expect("missing pg pool").slots(c.pg_slot_id).expect("missing slots").conn
                (res < 0 || ((res .&. (POLLERR .|. POLLHUP .|. POLLNVAL)) != 0))
                   |
                      db::pg_close(pgc)
@@ -2221,7 +2221,7 @@ handle_outbound_send = w, cid, bytes_sent =>
                         | resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Failed to submit upstream response recv"))
             |
                !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
-               pgc = c.pg_pool!!.slots(c.pg_slot_id)!!.conn
+               pgc = c.pg_pool.expect("missing pg pool").slots(c.pg_slot_id).expect("missing slots").conn
                bytes_sent !> 0
                   |
                      db::pg_close(pgc)
@@ -2271,7 +2271,7 @@ handle_outbound_recv = w, cid, bytes_read =>
                      resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, perr))
             |
                !<>(c.pg_pool) || c.pg_slot_id < 0 | --|
-               pgc = c.pg_pool!!.slots(c.pg_slot_id)!!.conn
+               pgc = c.pg_pool.expect("missing pg pool").slots(c.pg_slot_id).expect("missing slots").conn
                bytes_read !> 0
                   |
                      db::pg_close(pgc)

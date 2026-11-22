@@ -82,14 +82,14 @@ main = !=>
       "
 
    cfg_res = config::parse_config(cfg_text, "cli_test.ccl")
-   cfg = cfg_res!!
+   cfg = cfg_res.expect("missing cfg res")
 
    reg = handler::registry_new!
    handler::register_fast(reg, "app::greeting", hello_handler)
    handler::register_fast(reg, "bench::plaintext", bench_handler)
 
    srv_res = server::server_new(cfg, reg, 2)
-   srv = srv_res!!
+   srv = srv_res.expect("missing srv res")
    assert(srv.is_running, "server is running")
 
    // 1. Test dynamic route /hello/Tester
@@ -143,7 +143,7 @@ main = !=>
    scfg' = config::static_config("127.0.0.1", static_port, "public")
    scfg'.log_file = log_tmp
    sreg = handler::registry_new!
-   ssrv = server::server_new(scfg', sreg, 1)!!
+   ssrv = server::server_new(scfg', sreg, 1).expect("missing server new")
    assert(ssrv.is_running, "static server is running")
 
    c4 = client_connect(static_port)

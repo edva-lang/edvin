@@ -210,7 +210,7 @@ run_live_obs_checks = fe_srv, up_srv, fe_port =>
 
    // Verify structured log redacted Authorization header and recorded request_id
    assert(?captured_logs !< 1, "access log emitted")
-   log1 = captured_logs(0)!!
+   log1 = captured_logs(0).expect("missing captured logs")
    assert(<>(json::parse(log1)), "access log is valid JSON")
    assert(str::contains(log1, "\"request_id\":\"trace-ok-1\""), "access log carries request_id")
    assert(!str::contains(log1, "my_jwt_secret"), "access log redacts Authorization secret")
@@ -218,8 +218,8 @@ run_live_obs_checks = fe_srv, up_srv, fe_port =>
 
    // Verify RequestStart and RequestEnd spans emitted with same request_id
    assert(?captured_spans !< 2, "RequestStart and RequestEnd spans emitted")
-   sp0 = captured_spans(0)!!
-   sp1 = captured_spans(1)!!
+   sp0 = captured_spans(0).expect("missing captured spans")
+   sp1 = captured_spans(1).expect("missing captured spans")
    assert(sp0.request_id == "trace-ok-1" && sp1.request_id == "trace-ok-1", "spans carry matching request_id")
    assert(sp1.status == 200, "RequestEnd span records status 200")
 
@@ -236,7 +236,7 @@ run_live_obs_checks = fe_srv, up_srv, fe_port =>
    assert(str::contains(b2, "\"message\":\"Internal Server Error\""), "/boom returns generic 500 message")
 
    assert(?captured_logs !< 2, "error log emitted")
-   log2 = captured_logs(1)!!
+   log2 = captured_logs(1).expect("missing captured logs")
    assert(<>(json::parse(log2)), "error log is valid JSON")
    assert(!str::contains(log2, "super_secret_tok"), "error log redacts Bearer secret")
    assert(!str::contains(log2, "pw123"), "error log redacts DSN password")

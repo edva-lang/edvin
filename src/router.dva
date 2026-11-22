@@ -80,7 +80,7 @@ parse_pattern = pattern =>
    num = ?raw_segs
    segs = Segments()
    num @ i =>
-      raw = raw_segs(i)!!
+      raw = raw_segs(i).expect("missing raw segs")
       rlen = ?raw
       rlen > 0
          |
@@ -99,8 +99,8 @@ is_shape_ambiguous: Segments, Segments => <>
 is_shape_ambiguous = s1, s2 =>
    ?s1 != ?s2 |->
    ?s1 @ i =>
-      seg1 = s1(i)!!
-      seg2 = s2(i)!!
+      seg1 = s1(i).expect("missing s1")
+      seg2 = s2(i).expect("missing s2")
       seg1
          [Lit l1]
             seg2
@@ -147,7 +147,7 @@ add_route = router, name, method, pattern, handler_name, mode =>
 bind_handlers: Router, handler::Registry => ()
 bind_handlers = router, reg =>
    ?router @ i =>
-      r = router(i)!!
+      r = router(i).expect("missing router")
       fcb' = r.fast_cb
       bcb' = r.blocking_cb
       sb' = r.stream_body
@@ -178,8 +178,8 @@ match_route = router, method, path =>
             score' = 0
             params = RouteParams()
             num_segs @ j =>
-               r_seg = r.segments(j)!!
-               p_val = path_segs(j)!!
+               r_seg = r.segments(j).expect("missing segments")
+               p_val = path_segs(j).expect("missing path segs")
                r_seg
                   [Lit l]
                      l == p_val

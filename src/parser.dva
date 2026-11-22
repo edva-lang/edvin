@@ -308,13 +308,13 @@ parse_header_line = p, rb, start_pos, val_end =>
    val_start' = colon_pos + 1
    0.. @
       val_start' !< val_end' | -->
-      c = ring_buf::peek(rb, val_start')!!
+      c = ring_buf::peek(rb, val_start').expect("missing peek")
       c [32, 9] (val_start' = val_start' + 1) | -->
 
    // Trim trailing OWS (`SP` / `HTAB`) from value
    0.. @
       val_end' !> val_start' | -->
-      c = ring_buf::peek(rb, val_end' - 1)!!
+      c = ring_buf::peek(rb, val_end' - 1).expect("missing peek")
       c [32, 9] (val_end' = val_end' - 1) | -->
 
    val_len = %max(0, val_end' - val_start')
@@ -418,7 +418,7 @@ finish_headers = p, rb =>
 
    host_idx' !< 0
       |
-         !is_valid_host_span(rb, p.head.headers(host_idx')!!)
+         !is_valid_host_span(rb, p.head.headers(host_idx').expect("missing headers"))
             |
                p.phase = ParserPhase(Failed)
                --| http::ParseOutcome(Error, (400, "Invalid Host header value"))
@@ -435,7 +435,7 @@ finish_headers = p, rb =>
 
    has_te
       |
-         te_sp = p.head.headers(te_idx')!!
+         te_sp = p.head.headers(te_idx').expect("missing headers")
          is_ch = te_sp.val_len == 7 && ring_buf::match_case_insensitive(rb, te_sp.val_start, "chunked")
          !is_ch
             |
@@ -454,7 +454,7 @@ finish_headers = p, rb =>
 
    !has_te && has_cl
       |
-         cl_sp = p.head.headers(cl_idx')!!
+         cl_sp = p.head.headers(cl_idx').expect("missing headers")
          cl_val = ring_buf::extract_string(rb, cl_sp.val_start, cl_sp.val_len)
          parsed = parse_positive_int(cl_val)
          parsed
@@ -483,7 +483,7 @@ finish_headers = p, rb =>
    is_ka' = is_http11
    conn_idx' !< 0
       |
-         conn_sp = p.head.headers(conn_idx')!!
+         conn_sp = p.head.headers(conn_idx').expect("missing headers")
          conn_sp.val_len == 10 && ring_buf::match_case_insensitive(rb, conn_sp.val_start, "keep-alive")
             | is_ka' = <+>
             | conn_sp.val_len == 5 && ring_buf::match_case_insensitive(rb, conn_sp.val_start, "close")
@@ -626,12 +626,12 @@ step_chunk_data = p, rb =>
 step_chunk_crlf: Parser, ring_buf::RingBuf => http::ParseOutcome
 step_chunk_crlf = p, rb =>
    avail = ring_buf::count(rb) - p.bytes_scanned
-   avail > 0 && ring_buf::peek(rb, p.bytes_scanned)!! != 13
+   avail > 0 && ring_buf::peek(rb, p.bytes_scanned).expect("missing peek") != 13
       |
          p.phase = ParserPhase(Failed)
          --| http::ParseOutcome(Error, (400, "Missing Chunk CRLF"))
    avail < 2 | --| http::ParseOutcome(NeedMore)
-   ring_buf::peek(rb, p.bytes_scanned + 1)!! != 10
+   ring_buf::peek(rb, p.bytes_scanned + 1).expect("missing peek") != 10
       |
          p.phase = ParserPhase(Failed)
          --| http::ParseOutcome(Error, (400, "Missing Chunk CRLF"))

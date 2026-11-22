@@ -217,7 +217,7 @@ run = cfg, reg, count =>
       stopping | (failed' = <+>; -->)
       pair = os::socketpair!
       !<>(pair) | (failed' = <+>; -->)
-      fds = pair!!
+      fds = pair.expect("missing pair")
       parent_fd = fds.0
       child_fd = fds.1
       pid = os::fork!

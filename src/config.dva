@@ -118,7 +118,7 @@ set_wildcard_root = cfg, root =>
          opened !< 0 | rfd' = opened
    found' = <->
    ?cfg.sites @ i =>
-      site = cfg.sites(i)!!
+      site = cfg.sites(i).expect("missing sites")
       site.host == "*"
          |
             site.root_fd !< 0 | libc::close(site.root_fd)

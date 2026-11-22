@@ -160,10 +160,10 @@ main = !=>
    assert(edvin::validate_cookie_prefix("__Secure-sid", "Path=/app; Secure"), "__Secure- valid with Secure")
    assert(!edvin::validate_cookie_prefix("__Secure-sid", "Path=/app; HttpOnly"), "__Secure- requires Secure")
 
-   proxies = edvin::parse_trusted_proxies_csv("127.0.0.0/8, 10.0.0.0/8")!!
+   proxies = edvin::parse_trusted_proxies_csv("127.0.0.0/8, 10.0.0.0/8").expect("missing parse trusted proxies csv")
 
    // Spin up a silent TCP listener to act as a stalled upstream dependency
-   up_lfd = net::tcp_listen(0, 16)!!
+   up_lfd = net::tcp_listen(0, 16).expect("missing tcp listen")
    net::set_nonblocking(up_lfd, <+>)
    up_sa = net::SockAddrIn(0u16, 0u16, net::in_addr_any!, 0u64)
    up_len = 16i32
@@ -171,7 +171,7 @@ main = !=>
    up_port = net::ntohs(Int(up_sa.sin_port))
 
    // Pick free server port
-   probe_fd = net::tcp_listen(0, 16)!!
+   probe_fd = net::tcp_listen(0, 16).expect("missing tcp listen")
    srv_sa = net::SockAddrIn(0u16, 0u16, net::in_addr_any!, 0u64)
    srv_len = 16i32
    libc::getsockname(probe_fd, &srv_sa, &srv_len)
@@ -209,7 +209,7 @@ main = !=>
       $> edvin::get("/proxy-info", proxy_inspect_handler(proxies))
       $> edvin::get("/secure-only", (edvin::with_require_https(proxies), ping_handler))
 
-   srv = edvin::to_server(a, 1)!!
+   srv = edvin::to_server(a, 1).expect("missing to server")
 
    // --- 2. Streaming Uploads (Chunked + Early Header Reject + Mid-Stream Reject) ---
    c_up = connect_nonblock(srv_port)
@@ -343,7 +343,7 @@ main = !=>
          peer_ip = "203.0.113.55"
       ),
       params = http::RouteParams(),
-      raw_buf = srv.workers(0)!!.conns.conns(0)!!.in_buf,
+      raw_buf = srv.workers(0).expect("missing workers").conns.conns(0).expect("missing conns").in_buf,
       body = ""
    )
    assert(edvin::client_ip(untrusted_ctx, proxies) == "203.0.113.55", "untrusted peer ignores X-Forwarded-For")

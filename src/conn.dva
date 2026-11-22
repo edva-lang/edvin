@@ -367,7 +367,7 @@ conn_release_pg_slot = c, force_evict =>
                c.pg_slot_id = -1
                c.pg_pool = <-->
                c.pg_phase = pg_phase_none
-               s = pool.slots(sid)!!
+               s = pool.slots(sid).expect("missing slots")
                active_ops = c.outbound_pending_ops - c.outbound_stale_ops
                (force_evict && active_ops > 0)
                   |
@@ -585,7 +585,7 @@ table_add = tbl, fd, in_cap, limits =>
       | --| <- "Connection limit reached" +>
    tbl.free_head !< 0
       |
-         c = tbl.conns(tbl.free_head)!!
+         c = tbl.conns(tbl.free_head).expect("missing conns")
          tbl.free_head = c.free_next
          // Low 16 bits: slot + 1. Next 32 bits: generation.
          // Reuse buffers only after every old operation has completed.
@@ -671,7 +671,7 @@ table_lookup = tbl, cid =>
    cid ![1...(1 .<. 48) - 1] |-->
    slot = (cid .&. 0xffff) - 1
    slot ![0..?tbl.conns] |-->
-   c = tbl.conns(slot)!!
+   c = tbl.conns(slot).expect("missing conns")
    c.conn_id != cid |-->
    <+ c +>
 
@@ -712,7 +712,7 @@ table_complete = tbl, cid =>
    cid ![1...(1 .<. 48) - 1] |-->
    slot = (cid .&. 0xffff) - 1
    slot ![0..?tbl.conns] |-->
-   c = tbl.conns(slot)!!
+   c = tbl.conns(slot).expect("missing conns")
    c.conn_id != cid |-->
    c.pending_ops !> 0 |-->
    c.pending_ops = c.pending_ops - 1
@@ -731,7 +731,7 @@ table_complete_outbound = tbl, cid =>
    cid ![1...(1 .<. 48) - 1] |-->
    slot = (cid .&. 0xffff) - 1
    slot ![0..?tbl.conns] |-->
-   c = tbl.conns(slot)!!
+   c = tbl.conns(slot).expect("missing conns")
    c.conn_id != cid |-->
    c.outbound_pending_ops !> 0 |-->
    c.outbound_pending_ops = c.outbound_pending_ops - 1
