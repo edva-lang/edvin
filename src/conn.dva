@@ -9,7 +9,8 @@
 #use ./parser
 #use ./http
 #use ./handler
-#use ../../db/src/db
+#use db_types = @db/types
+#use @db/pool
 
 #foreign("c")
    clock_gettime: (clk_id: i32, tp: Addr) => i32
@@ -96,21 +97,21 @@ noop_task_next: handler::OutboundOutcome => handler::TaskStep
 noop_task_next = outc =>
    handler::TaskStep(Done, http::response_error(500, "No active task continuation"))
 
-noop_pg_query_next: < db::ExecResult | db::DbError > => handler::TaskStep
+noop_pg_query_next: < db_types::ExecResult | db_types::DbError > => handler::TaskStep
 noop_pg_query_next = res =>
    handler::TaskStep(Done, http::response_error(500, "No active PostgreSQL query continuation"))
 
-noop_pg_tx_query_next: db::ExecResult => handler::PgTxStep
+noop_pg_tx_query_next: db_types::ExecResult => handler::PgTxStep
 noop_pg_tx_query_next = res =>
    handler::PgTxStep(Rollback, http::response_error(500, "No active PostgreSQL transaction step continuation"))
 
-noop_pg_tx_on_error: db::DbError => handler::TaskStep
+noop_pg_tx_on_error: db_types::DbError => handler::TaskStep
 noop_pg_tx_on_error = err =>
    handler::TaskStep(Done, handler::db_error_to_response(err))
 
 default_done_step = handler::TaskStep(Done, http::response_error(500, "No active task step"))
 default_pg_tx_step = handler::PgTxStep(Rollback, http::response_error(500, "No active PostgreSQL transaction step"))
-default_db_error = db::err_protocol("No error")
+default_db_error = db_types::err_protocol("No error")
 
 #type TimeSpec (
    sec: Int,
@@ -164,17 +165,17 @@ default_db_error = db::err_protocol("No error")
    // DVA-87: pooled PostgreSQL query & transaction state machine on io_uring
    outbound_kind: OutboundKind,
    pg_phase: PgTaskPhase,
-   pg_pool: < db::PgPool | >,
+   pg_pool: < pool::PgPool | >,
    pg_slot_id: Int,
    pg_sql: String,
-   pg_params: db::SqlParams,
+   pg_params: db_types::SqlParams,
    pg_retried: <>,
-   pg_query_next: (< db::ExecResult | db::DbError > => handler::TaskStep),
+   pg_query_next: (< db_types::ExecResult | db_types::DbError > => handler::TaskStep),
    pg_tx_step: handler::PgTxStep,
-   pg_tx_query_next: (db::ExecResult => handler::PgTxStep),
+   pg_tx_query_next: (db_types::ExecResult => handler::PgTxStep),
    pg_tx_after_step: handler::TaskStep,
-   pg_tx_on_error: (db::DbError => handler::TaskStep),
-   pg_tx_err: db::DbError,
+   pg_tx_on_error: (db_types::DbError => handler::TaskStep),
+   pg_tx_err: db_types::DbError,
    // DVA-88: peer IPv4 identity, bounded streaming upload consumer, and chunked/SSE stream producer
    peer_ip_buf: Builder,
    peer_ip: String,
@@ -283,7 +284,7 @@ conn_new = fd, cid, in_cap, limits =>
       pg_pool = <-->,
       pg_slot_id = -1,
       pg_sql = "",
-      pg_params = db::SqlParams(),
+      pg_params = db_types::SqlParams(),
       pg_retried = <->,
       pg_query_next = noop_pg_query_next,
       pg_tx_step = default_pg_tx_step,
@@ -355,7 +356,7 @@ conn_release_pg_slot = c, force_evict =>
          c.pg_slot_id < 0
             |
                prev_a = mem::set_global!
-               db::pg_pool_cancel_waiter(pool, c.conn_id)
+               pool::pg_pool_cancel_waiter(pool, c.conn_id)
                mem::set_current(prev_a)
                c.pg_pool = <-->
                c.pg_phase = pg_phase_none
@@ -373,7 +374,7 @@ conn_release_pg_slot = c, force_evict =>
                   |
                      c.outbound_fd = -1
                prev_a = mem::set_global!
-               res = db::pg_pool_release(pool, sid, force_evict, now_ms)
+               res = pool::pg_pool_release(pool, sid, force_evict, now_ms)
                mem::set_current(prev_a)
                res
       | <-->
@@ -636,7 +637,7 @@ table_add = tbl, fd, in_cap, limits =>
          <>(c.pg_pool) | c.pg_pool = <-->
          c.pg_slot_id = -1
          c.pg_sql = ""
-         c.pg_params = db::SqlParams()
+         c.pg_params = db_types::SqlParams()
          c.pg_retried = <->
          c.peer_ip = "127.0.0.1"
          c.upload_active

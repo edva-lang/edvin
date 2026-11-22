@@ -5,7 +5,7 @@
 #use json
 #use crypto
 #use ./http
-#use ../../db/src/db
+#use @db/pool
 
 #public
 
@@ -398,7 +398,7 @@ snapshot_add = a, b =>
       a.pg_pool_waiter_timeouts + b.pg_pool_waiter_timeouts
    )
 
-snapshot_with_pg_pool: MetricsSnapshot, db::PgPool => MetricsSnapshot
+snapshot_with_pg_pool: MetricsSnapshot, pool::PgPool => MetricsSnapshot
 snapshot_with_pg_pool = snap, pool =>
    idle' = 0
    leased' = 0

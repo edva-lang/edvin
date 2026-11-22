@@ -25,7 +25,8 @@
 #use ./contract
 #use ./observability
 #use ./testing
-#use ../../db/src/db
+#use db_types = @db/types
+#use @db/pool
 
 #public
 
@@ -264,15 +265,15 @@ task_await_http_with_cleanup: handler::OutboundRequest, (handler::OutboundOutcom
 task_await_http_with_cleanup = req, next, cleanup =>
    handler::task_await_http_with_cleanup(req, next, cleanup)
 
-task_await_pg_query: db::PgPool, String, db::SqlParams, (< db::ExecResult | db::DbError > => handler::TaskStep) => handler::TaskStep
+task_await_pg_query: pool::PgPool, String, db_types::SqlParams, (< db_types::ExecResult | db_types::DbError > => handler::TaskStep) => handler::TaskStep
 task_await_pg_query = pool, sql, params, next =>
    handler::task_await_pg_query(pool, sql, params, next)
 
-task_await_pg_query_with_timeout: db::PgPool, String, db::SqlParams, Int, (< db::ExecResult | db::DbError > => handler::TaskStep), < (() => ()) | > => handler::TaskStep
+task_await_pg_query_with_timeout: pool::PgPool, String, db_types::SqlParams, Int, (< db_types::ExecResult | db_types::DbError > => handler::TaskStep), < (() => ()) | > => handler::TaskStep
 task_await_pg_query_with_timeout = pool, sql, params, timeout_ms, next, cleanup =>
    handler::task_await_pg_query_with_timeout(pool, sql, params, timeout_ms, next, cleanup)
 
-pg_tx_query: String, db::SqlParams, (db::ExecResult => handler::PgTxStep) => handler::PgTxStep
+pg_tx_query: String, db_types::SqlParams, (db_types::ExecResult => handler::PgTxStep) => handler::PgTxStep
 pg_tx_query = sql, params, next =>
    handler::pg_tx_query(sql, params, next)
 
@@ -292,15 +293,15 @@ pg_tx_rollback_then: handler::TaskStep => handler::PgTxStep
 pg_tx_rollback_then = step =>
    handler::pg_tx_rollback_then(step)
 
-task_await_pg_tx: db::PgPool, handler::PgTxStep, (db::DbError => handler::TaskStep) => handler::TaskStep
+task_await_pg_tx: pool::PgPool, handler::PgTxStep, (db_types::DbError => handler::TaskStep) => handler::TaskStep
 task_await_pg_tx = pool, initial, on_error =>
    handler::task_await_pg_tx(pool, initial, on_error)
 
-task_await_pg_tx_with_timeout: db::PgPool, handler::PgTxStep, (db::DbError => handler::TaskStep), Int, < (() => ()) | > => handler::TaskStep
+task_await_pg_tx_with_timeout: pool::PgPool, handler::PgTxStep, (db_types::DbError => handler::TaskStep), Int, < (() => ()) | > => handler::TaskStep
 task_await_pg_tx_with_timeout = pool, initial, on_error, timeout_ms, cleanup =>
    handler::task_await_pg_tx_with_timeout(pool, initial, on_error, timeout_ms, cleanup)
 
-db_error_to_response: db::DbError => http::Response
+db_error_to_response: db_types::DbError => http::Response
 db_error_to_response = err =>
    handler::db_error_to_response(err)
 
@@ -800,7 +801,7 @@ with_observability = log_sink, trace_hook =>
 server_metrics: server::Server => observability::MetricsSnapshot
 server_metrics = srv => server::server_metrics(srv)
 
-snapshot_with_pg_pool: observability::MetricsSnapshot, db::PgPool => observability::MetricsSnapshot
+snapshot_with_pg_pool: observability::MetricsSnapshot, pool::PgPool => observability::MetricsSnapshot
 snapshot_with_pg_pool = snap, pool => observability::snapshot_with_pg_pool(snap, pool)
 
 render_prometheus: observability::MetricsSnapshot => String

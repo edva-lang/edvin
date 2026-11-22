@@ -6,7 +6,8 @@
 #use crypto
 #use ./ring_buf
 #use ./http
-#use ../../db/src/db
+#use db_types = @db/types
+#use @db/pool
 
 #public
 
@@ -61,12 +62,12 @@
 
 // --- PostgreSQL Nonblocking Query & Transaction Task Step Specs (DVA-87) ---
 
-#type PgStepNext (< db::ExecResult | db::DbError > => TaskStep)
+#type PgStepNext (< db_types::ExecResult | db_types::DbError > => TaskStep)
 
 #type AwaitPgQuerySpec: (
-   pool: db::PgPool,
+   pool: pool::PgPool,
    sql: String,
-   params: db::SqlParams,
+   params: db_types::SqlParams,
    timeout_ms: Int,
    next: PgStepNext,
    cleanup: < TaskCleanup | >
@@ -74,8 +75,8 @@
 
 #type PgTxQuerySpec: (
    sql: String,
-   params: db::SqlParams,
-   next: (db::ExecResult => PgTxStep)
+   params: db_types::SqlParams,
+   next: (db_types::ExecResult => PgTxStep)
 )
 
 #type PgTxStep <
@@ -87,9 +88,9 @@
 >
 
 #type AwaitPgTxSpec: (
-   pool: db::PgPool,
+   pool: pool::PgPool,
    initial: PgTxStep,
-   on_error: (db::DbError => TaskStep),
+   on_error: (db_types::DbError => TaskStep),
    timeout_ms: Int,
    cleanup: < TaskCleanup | >
 )
@@ -176,7 +177,7 @@ task_await_http_with_cleanup = req, next, cleanup =>
 
 // --- PostgreSQL Nonblocking Query & Transaction TaskStep Constructors (DVA-87) ---
 
-task_await_pg_query: db::PgPool, String, db::SqlParams, (< db::ExecResult | db::DbError > => TaskStep) => TaskStep
+task_await_pg_query: pool::PgPool, String, db_types::SqlParams, (< db_types::ExecResult | db_types::DbError > => TaskStep) => TaskStep
 task_await_pg_query = pool, sql, params, next =>
    TaskStep(
       AwaitPgQuery,
@@ -190,7 +191,7 @@ task_await_pg_query = pool, sql, params, next =>
       )
    )
 
-task_await_pg_query_with_timeout: db::PgPool, String, db::SqlParams, Int, (< db::ExecResult | db::DbError > => TaskStep), < TaskCleanup | > => TaskStep
+task_await_pg_query_with_timeout: pool::PgPool, String, db_types::SqlParams, Int, (< db_types::ExecResult | db_types::DbError > => TaskStep), < TaskCleanup | > => TaskStep
 task_await_pg_query_with_timeout = pool, sql, params, timeout_ms, next, cleanup =>
    TaskStep(
       AwaitPgQuery,
@@ -204,7 +205,7 @@ task_await_pg_query_with_timeout = pool, sql, params, timeout_ms, next, cleanup 
       )
    )
 
-pg_tx_query: String, db::SqlParams, (db::ExecResult => PgTxStep) => PgTxStep
+pg_tx_query: String, db_types::SqlParams, (db_types::ExecResult => PgTxStep) => PgTxStep
 pg_tx_query = sql, params, next =>
    PgTxStep(Query, (sql = sql, params = params, next = next))
 
@@ -224,7 +225,7 @@ pg_tx_rollback_then: TaskStep => PgTxStep
 pg_tx_rollback_then = step =>
    PgTxStep(RollbackThen, step)
 
-task_await_pg_tx: db::PgPool, PgTxStep, (db::DbError => TaskStep) => TaskStep
+task_await_pg_tx: pool::PgPool, PgTxStep, (db_types::DbError => TaskStep) => TaskStep
 task_await_pg_tx = pool, initial, on_error =>
    TaskStep(
       AwaitPgTx,
@@ -237,7 +238,7 @@ task_await_pg_tx = pool, initial, on_error =>
       )
    )
 
-task_await_pg_tx_with_timeout: db::PgPool, PgTxStep, (db::DbError => TaskStep), Int, < TaskCleanup | > => TaskStep
+task_await_pg_tx_with_timeout: pool::PgPool, PgTxStep, (db_types::DbError => TaskStep), Int, < TaskCleanup | > => TaskStep
 task_await_pg_tx_with_timeout = pool, initial, on_error, timeout_ms, cleanup =>
    TaskStep(
       AwaitPgTx,
@@ -250,7 +251,7 @@ task_await_pg_tx_with_timeout = pool, initial, on_error, timeout_ms, cleanup =>
       )
    )
 
-db_error_to_response: db::DbError => http::Response
+db_error_to_response: db_types::DbError => http::Response
 db_error_to_response = err =>
    err.kind
       [PoolExhausted] http::response_error(503, err.message)

@@ -20,7 +20,9 @@
 #use ./ws
 #use ./fs
 #use ./observability
-#use ../../db/src/db
+#use db_types = @db/types
+#use @db/pg
+#use @db/pool
 
 #public
 
@@ -1647,7 +1649,7 @@ submit_outbound_send = w, c =>
    queued | conn::table_begin_outbound_io(w.conns, c)
    queued
 
-submit_pg_send: Worker, conn::Connection, db::PgConn => <>
+submit_pg_send: Worker, conn::Connection, pg::PgConn => <>
 submit_pg_send = w, c, pgc =>
    !w.is_running || conn::is_closed(c) || pgc.fd < 0 | --| <->
    rem = ?pgc.out_buf - pgc.out_pos
@@ -1683,7 +1685,7 @@ release_pg_slot_and_wake = w, c, force_evict =>
    worker_check_pg_waiters(w)
 
 // Checks if any connection suspended in `WaitPool` has been assigned a leased slot
-// by `db::pg_pool_release` (including after another client's disconnect/cancellation).
+// by `pool::pg_pool_release` (including after another client's disconnect/cancellation).
 worker_check_pg_waiters: Worker => ()
 worker_check_pg_waiters = w =>
    w.conns.conns @ c =>
@@ -1697,7 +1699,7 @@ worker_check_pg_waiters = w =>
                         begin_pg_on_acquired_slot(w, c)
 
 // Resumes a PostgreSQL query task (`AwaitPgQuery`) with `res` inside `c.req_arena`.
-finish_pg_query_task: Worker, conn::Connection, < db::ExecResult | db::DbError >, <> => ()
+finish_pg_query_task: Worker, conn::Connection, < db_types::ExecResult | db_types::DbError >, <> => ()
 finish_pg_query_task = w, c, res, force_evict =>
    w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
    next_fn = c.pg_query_next
@@ -1721,7 +1723,7 @@ finish_pg_tx_task = w, c, next_step, force_evict =>
    mem::set_current(prev)
 
 // Finishes a failed PostgreSQL transaction task (`AwaitPgTx`) by invoking `c.pg_tx_on_error(err)`.
-finish_pg_tx_error: Worker, conn::Connection, db::DbError, <> => ()
+finish_pg_tx_error: Worker, conn::Connection, db_types::DbError, <> => ()
 finish_pg_tx_error = w, c, err, force_evict =>
    w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
    err_fn = c.pg_tx_on_error
@@ -1734,14 +1736,14 @@ finish_pg_tx_error = w, c, err, force_evict =>
    mem::set_current(prev)
 
 // Advances to the next `PgTxStep` inside an active `BEGIN` transaction on `pgc`.
-advance_pg_tx_step: Worker, conn::Connection, db::PgConn, handler::PgTxStep => ()
+advance_pg_tx_step: Worker, conn::Connection, pg::PgConn, handler::PgTxStep => ()
 advance_pg_tx_step = w, c, pgc, tx_step =>
    tx_step
       [Query qspec]
          c.pg_phase = conn::pg_phase_tx_query
          c.pg_tx_query_next = qspec.next
          prev_a = mem::set_global!
-         q_res = db::pg_begin_query(pgc, qspec.sql, qspec.params)
+         q_res = pg::pg_begin_query(pgc, qspec.sql, qspec.params)
          mem::set_current(prev_a)
          q_res
             | drive_pg_slot(w, c)
@@ -1750,7 +1752,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
          c.pg_phase = conn::pg_phase_tx_commit
          c.pg_tx_after_step = handler::TaskStep(Done, res)
          prev_a = mem::set_global!
-         c_res = db::pg_begin_simple_query(pgc, "COMMIT")
+         c_res = pg::pg_begin_simple_query(pgc, "COMMIT")
          mem::set_current(prev_a)
          c_res
             | drive_pg_slot(w, c)
@@ -1759,7 +1761,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
          c.pg_phase = conn::pg_phase_tx_commit
          c.pg_tx_after_step = next_task_step
          prev_a = mem::set_global!
-         c_res = db::pg_begin_simple_query(pgc, "COMMIT")
+         c_res = pg::pg_begin_simple_query(pgc, "COMMIT")
          mem::set_current(prev_a)
          c_res
             | drive_pg_slot(w, c)
@@ -1768,7 +1770,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
          c.pg_phase = conn::pg_phase_tx_rollback_explicit
          c.pg_tx_after_step = handler::TaskStep(Done, res)
          prev_a = mem::set_global!
-         rb_res = db::pg_begin_simple_query(pgc, "ROLLBACK")
+         rb_res = pg::pg_begin_simple_query(pgc, "ROLLBACK")
          mem::set_current(prev_a)
          rb_res
             | drive_pg_slot(w, c)
@@ -1777,7 +1779,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
          c.pg_phase = conn::pg_phase_tx_rollback_explicit
          c.pg_tx_after_step = next_task_step
          prev_a = mem::set_global!
-         rb_res = db::pg_begin_simple_query(pgc, "ROLLBACK")
+         rb_res = pg::pg_begin_simple_query(pgc, "ROLLBACK")
          mem::set_current(prev_a)
          rb_res
             | drive_pg_slot(w, c)
@@ -1786,7 +1788,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
 // Handles a PostgreSQL wire, socket, or query error on `c`, including transparent single-retry
 // reconnection when a previously idle pooled socket dropped before the first query exchange,
 // and automatic `ROLLBACK` (or connection eviction) when an error occurs inside `AwaitPgTx`.
-handle_pg_error: Worker, conn::Connection, db::DbError => ()
+handle_pg_error: Worker, conn::Connection, db_types::DbError => ()
 handle_pg_error = w, c, err =>
    !<>(c.pg_pool) || c.pg_slot_id < 0
       |
@@ -1803,11 +1805,11 @@ handle_pg_error = w, c, err =>
    can_retry
       |
          c.pg_retried = <+>
-         db::pg_close(pgc)
+         pg::pg_close(pgc)
          s.evictions = s.evictions + 1
          pool.total_evictions = pool.total_evictions + 1
          prev_a = mem::set_global!
-         conn_res = db::pg_connect_start(pool.cfg.pg)
+         conn_res = pg::pg_connect_start(pool.cfg.pg)
          mem::set_current(prev_a)
          conn_res
             | new_c =>
@@ -1834,7 +1836,7 @@ handle_pg_error = w, c, err =>
                c.pg_tx_err = err
                c.pg_phase = conn::pg_phase_tx_rollback_err
                prev_a = mem::set_global!
-               rb_res = db::pg_begin_simple_query(pgc, "ROLLBACK")
+               rb_res = pg::pg_begin_simple_query(pgc, "ROLLBACK")
                mem::set_current(prev_a)
                rb_res
                   | drive_pg_slot(w, c)
@@ -1843,7 +1845,7 @@ handle_pg_error = w, c, err =>
                orig_err = (c.pg_phase [TxRollbackErr]) | c.pg_tx_err | err
                finish_pg_tx_error(w, c, orig_err, <+>)
 
-// Drives `db::pg_step(pgc)` on connection `c`'s leased pool slot, submitting `io_uring`
+// Drives `pg::pg_step(pgc)` on connection `c`'s leased pool slot, submitting `io_uring`
 // connect poll, send, or recv operations as needed.
 drive_pg_slot: Worker, conn::Connection => ()
 drive_pg_slot = w, c =>
@@ -1853,18 +1855,18 @@ drive_pg_slot = w, c =>
    pgc = s.conn
    c.outbound_fd = pgc.fd
    prev_a = mem::set_global!
-   st = db::pg_step(pgc)
+   st = pg::pg_step(pgc)
    mem::set_current(prev_a)
    st
       [WantConnectPoll]
          !submit_outbound_connect_poll(w, c)
-            | handle_pg_error(w, c, db::err_connect("Failed to submit PostgreSQL connect poll"))
+            | handle_pg_error(w, c, db_types::err_connect("Failed to submit PostgreSQL connect poll"))
       [WantSend]
          !submit_pg_send(w, c, pgc)
-            | handle_pg_error(w, c, db::err_connect("Failed to submit PostgreSQL send"))
+            | handle_pg_error(w, c, db_types::err_connect("Failed to submit PostgreSQL send"))
       [WantRecv]
          !submit_outbound_recv(w, c)
-            | handle_pg_error(w, c, db::err_connect("Failed to submit PostgreSQL recv"))
+            | handle_pg_error(w, c, db_types::err_connect("Failed to submit PostgreSQL recv"))
       [Failed err]
          handle_pg_error(w, c, err)
       [Ready exec_res]
@@ -1874,7 +1876,7 @@ drive_pg_slot = w, c =>
                   |
                      c.pg_phase = conn::pg_phase_run_query
                      prev_q = mem::set_global!
-                     q_res = db::pg_begin_query(pgc, c.pg_sql, c.pg_params)
+                     q_res = pg::pg_begin_query(pgc, c.pg_sql, c.pg_params)
                      mem::set_current(prev_q)
                      q_res
                         | drive_pg_slot(w, c)
@@ -1882,7 +1884,7 @@ drive_pg_slot = w, c =>
                   |
                      c.pg_phase = conn::pg_phase_tx_begin
                      prev_b = mem::set_global!
-                     b_res = db::pg_begin_simple_query(pgc, "BEGIN")
+                     b_res = pg::pg_begin_simple_query(pgc, "BEGIN")
                      mem::set_current(prev_b)
                      b_res
                         | drive_pg_slot(w, c)
@@ -1905,7 +1907,7 @@ drive_pg_slot = w, c =>
             [TxRollbackErr]
                finish_pg_tx_error(w, c, c.pg_tx_err, <->)
             |
-               handle_pg_error(w, c, db::err_protocol("Unexpected PostgreSQL task phase on Ready"))
+               handle_pg_error(w, c, db_types::err_protocol("Unexpected PostgreSQL task phase on Ready"))
 
 // Starts driving a newly acquired (or handed-off) pool slot `c.pg_slot_id` on `c`.
 begin_pg_on_acquired_slot: Worker, conn::Connection => ()
@@ -1921,7 +1923,7 @@ begin_pg_on_acquired_slot = w, c =>
             |
                c.pg_phase = conn::pg_phase_run_query
                prev_q = mem::set_global!
-               q_res = db::pg_begin_query(pgc, c.pg_sql, c.pg_params)
+               q_res = pg::pg_begin_query(pgc, c.pg_sql, c.pg_params)
                mem::set_current(prev_q)
                q_res
                   | drive_pg_slot(w, c)
@@ -1929,7 +1931,7 @@ begin_pg_on_acquired_slot = w, c =>
             |
                c.pg_phase = conn::pg_phase_tx_begin
                prev_b = mem::set_global!
-               b_res = db::pg_begin_simple_query(pgc, "BEGIN")
+               b_res = pg::pg_begin_simple_query(pgc, "BEGIN")
                mem::set_current(prev_b)
                b_res
                   | drive_pg_slot(w, c)
@@ -2061,7 +2063,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
          c.task_state = conn::task_state_suspended
          c.state = conn::state_waiting_handler
          prev_a = mem::set_global!
-         acq = db::pg_pool_try_acquire(spec.pool, c.conn_id, now_ms)
+         acq = pool::pg_pool_try_acquire(spec.pool, c.conn_id, now_ms)
          mem::set_current(prev_a)
          acq
             [Exhausted err]
@@ -2112,7 +2114,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
          c.task_state = conn::task_state_suspended
          c.state = conn::state_waiting_handler
          prev_a = mem::set_global!
-         acq = db::pg_pool_try_acquire(spec.pool, c.conn_id, now_ms)
+         acq = pool::pg_pool_try_acquire(spec.pool, c.conn_id, now_ms)
          mem::set_current(prev_a)
          acq
             [Exhausted err]
@@ -2156,13 +2158,13 @@ resume_outbound_timeout = w, c =>
          resume_outbound_task(w, c, handler::OutboundOutcome(Timeout))
       [PgQuery]
          t_err = (c.pg_phase [WaitPool])
-            | db::err_timeout("Timed out waiting for available PostgreSQL pool connection")
-            | db::err_timeout("PostgreSQL query timed out")
+            | db_types::err_timeout("Timed out waiting for available PostgreSQL pool connection")
+            | db_types::err_timeout("PostgreSQL query timed out")
          finish_pg_query_task(w, c, <- t_err +>, <+>)
       [PgTx]
          t_err = (c.pg_phase [WaitPool])
-            | db::err_timeout("Timed out waiting for available PostgreSQL pool connection")
-            | db::err_timeout("PostgreSQL transaction timed out")
+            | db_types::err_timeout("Timed out waiting for available PostgreSQL pool connection")
+            | db_types::err_timeout("PostgreSQL transaction timed out")
          finish_pg_tx_error(w, c, t_err, <+>)
 
 handle_outbound_connect: Worker, Int, Int => ()
@@ -2188,10 +2190,10 @@ handle_outbound_connect = w, cid, res =>
                pgc = c.pg_pool.expect("missing pg pool").slots(c.pg_slot_id).expect("missing slots").conn
                (res < 0 || ((res .&. (POLLERR .|. POLLHUP .|. POLLNVAL)) != 0))
                   |
-                     db::pg_close(pgc)
-                     handle_pg_error(w, c, db::err_connect("PostgreSQL async connect poll failed"))
+                     pg::pg_close(pgc)
+                     handle_pg_error(w, c, db_types::err_connect("PostgreSQL async connect poll failed"))
                      --|
-               db::pg_finish_connect(pgc)
+               pg::pg_finish_connect(pgc)
                   | drive_pg_slot(w, c)
                   | cerr => handle_pg_error(w, c, cerr)
       | --|
@@ -2221,8 +2223,8 @@ handle_outbound_send = w, cid, bytes_sent =>
                pgc = c.pg_pool.expect("missing pg pool").slots(c.pg_slot_id).expect("missing slots").conn
                bytes_sent !> 0
                   |
-                     db::pg_close(pgc)
-                     handle_pg_error(w, c, db::err_connect("PostgreSQL socket send failed"))
+                     pg::pg_close(pgc)
+                     handle_pg_error(w, c, db_types::err_connect("PostgreSQL socket send failed"))
                      --|
                pgc.out_pos = pgc.out_pos + bytes_sent
                drive_pg_slot(w, c)
@@ -2271,12 +2273,12 @@ handle_outbound_recv = w, cid, bytes_read =>
                pgc = c.pg_pool.expect("missing pg pool").slots(c.pg_slot_id).expect("missing slots").conn
                bytes_read !> 0
                   |
-                     db::pg_close(pgc)
-                     handle_pg_error(w, c, db::err_connect("PostgreSQL backend closed connection"))
+                     pg::pg_close(pgc)
+                     handle_pg_error(w, c, db_types::err_connect("PostgreSQL backend closed connection"))
                      --|
                rb = c.recv_buf
                prev_g = mem::set_global!
-               db::pg_feed_recv(pgc, rb(0..bytes_read))
+               pg::pg_feed_recv(pgc, rb(0..bytes_read))
                mem::set_current(prev_g)
                drive_pg_slot(w, c)
       | --|

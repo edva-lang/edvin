@@ -18,7 +18,7 @@
 #use ../src/conn
 #use ../src/worker
 #use ../src/edvin
-#use ../../db/src/db
+#use @db
 
 #type AccountRow: (
    id: Int,
