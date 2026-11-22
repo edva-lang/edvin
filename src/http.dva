@@ -171,19 +171,10 @@ status_reason =
 get_header: ring_buf::RingBuf, HeaderSpans, String => < String | >
 get_header = rb, spans, name =>
    tlen = ?name
-   num_spans = ?spans
-   hit' = <-->
-   num_spans @ i =>
-      sp = spans(i)!!
-      sp.name_len == tlen
-         |
-            match = ring_buf::match_case_insensitive(rb, sp.name_start, name)
-            match
-               |
-                  val = ring_buf::extract_string(rb, sp.val_start, sp.val_len)
-                  hit' = <+ val +>
-                  -->
-   hit'
+   spans @ sp =>
+      sp.name_len == tlen && ring_buf::match_case_insensitive(rb, sp.name_start, name)
+         | --| <+ ring_buf::extract_string(rb, sp.val_start, sp.val_len) +>
+   <-->
 
 has_header: ring_buf::RingBuf, HeaderSpans, String => <>
 has_header = rb, spans, name =>
@@ -525,10 +516,12 @@ ok_stream_chunks = ctype, chunks =>
    cur = Int{}()
    cur += 0
    ok_stream(ctype, (!=>
-      idx = cur(0)!!
-      idx !< ?chunks | --| <-->
-      cur(0) = idx + 1 !| _
-      <+ chunks(idx)!! +>
+      idx = cur(0) |_| -1
+      idx < 0 |-->
+      chunks(idx)
+         | chunk =>
+            cur(0) = idx + 1 !| _
+            <+ chunk +>
    ))
 
 // Streams a list of `SseEvent` frames incrementally via bounded `text/event-stream` chunked transfer.
@@ -537,10 +530,12 @@ ok_sse_event_stream = evs =>
    cur = Int{}()
    cur += 0
    ok_sse_stream(!=>
-      idx = cur(0)!!
-      idx !< ?evs | --| <-->
-      cur(0) = idx + 1 !| _
-      <+ sse_encode_event(evs(idx)!!) +>
+      idx = cur(0) |_| -1
+      idx < 0 |-->
+      evs(idx)
+         | event =>
+            cur(0) = idx + 1 !| _
+            <+ sse_encode_event(event) +>
    )
 
 err_bad_request: String => HttpError

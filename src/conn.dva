@@ -356,7 +356,7 @@ conn_release_pg_slot = c, force_evict =>
          now_ms = monotonic_ms!
          c.pg_slot_id < 0
             |
-               prev_a = mem::set_current(sys::addr_null)
+               prev_a = mem::set_global!
                db::pg_pool_cancel_waiter(pool, c.conn_id)
                mem::set_current(prev_a)
                c.pg_pool = <-->
@@ -374,7 +374,7 @@ conn_release_pg_slot = c, force_evict =>
                      s.conn.fd = -1
                   |
                      c.outbound_fd = -1
-               prev_a = mem::set_current(sys::addr_null)
+               prev_a = mem::set_global!
                res = db::pg_pool_release(pool, sid, force_evict, now_ms)
                mem::set_current(prev_a)
                res
@@ -456,21 +456,21 @@ reset_output = c =>
    out = c.out_buf
    ?out > 65536
       |
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          c.out_buf = {65536}
          mem::set_current(prev_a)
       | mem::clear(out)
    ob_out = c.outbound_out_buf
    ?ob_out > 65536
       |
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          c.outbound_out_buf = {8192}
          mem::set_current(prev_a)
       | mem::clear(ob_out)
    ob_in = c.outbound_in_buf
    ?ob_in > 65536
       |
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          c.outbound_in_buf = {8192}
          mem::set_current(prev_a)
       | mem::clear(ob_in)

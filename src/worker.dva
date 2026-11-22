@@ -405,7 +405,7 @@ submit_recv = w, c =>
          max_cap = c.parser.limits.max_req_line + c.parser.limits.max_headers_size + 4096
          next_cap = c.in_buf.cap * 2
          next_cap > max_cap | next_cap = max_cap
-         prev_g = mem::set_current(sys::addr_null)
+         prev_g = mem::set_global!
          ring_buf::grow(c.in_buf, next_cap)
          mem::set_current(prev_g)
    avail = ring_buf::available(c.in_buf)
@@ -1743,7 +1743,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
       [Query qspec]
          c.pg_phase = conn::pg_phase_tx_query
          c.pg_tx_query_next = qspec.next
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          q_res = db::pg_begin_query(pgc, qspec.sql, qspec.params)
          mem::set_current(prev_a)
          q_res
@@ -1752,7 +1752,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
       [Commit res]
          c.pg_phase = conn::pg_phase_tx_commit
          c.pg_tx_after_step = handler::TaskStep(Done, res)
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          c_res = db::pg_begin_simple_query(pgc, "COMMIT")
          mem::set_current(prev_a)
          c_res
@@ -1761,7 +1761,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
       [CommitThen next_task_step]
          c.pg_phase = conn::pg_phase_tx_commit
          c.pg_tx_after_step = next_task_step
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          c_res = db::pg_begin_simple_query(pgc, "COMMIT")
          mem::set_current(prev_a)
          c_res
@@ -1770,7 +1770,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
       [Rollback res]
          c.pg_phase = conn::pg_phase_tx_rollback_explicit
          c.pg_tx_after_step = handler::TaskStep(Done, res)
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          rb_res = db::pg_begin_simple_query(pgc, "ROLLBACK")
          mem::set_current(prev_a)
          rb_res
@@ -1779,7 +1779,7 @@ advance_pg_tx_step = w, c, pgc, tx_step =>
       [RollbackThen next_task_step]
          c.pg_phase = conn::pg_phase_tx_rollback_explicit
          c.pg_tx_after_step = next_task_step
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          rb_res = db::pg_begin_simple_query(pgc, "ROLLBACK")
          mem::set_current(prev_a)
          rb_res
@@ -1809,7 +1809,7 @@ handle_pg_error = w, c, err =>
          db::pg_close(pgc)
          s.evictions = s.evictions + 1
          pool.total_evictions = pool.total_evictions + 1
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          conn_res = db::pg_connect_start(pool.cfg.pg)
          mem::set_current(prev_a)
          conn_res
@@ -1836,7 +1836,7 @@ handle_pg_error = w, c, err =>
             |
                c.pg_tx_err = err
                c.pg_phase = conn::pg_phase_tx_rollback_err
-               prev_a = mem::set_current(sys::addr_null)
+               prev_a = mem::set_global!
                rb_res = db::pg_begin_simple_query(pgc, "ROLLBACK")
                mem::set_current(prev_a)
                rb_res
@@ -1855,7 +1855,7 @@ drive_pg_slot = w, c =>
    s = pool.slots(c.pg_slot_id)!!
    pgc = s.conn
    c.outbound_fd = pgc.fd
-   prev_a = mem::set_current(sys::addr_null)
+   prev_a = mem::set_global!
    st = db::pg_step(pgc)
    mem::set_current(prev_a)
    st
@@ -1876,7 +1876,7 @@ drive_pg_slot = w, c =>
                c.outbound_kind [PgQuery]
                   |
                      c.pg_phase = conn::pg_phase_run_query
-                     prev_q = mem::set_current(sys::addr_null)
+                     prev_q = mem::set_global!
                      q_res = db::pg_begin_query(pgc, c.pg_sql, c.pg_params)
                      mem::set_current(prev_q)
                      q_res
@@ -1884,7 +1884,7 @@ drive_pg_slot = w, c =>
                         | qerr => handle_pg_error(w, c, qerr)
                   |
                      c.pg_phase = conn::pg_phase_tx_begin
-                     prev_b = mem::set_current(sys::addr_null)
+                     prev_b = mem::set_global!
                      b_res = db::pg_begin_simple_query(pgc, "BEGIN")
                      mem::set_current(prev_b)
                      b_res
@@ -1923,7 +1923,7 @@ begin_pg_on_acquired_slot = w, c =>
          c.outbound_kind [PgQuery]
             |
                c.pg_phase = conn::pg_phase_run_query
-               prev_q = mem::set_current(sys::addr_null)
+               prev_q = mem::set_global!
                q_res = db::pg_begin_query(pgc, c.pg_sql, c.pg_params)
                mem::set_current(prev_q)
                q_res
@@ -1931,7 +1931,7 @@ begin_pg_on_acquired_slot = w, c =>
                   | qerr => handle_pg_error(w, c, qerr)
             |
                c.pg_phase = conn::pg_phase_tx_begin
-               prev_b = mem::set_current(sys::addr_null)
+               prev_b = mem::set_global!
                b_res = db::pg_begin_simple_query(pgc, "BEGIN")
                mem::set_current(prev_b)
                b_res
@@ -2063,7 +2063,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
          c.outbound_gen = c.task_gen
          c.task_state = conn::task_state_suspended
          c.state = conn::state_waiting_handler
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          acq = db::pg_pool_try_acquire(spec.pool, c.conn_id, now_ms)
          mem::set_current(prev_a)
          acq
@@ -2114,7 +2114,7 @@ start_task_step = w, c, head, site_host, route_name, step =>
          c.outbound_gen = c.task_gen
          c.task_state = conn::task_state_suspended
          c.state = conn::state_waiting_handler
-         prev_a = mem::set_current(sys::addr_null)
+         prev_a = mem::set_global!
          acq = db::pg_pool_try_acquire(spec.pool, c.conn_id, now_ms)
          mem::set_current(prev_a)
          acq
@@ -2278,7 +2278,7 @@ handle_outbound_recv = w, cid, bytes_read =>
                      handle_pg_error(w, c, db::err_connect("PostgreSQL backend closed connection"))
                      --|
                rb = c.recv_buf
-               prev_g = mem::set_current(sys::addr_null)
+               prev_g = mem::set_global!
                db::pg_feed_recv(pgc, rb(0..bytes_read))
                mem::set_current(prev_g)
                drive_pg_slot(w, c)
