@@ -6,7 +6,6 @@
 #use libc
 #use mem
 #use str
-#use sys
 #use test
 #use ../src/ring_buf
 #use ../src/http
@@ -78,11 +77,11 @@ main = !=>
    assert(c.task_state [Active], "task is Active after conn_begin_task")
 
    // Allocate task data inside c.req_arena and suspend with an outstanding outbound operation
-   mem::with(c.req_arena, !=>
+   mem::with(conn::request_arena(c), !=>
       tmp = {128}
       tmp += "suspended-task-payload"
    )
-   arena_pos_suspended = mem::save(c.req_arena)
+   arena_pos_suspended = mem::save(conn::request_arena(c))
    assert(arena_pos_suspended > 0, "req_arena holds task allocations while suspended")
 
    conn::conn_suspend_task(c, -1, conn::monotonic_ms! + 5000, conn::noop_task_next, <-->)
@@ -110,10 +109,10 @@ main = !=>
 
    // Drain-before-release invariant: while outbound_pending_ops > 0, req_arena must NOT be rewound or destroyed,
    // and the slot must NOT be reused by table_add.
-   assert(mem::save(c.req_arena) == arena_pos_suspended, "req_arena storage retained until outbound_pending_ops drains")
-   arena_raw_before = c.req_arena.raw
+   assert(mem::save(conn::request_arena(c)) == arena_pos_suspended, "req_arena storage retained until outbound_pending_ops drains")
+   arena_raw_before = conn::request_arena(c).raw
    conn::conn_destroy(c)
-   assert(c.req_arena.raw == arena_raw_before, "conn_destroy refuses to free arena while outbound_pending_ops > 0")
+   assert(conn::request_arena(c).raw == arena_raw_before, "conn_destroy refuses to free arena while outbound_pending_ops > 0")
    assert(tbl.free_head == -1, "slot not on free list while outbound_pending_ops > 0")
 
    // Now the late outbound CQE arrives from the kernel and drains outbound_pending_ops to 0
@@ -122,7 +121,7 @@ main = !=>
    assert(c.outbound_pending_ops == 0, "outbound_pending_ops drained to 0")
    assert(tbl.pending_count == 0, "table pending_count drained to 0")
    assert(tbl.free_head == 0, "slot released to free list after outbound op drained")
-   assert(mem::save(c.req_arena) == 0, "req_arena rewound to 0 once outbound op drained")
+   assert(mem::save(conn::request_arena(c)) == 0, "req_arena rewound to 0 once outbound op drained")
    assert(c.cleanup_count == 1, "cleanup count still 1 after final drain")
 
    // 3. Slot reuse and stale connection/task generation rejection.
@@ -137,23 +136,23 @@ main = !=>
    // 4. Keep-alive request transition bumps task_gen, runs cleanup once, and releases oversized arena pages.
    gen2 = conn::conn_begin_task(c_reused, <+ cleanup_fn +>)
    assert(gen2 > gen1, "new task generation on reused slot")
-   mem::with(c_reused.req_arena, !=>
+   mem::with(conn::request_arena(c_reused), !=>
       big = {131072}
       100000 @ big += 'x
    )
    c_reused.parser.body_consumed = 100000
-   assert(mem::save(c_reused.req_arena) > 65536, "large allocation recorded in req_arena")
+   assert(mem::save(conn::request_arena(c_reused)) > 65536, "large allocation recorded in req_arena")
    conn::conn_reset_for_next(c_reused)
    assert(c_reused.task_state [Idle], "conn_reset_for_next returns task_state to Idle")
    assert(c_reused.task_gen > gen2, "conn_reset_for_next advances task_gen to invalidate stale continuations")
-   assert(mem::save(c_reused.req_arena) < 4096, "conn_reset_for_next releases and rewinds oversized req_arena")
+   assert(mem::save(conn::request_arena(c_reused)) < 4096, "conn_reset_for_next releases and rewinds oversized req_arena")
    assert(c_reused.cleanup_count == 2, "task cleanup ran once on normal completion")
 
    // Final teardown
    conn::table_remove(tbl, cid2)
    tbl.conns @ el_ => conn::conn_destroy(el_)
    tbl.conns @ el_ =>
-      assert(el_.req_arena.raw == sys::addr_null, "all connection arenas destroyed cleanly")
+      assert(!<>(el_.req_arena), "all connection arenas destroyed cleanly")
 
    test::finish!
    0

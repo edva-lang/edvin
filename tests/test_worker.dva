@@ -6,7 +6,6 @@
 #use os
 #use io
 #use str
-#use sys
 #use test
 #use uring
 #use ../src/http
@@ -350,7 +349,7 @@ main = !=>
    assert(w.conns.active_count == 0, "shutdown removes registrations")
    assert(w.conns.pending_count == 0, "shutdown drains pending I/O")
    w.conns.conns @ el_ =>
-      assert(el_.req_arena.raw == sys::addr_null, "shutdown frees every connection arena")
+      assert(!<>(el_.req_arena), "shutdown frees every connection arena")
    worker::worker_close(w)
    assert(w.listen_fd == -1, "repeated teardown cannot close reused descriptors")
    libc::close(shutdown_client)

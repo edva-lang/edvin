@@ -4,7 +4,6 @@
 #use ./cabi
 #use log
 #use str
-#use sys
 #use ./config
 #use ./handler
 #use net
@@ -23,24 +22,24 @@ child_signal: Int => ()
 child_signal = sig => unused = sig
 
 #type(packed) ClosurePair (
-   fn_ptr:  Addr,
-   env_ptr: Addr
+   fn_ptr:  ptr,
+   env_ptr: ptr
 )
 
 fn_code_ptr: (Int => ()) => Addr
 fn_code_ptr = f =>
-   pair = ClosurePair(sys::addr_null, sys::addr_null)
+   pair = ClosurePair(ptr(0), ptr(0))
    libc::memcpy(&pair, &f, #size ClosurePair)
-   pair.fn_ptr
+   Addr(pair.fn_ptr)
 
 install_signals: () => ()
 install_signals = !=>
-   libc::signal(13, Addr(1))
+   libc::signal(13, <+ Addr(1) +>)
    stop_ptr = fn_code_ptr(stop_signal)
-   libc::signal(2, stop_ptr)
-   libc::signal(15, stop_ptr)
+   libc::signal(2, <+ stop_ptr +>)
+   libc::signal(15, <+ stop_ptr +>)
    child_ptr = fn_code_ptr(child_signal)
-   libc::signal(17, child_ptr)
+   libc::signal(17, <+ child_ptr +>)
 
 announce: config::Config, Int => ()
 announce = cfg, count =>
@@ -78,7 +77,7 @@ reap_children = children =>
    children @ child =>
       child.pid > 0
          |
-            rc = cabi::c_int(libc::waitpid(child.pid, sys::addr_null, 1))
+            rc = cabi::c_int(libc::waitpid_no_status(child.pid, 1))
             rc == child.pid
                |
                   child.pid = 0
@@ -108,14 +107,14 @@ stop_children = children, drain_sec =>
       children @ el_ =>
          el_.pid > 0 | alive' = <+>
       !alive' || conn::monotonic_sec! !< deadline | -->
-      libc::poll(sys::addr_null, 0, 20)
+      libc::poll_sleep(20)
    children @ child =>
       child.pid > 0
          |
             os::kill_pid(child.pid, 9)
             // After SIGKILL, reap without leaving zombies in a live supervisor.
             0.. @
-               rc = cabi::c_int(libc::waitpid(child.pid, sys::addr_null, 0))
+               rc = cabi::c_int(libc::waitpid_no_status(child.pid, 0))
                rc == child.pid || rc < 0 && libc::errno! != 4 | -->
             child.pid = 0
 
@@ -147,7 +146,7 @@ await_ready = children =>
                      all_ready' = <->
       all_ready' | --| <+>
       conn::monotonic_sec! !< deadline | --| <->
-      libc::poll(sys::addr_null, 0, 10)
+      libc::poll_sleep(10)
    <->
 
 run_child: config::Config, handler::Registry, Int, Int => Int
@@ -245,7 +244,7 @@ run = cfg, reg, count =>
          0.. @
             stopping | -->
             reap_children(children) | (failed' = <+>; -->)
-            libc::poll(sys::addr_null, 0, 1000)
+            libc::poll_sleep(1000)
    failed' && !stopping | log::error("worker pool failed; stopping all workers")
    stop_children(children, cfg.limits.drain_timeout)
    close_roots(cfg)

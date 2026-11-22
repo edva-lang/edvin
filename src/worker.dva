@@ -5,7 +5,6 @@
 #use ./cabi
 #use log
 #use str
-#use sys
 #use os
 #use time
 #use uring
@@ -151,7 +150,7 @@ worker_metrics = w =>
       cancelled' = cancelled' + c.cancelled_tasks
       c.registered && !conn::is_closed(c)
          |
-            ast = mem::stats(c.req_arena)
+            ast = mem::stats(conn::request_arena(c))
             arena_used' = arena_used' + ast.bytes_allocated
             arena_cap' = arena_cap' + ast.cap
    observability::MetricsSnapshot(
@@ -327,7 +326,7 @@ buffer_ready_completions = w =>
 flush_completion_overflow: Worker => ()
 flush_completion_overflow = w =>
    libc::syscall(uring::SYS_IO_URING_ENTER, ptr(w.ring.fd), ptr(0), ptr(0),
-      ptr(uring::IORING_ENTER_GETEVENTS), sys::addr_null, sys::addr_null)
+      ptr(uring::IORING_ENTER_GETEVENTS), ptr(0), ptr(0))
 
 // Sleeps about one millisecond.
 pause_briefly: () => ()
@@ -391,7 +390,7 @@ submit_accept = w =>
    %memset(raw_acc, 0, 32)
    @[raw_acc + 28] = 16i32
    w.accept_pending = uring::prep_accept(w.ring, w.listen_fd,
-      raw_acc, raw_acc + 28, 2048, ud)
+      <+ raw_acc +>, <+ raw_acc + 28 +>, 2048, ud)
 
 // Submits a recv operation on a connection into its receive buffer.
 submit_recv: Worker, conn::Connection => ()
@@ -814,7 +813,7 @@ assign_accepted_peer_ip = w, c =>
    (b0 == 127 && b1 == 0 && b2 == 0 && b3 == 1)
       | c.peer_ip = "127.0.0.1"
       |
-         prev_a = mem::set_current(c.req_arena.raw)
+         prev_a = mem::set_current(conn::request_arena(c).raw)
          pb = c.peer_ip_buf
          mem::clear(pb)
          pb += "${str::from_int(b0)}.${str::from_int(b1)}.${str::from_int(b2)}.${str::from_int(b3)}"
@@ -865,7 +864,7 @@ handle_recv = w, cid, bytes_read =>
                conn::table_remove(w.conns, cid)
             |
                conn::conn_feed_recv_bytes(c, bytes_read)
-               prev_a = mem::set_current(c.req_arena.raw)
+               prev_a = mem::set_current(conn::request_arena(c).raw)
                c.is_websocket
                   | step_websocket(w, c)
                   | step_connection(w, c)
@@ -890,7 +889,7 @@ finish_file_response = w, c =>
          conn::conn_reset_for_next(c)
          ring_buf::count(c.in_buf) > 0
             |
-               prev_a = mem::set_current(c.req_arena.raw)
+               prev_a = mem::set_current(conn::request_arena(c).raw)
                step_connection(w, c)
                mem::set_current(prev_a)
             | submit_recv(w, c)
@@ -911,7 +910,7 @@ submit_poll_writable = w, c =>
          conn::table_remove(w.conns, c.conn_id)
          --|
    ud = make_user_data(OP_POLL_TAG, c.conn_id)
-   queued = uring::prep_sqe_flags(w.ring, uring::OP_POLL_ADD, c.fd, 0, sys::addr_null, 0, POLLOUT, ud)
+   queued = uring::prep_poll_add(w.ring, c.fd, POLLOUT, ud)
    queued
       | conn::table_begin_io(w.conns, c)
       |
@@ -930,7 +929,7 @@ submit_cold_file_read = w, c =>
    !reserve_sqe(w) | --| <->
    to_read = %min(4096, c.file_remaining)
    ud = make_user_data(OP_COLD_READ_TAG, c.conn_id)
-   queued = uring::prep_sqe_flags(w.ring, uring::OP_READ, c.file_fd, c.file_offset, &c.recv_buf, to_read, 0, ud)
+   queued = uring::prep_sqe_flags(w.ring, uring::OP_READ, c.file_fd, c.file_offset, ptr(&c.recv_buf), to_read, 0, ud)
    queued
       |
          w.cold_read_count = w.cold_read_count + 1
@@ -1056,10 +1055,10 @@ handle_send = w, cid, bytes_sent =>
                                  c.out_pos = 0
                                  c.state = conn::state_websocket
                                  c.last_active_ts = conn::monotonic_sec!
-                                 mem::restore_to(c.req_arena, 0)
+                                 mem::restore_to(conn::request_arena(c), 0)
                                  ring_buf::count(c.in_buf) > 0
                                     |
-                                       prev_a = mem::set_current(c.req_arena.raw)
+                                       prev_a = mem::set_current(conn::request_arena(c).raw)
                                        step_websocket(w, c)
                                        mem::set_current(prev_a)
                                     | submit_recv(w, c)
@@ -1069,7 +1068,7 @@ handle_send = w, cid, bytes_sent =>
                                  out = c.out_buf
                                  mem::clear(out)
                                  c.out_pos = 0
-                                 prev_a = mem::set_current(c.req_arena.raw)
+                                 prev_a = mem::set_current(conn::request_arena(c).raw)
                                  fill_stream_buffer(w, c)
                                  mem::set_current(prev_a)
                                  ?c.out_buf > 0
@@ -1087,7 +1086,7 @@ handle_send = w, cid, bytes_sent =>
                                              conn::conn_reset_for_next(c)
                                              ring_buf::count(c.in_buf) > 0
                                                 |
-                                                   prev_a = mem::set_current(c.req_arena.raw)
+                                                   prev_a = mem::set_current(conn::request_arena(c).raw)
                                                    step_connection(w, c)
                                                    mem::set_current(prev_a)
                                                 | submit_recv(w, c)
@@ -1342,7 +1341,7 @@ worker_close = w =>
       jpid > 0
          |
             os::kill_pid(jpid, 9)
-            libc::waitpid(jpid, sys::addr_null, 0)
+            libc::waitpid_no_status(jpid, 0)
             w.jobs(i) = 0 !| _
    w.job_count = 0
    w.conns.conns @ el_ => conn::conn_destroy(el_)
@@ -1359,7 +1358,7 @@ reap_jobs = w =>
    w.jobs @ jpid, i =>
       jpid > 0
          |
-            rc = cabi::c_int(libc::waitpid(jpid, sys::addr_null, 1))
+            rc = cabi::c_int(libc::waitpid_no_status(jpid, 1))
             rc == jpid || rc < 0 && libc::errno! != EINTR
                |
                   w.conns.conns @ c =>
@@ -1432,10 +1431,10 @@ start_blocking = w, c, callback, req =>
          !os::set_parent_death_signal(9) || os::ppid! != owner | os::exit_now(1)
          // Keep stdio and IPC only; don't retain any listener/client/ring fd.
          !os::dup2(child_fd, 3) | os::exit_now(1)
-         rc = libc::syscall(436, Addr(4), Addr(0xFFFFFFFF), ptr(0), ptr(0), ptr(0), ptr(0))
+         rc = libc::syscall(436, ptr(4), ptr(0xFFFFFFFF), ptr(0), ptr(0), ptr(0), ptr(0))
          rc < 0 | os::exit_now(1)
-         libc::signal(2, ptr(0))
-         libc::signal(15, ptr(0))
+         libc::signal(2, <-->)
+         libc::signal(15, <-->)
          res = callback(req)
          unsupported' = <->
          res.body [Stream, Streamed] unsupported' = <+>
@@ -1474,7 +1473,7 @@ handle_job: Worker, Int, Int => ()
 handle_job = w, cid, n =>
    found = conn::table_complete(w.conns, cid)
    found | c =>
-      prev = mem::set_current(c.req_arena.raw)
+      prev = mem::set_current(conn::request_arena(c).raw)
       n !> 0
          | job_error(w, c, 500)
          |
@@ -1632,7 +1631,7 @@ submit_outbound_connect_poll = w, c =>
    !w.is_running || conn::is_closed(c) || c.outbound_fd < 0 | --| <->
    !reserve_sqe(w) | --| <->
    ud = make_user_data(OP_OUTBOUND_CONNECT_TAG, c.conn_id)
-   queued = uring::prep_sqe_flags(w.ring, uring::OP_POLL_ADD, c.outbound_fd, 0, sys::addr_null, 0, POLLOUT, ud)
+   queued = uring::prep_poll_add(w.ring, c.outbound_fd, POLLOUT, ud)
    queued | conn::table_begin_outbound_io(w.conns, c)
    queued
 
@@ -1704,7 +1703,7 @@ finish_pg_query_task = w, c, res, force_evict =>
    next_fn = c.pg_query_next
    release_pg_slot_and_wake(w, c, force_evict)
    c.task_state = conn::task_state_active
-   prev = mem::set_current(c.req_arena.raw)
+   prev = mem::set_current(conn::request_arena(c).raw)
    site = find_site(w, c, c.parser.head)
    next_step = next_fn(res)
    start_task_step(w, c, c.parser.head, site.host, "pg_query", next_step)
@@ -1716,7 +1715,7 @@ finish_pg_tx_task = w, c, next_step, force_evict =>
    w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
    release_pg_slot_and_wake(w, c, force_evict)
    c.task_state = conn::task_state_active
-   prev = mem::set_current(c.req_arena.raw)
+   prev = mem::set_current(conn::request_arena(c).raw)
    site = find_site(w, c, c.parser.head)
    start_task_step(w, c, c.parser.head, site.host, "pg_tx", next_step)
    mem::set_current(prev)
@@ -1728,7 +1727,7 @@ finish_pg_tx_error = w, c, err, force_evict =>
    err_fn = c.pg_tx_on_error
    release_pg_slot_and_wake(w, c, force_evict)
    c.task_state = conn::task_state_active
-   prev = mem::set_current(c.req_arena.raw)
+   prev = mem::set_current(conn::request_arena(c).raw)
    site = find_site(w, c, c.parser.head)
    next_step = err_fn(err)
    start_task_step(w, c, c.parser.head, site.host, "pg_tx", next_step)
@@ -1894,7 +1893,7 @@ drive_pg_slot = w, c =>
                advance_pg_tx_step(w, c, pgc, c.pg_tx_step)
             [TxQuery]
                qnext = c.pg_tx_query_next
-               prev = mem::set_current(c.req_arena.raw)
+               prev = mem::set_current(conn::request_arena(c).raw)
                next_tx_step = qnext(exec_res)
                mem::set_current(prev)
                c.pg_tx_step = next_tx_step
@@ -2141,7 +2140,7 @@ resume_outbound_task = w, c, outcome =>
    next_fn = c.outbound_next
    retire_current_outbound_fd(c)
    c.task_state = conn::task_state_active
-   prev = mem::set_current(c.req_arena.raw)
+   prev = mem::set_current(conn::request_arena(c).raw)
    site = find_site(w, c, c.parser.head)
    next_step = next_fn(outcome)
    start_task_step(w, c, c.parser.head, site.host, "task", next_step)
@@ -2241,7 +2240,7 @@ handle_outbound_recv = w, cid, bytes_read =>
                   |
                      resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Upstream recv failed"))
                      --|
-               prev = mem::set_current(c.req_arena.raw)
+               prev = mem::set_current(conn::request_arena(c).raw)
                bytes_read > 0
                   |
                      rb = c.recv_buf

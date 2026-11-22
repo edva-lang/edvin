@@ -7,7 +7,6 @@
 #use libc
 #use os
 #use str
-#use sys
 #use time
 #use test
 #use net
@@ -111,7 +110,7 @@ accept_upstream: Int => Int
 accept_upstream = listen_fd =>
    afd' = -1
    0..200 @
-      fd = cabi_int(libc::accept(listen_fd, sys::addr_null, sys::addr_null))
+      fd = cabi_int(libc::accept(listen_fd, <-->, <-->))
       fd !< 0
          |
             net::set_nonblocking(fd, <+>)
@@ -218,7 +217,7 @@ main = !=>
    up_fd2' = -1
    0..50 @
       worker::worker_step(w, 0)
-      fd = cabi_int(libc::accept(up_lfd, sys::addr_null, sys::addr_null))
+      fd = cabi_int(libc::accept(up_lfd, <-->, <-->))
       fd !< 0
          |
             net::set_nonblocking(fd, <+>)
@@ -306,7 +305,7 @@ main = !=>
    assert(w.conns.pending_count == 0, "all pending client and outbound I/O drained on shutdown")
    assert(w.outbound_count == 0, "outbound_count reset on shutdown")
    w.conns.conns @ el_ =>
-      assert(el_.req_arena.raw == sys::addr_null, "every connection arena freed on shutdown")
+      assert(!<>(el_.req_arena), "every connection arena freed on shutdown")
 
    test::finish!
    0

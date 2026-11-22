@@ -155,7 +155,7 @@ open_beneath = dir_fd, rel_path =>
          resolve = RESOLVE_BENEATH .|. RESOLVE_NO_MAGICLINKS
          how = OpenHow(u64(flags), 0u64, u64(resolve))
 
-         fd = libc::syscall(SYS_OPENAT2, ptr(dir_fd), &c_path, &how, ptr(#size OpenHow),
+         fd = libc::syscall(SYS_OPENAT2, ptr(dir_fd), ptr(&c_path), ptr(&how), ptr(#size OpenHow),
             ptr(0), ptr(0))
          fd < 0
             | <- "File not found or resolution rejected" +>
@@ -220,7 +220,7 @@ try_read_range_nowait = fd, offset, length =>
    out_b = {length}
    n = mem::write_tail(out_b, length, (dst, avail =>
       iov = IoVec(dst, avail)
-      libc::syscall(SYS_PREADV2, ptr(fd), &iov, Addr(1), ptr(offset), ptr(0), ptr(RWF_NOWAIT))
+      libc::syscall(SYS_PREADV2, ptr(fd), ptr(&iov), ptr(1), ptr(offset), ptr(0), ptr(RWF_NOWAIT))
    ))
    n == length | --| <+ +out_b ->
    n < 0
@@ -238,7 +238,7 @@ is_page_resident_nowait = fd, offset =>
    fd < 0 | --| <+>
    probe_b = ProbeWord(0u8, 0u8)
    iov = IoVec(&probe_b, 1)
-   n = libc::syscall(SYS_PREADV2, ptr(fd), &iov, Addr(1), ptr(offset), ptr(0), ptr(RWF_NOWAIT))
+   n = libc::syscall(SYS_PREADV2, ptr(fd), ptr(&iov), ptr(1), ptr(offset), ptr(0), ptr(RWF_NOWAIT))
    !(n < 0 && libc::errno! == 11)
 
 read_text_file: String => < String | String >
