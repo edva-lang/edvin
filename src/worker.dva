@@ -1338,8 +1338,7 @@ worker_close = w =>
    w.outbound_count = 0
    // Children never own the parent's descriptors or arenas. Reap all killed
    // jobs on teardown; ordinary event-loop reaping is strictly nonblocking.
-   ?w.jobs @ i =>
-      jpid = w.jobs(i).expect("missing jobs")
+   w.jobs @ jpid, i =>
       jpid > 0
          |
             os::kill_pid(jpid, 9)
@@ -1357,8 +1356,7 @@ worker_close = w =>
 reap_jobs: Worker => ()
 reap_jobs = w =>
    w.job_count == 0 | --|
-   ?w.jobs @ i =>
-      jpid = w.jobs(i).expect("missing jobs")
+   w.jobs @ jpid, i =>
       jpid > 0
          |
             rc = cabi::c_int(libc::waitpid(jpid, sys::addr_null, 1))

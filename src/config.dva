@@ -117,8 +117,7 @@ set_wildcard_root = cfg, root =>
          opened = cabi::c_int(libc::open(root, 0x10000 .|. 0x80000))
          opened !< 0 | rfd' = opened
    found' = <->
-   ?cfg.sites @ i =>
-      site = cfg.sites(i).expect("missing sites")
+   cfg.sites @ site, i =>
       site.host == "*"
          |
             site.root_fd !< 0 | libc::close(site.root_fd)

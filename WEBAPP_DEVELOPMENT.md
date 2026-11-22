@@ -336,7 +336,7 @@ Edvin complements `std/dom` with `@vid/browser` (for 2D `<canvas>`, `requestAnim
 ::greeting_el: dom::Element
 
 find_el: String => dom::Element
-find_el = selector => dom::find(selector)!!
+find_el = selector => dom::find(selector).expect("missing required DOM element")
 
 update_ui: () => ()
 update_ui = !=>
