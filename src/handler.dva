@@ -514,9 +514,9 @@ bearer_token = ctx =>
             | <- (401, "Invalid Authorization header") +>
       | <- (401, "Missing Authorization header") +>
 
-basic_auth: RequestContext => < (String, String) | HttpError >
-basic_auth = ctx =>
-   header_opt(ctx, "Authorization")
+parse_basic_auth: < String | > => < (String, String) | HttpError >
+parse_basic_auth = authorization =>
+   authorization
       | auth =>
          ?auth > 6
             |
@@ -536,6 +536,12 @@ basic_auth = ctx =>
                   | <- (401, "Invalid Authorization scheme") +>
             | <- (401, "Invalid Authorization header") +>
       | <- (401, "Missing Authorization header") +>
+
+basic_auth: RequestContext => < (String, String) | HttpError >
+basic_auth = ctx => parse_basic_auth(header_opt(ctx, "Authorization"))
+
+owned_basic_auth: OwnedRequest => < (String, String) | HttpError >
+owned_basic_auth = req => parse_basic_auth(owned_header_opt(req, "Authorization"))
 
 cookie_opt: RequestContext, String => < String | >
 cookie_opt = ctx, name =>
