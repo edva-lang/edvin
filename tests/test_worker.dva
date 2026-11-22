@@ -42,6 +42,7 @@ hello_fast_handler = ctx =>
 submit_blocking_handler: handler::OwnedRequest => http::Response
 submit_blocking_handler = req =>
    req.head.query == "slow" | sleep(5)
+   req.head.query == "peer" | --| http::response_bytes(200, "text/plain", req.head.peer_ip)
    body = ?req.body > 0 | req.body | "Submitted successfully"
    http::response_bytes(200, "text/plain", body)
 
@@ -169,7 +170,12 @@ main = !=>
    assert(w.accept_pending, "accept survives completion overflow")
 
    // 1. Client connects
-   cfd = client_connect(test_port)
+   cfd = libc::socket(net::AF_INET, net::SOCK_STREAM, net::IPPROTO_TCP)
+   source = net::SockAddrIn(net::sin_fam_inet!, 0u16, net::InAddr(127u8, 0u8, 0u8, 2u8), 0u64)
+   dest = net::SockAddrIn(net::sin_fam_inet!,
+      u16(net::htons(test_port)), net::InAddr(127u8, 0u8, 0u8, 1u8), 0u64)
+   assert(libc::bind(cfd, &source, 16) == 0, "client bound to alternate loopback address")
+   assert(libc::connect(cfd, &dest, 16) == 0, "client connected from alternate loopback address")
 
    // Worker accepts the incoming connection
    n_cqe = worker::worker_step(w, 1)
@@ -215,7 +221,7 @@ main = !=>
    assert(str_starts_with(res3, "HTTP/1.1 404 Not Found\r\n"), "404 Not Found response")
 
    // 5. Blocking handler route
-   req4 = "POST /submit HTTP/1.1\r\nHost: example.test\r\n\r\n"
+   req4 = "POST /submit?peer HTTP/1.1\r\nHost: example.test\r\n\r\n"
    client_send_str(cfd, req4)
 
    0.. @
@@ -224,7 +230,7 @@ main = !=>
 
    res4 = client_read_str(cfd)
    assert(str_starts_with(res4, "HTTP/1.1 200 OK\r\n"), "blocking handler 200 OK")
-   assert(str_ends_with(res4, "\r\n\r\nSubmitted successfully"), "blocking body")
+   assert(str_ends_with(res4, "\r\n\r\n127.0.0.2"), "blocking request retains peer address")
 
    // Chunk framing must never reach the blocking handler, including trailers.
    client_send_str(cfd, "POST /submit HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: yes\r\n\r\n")

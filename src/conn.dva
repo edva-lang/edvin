@@ -177,8 +177,7 @@ default_db_error = db_types::err_protocol("No error")
    pg_tx_on_error: (db_types::DbError => handler::TaskStep),
    pg_tx_err: db_types::DbError,
    // DVA-88: peer IPv4 identity, bounded streaming upload consumer, and chunked/SSE stream producer
-   peer_ip_buf: Builder,
-   peer_ip: String,
+   peer_ipv4: Int,
    upload_active: <>,
    upload_on_chunk: (String => < | http::Response >),
    upload_on_end: (() => http::Response),
@@ -292,8 +291,7 @@ conn_new = fd, cid, in_cap, limits =>
       pg_tx_after_step = default_done_step,
       pg_tx_on_error = noop_pg_tx_on_error,
       pg_tx_err = default_db_error,
-      peer_ip_buf = {16},
-      peer_ip = "127.0.0.1",
+      peer_ipv4 = loopback_ipv4,
       upload_active = <->,
       upload_on_chunk = noop_upload_chunk,
       upload_on_end = noop_upload_end,
@@ -313,6 +311,19 @@ conn_set_req_id = c, id =>
 
 conn_req_id: Connection => String
 conn_req_id = c => +c.req_id_buf
+
+loopback_ipv4 = 0x7f000001
+
+// Format the connection's address within the current request arena.
+conn_peer_ip: Connection => String
+conn_peer_ip = c =>
+   ip = c.peer_ipv4
+   ip == loopback_ipv4 | --| "127.0.0.1"
+   b0 = ip .>. 24
+   b1 = (ip .>. 16) .&. 0xff
+   b2 = (ip .>. 8) .&. 0xff
+   b3 = ip .&. 0xff
+   "${str::from_int(b0)}.${str::from_int(b1)}.${str::from_int(b2)}.${str::from_int(b3)}"
 
 // Runs the connection's registered task cleanup callback at most once per task lifecycle.
 conn_run_task_cleanup: Connection => ()
@@ -639,7 +650,7 @@ table_add = tbl, fd, in_cap, limits =>
          c.pg_sql = ""
          c.pg_params = db_types::SqlParams()
          c.pg_retried = <->
-         c.peer_ip = "127.0.0.1"
+         c.peer_ipv4 = loopback_ipv4
          c.upload_active
             |
                c.upload_active = <->

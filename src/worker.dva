@@ -587,7 +587,6 @@ dispatch_request = w, c, head =>
       | rid_raw =>
          observability::is_valid_request_id(rid_raw) | conn::conn_set_req_id(c, rid_raw)
       | _u = 0
-   head.peer_ip = c.peer_ip
    limit = w.config.limits.requests_per_connection
    can_keep = !w.draining && head.is_keep_alive && (c.requests_served + 1 < limit)
    c.is_keep_alive = can_keep
@@ -733,7 +732,7 @@ step_connection = w, c =>
             submit_recv(w, c)
             -->
          [HeadReady head]
-            head.peer_ip = c.peer_ip
+            head.peer_ip = conn::conn_peer_ip(c)
             c.request_body = {0}
             c.upload_active = <->
             has_body = head.content_length > 0 || head.is_chunked
@@ -799,28 +798,18 @@ step_connection = w, c =>
             submit_send(w, c)
             -->
 
-// Formats the accepted peer IPv4 address from `w.accept_addr` into `c.peer_ip_buf` with zero heap allocation.
+// Store the address as a value so it outlives request arena resets.
 assign_accepted_peer_ip: Worker, conn::Connection => ()
 assign_accepted_peer_ip = w, c =>
    raw_acc = &w.accept_addr
    fam = Int(@[raw_acc u16])
-   fam != net::AF_INET
-      |
-         c.peer_ip = "127.0.0.1"
-         --|
+   fam != net::AF_INET | --|
    b0 = Int(@[raw_acc + 4 u8])
    b1 = Int(@[raw_acc + 5 u8])
    b2 = Int(@[raw_acc + 6 u8])
    b3 = Int(@[raw_acc + 7 u8])
-   (b0 == 127 && b1 == 0 && b2 == 0 && b3 == 1)
-      | c.peer_ip = "127.0.0.1"
-      |
-         prev_a = mem::set_current(conn::request_arena(c).raw)
-         pb = c.peer_ip_buf
-         mem::clear(pb)
-         pb += "${str::from_int(b0)}.${str::from_int(b1)}.${str::from_int(b2)}.${str::from_int(b3)}"
-         c.peer_ip = pb(0..?pb)
-         mem::set_current(prev_a)
+   ip = (b0 .<. 24) .|. (b1 .<. 16) .|. (b2 .<. 8) .|. b3
+   c.peer_ipv4 = ip
 
 handle_accept: Worker, Int => ()
 handle_accept = w, client_fd =>
