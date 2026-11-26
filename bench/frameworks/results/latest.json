@@ -1,0 +1,865 @@
+{
+  "generated_at": "2026-11-27T00:34:02Z",
+  "host": "sholl",
+  "remote_load_host": "xigu.local",
+  "config": {
+    "duration_s": 2.5,
+    "warmup_s": 0.6,
+    "concurrency": 32,
+    "server_cpus": "0-3",
+    "loadgen_cpus": "6-11",
+    "upstream_cpus": "4-5",
+    "run_order": [
+      "edvin",
+      "elysia",
+      "atreugo",
+      "ntex"
+    ]
+  },
+  "toolchains": {
+    "edva": "edva 1.6.3+40ae953-dirty",
+    "bun": "1.4.4",
+    "go": "go version go1.26.10 linux/amd64",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28) (built from a source tarball)",
+    "zig": "0.17.0",
+    "clangpp": "clang version 21.1.8"
+  },
+  "cold_start_ms": {
+    "edvin": 5.34,
+    "elysia": 32.94,
+    "atreugo": 5.13,
+    "ntex": 5.29
+  },
+  "workloads_w1": {
+    "edvin": {
+      "plaintext": {
+        "url": "http://127.0.0.1:18080/plaintext",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 342936,
+        "ok": 342936,
+        "errors": 0,
+        "rps": 137105.5,
+        "p50_ms": 0.216,
+        "p95_ms": 0.349,
+        "p99_ms": 0.561,
+        "bytes_read": 4458168,
+        "status_counts": {
+          "200": 342936
+        },
+        "sample_body": "status=200,bytes=13",
+        "rss_kb": 27868
+      },
+      "json_valid": {
+        "url": "http://127.0.0.1:18080/api/validate",
+        "method": "POST",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 299542,
+        "ok": 299542,
+        "errors": 0,
+        "rps": 119760.5,
+        "p50_ms": 0.246,
+        "p95_ms": 0.416,
+        "p99_ms": 0.61,
+        "bytes_read": 11981680,
+        "status_counts": {
+          "200": 299542
+        },
+        "sample_body": "status=200,bytes=40",
+        "rss_kb": 45408
+      },
+      "json_422": {
+        "url": "http://127.0.0.1:18080/api/validate",
+        "method": "POST",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 280581,
+        "ok": 280581,
+        "errors": 0,
+        "rps": 112186.9,
+        "p50_ms": 0.263,
+        "p95_ms": 0.442,
+        "p99_ms": 0.641,
+        "bytes_read": 64253049,
+        "status_counts": {
+          "422": 280581
+        },
+        "sample_body": "status=422,bytes=229",
+        "rss_kb": 61800
+      },
+      "auth_sql": {
+        "url": "http://127.0.0.1:18080/api/notes",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.505,
+        "requests": 4668,
+        "ok": 4668,
+        "errors": 0,
+        "rps": 1863.2,
+        "p50_ms": 16.896,
+        "p95_ms": 17.722,
+        "p99_ms": 27.384,
+        "bytes_read": 3524340,
+        "status_counts": {
+          "200": 4668
+        },
+        "sample_body": "status=200,bytes=755",
+        "rss_kb": 62188
+      },
+      "outbound_http": {
+        "url": "http://127.0.0.1:18080/proxy",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 60957,
+        "ok": 60957,
+        "errors": 0,
+        "rps": 24373.1,
+        "p50_ms": 1.303,
+        "p95_ms": 1.396,
+        "p99_ms": 1.475,
+        "bytes_read": 2560194,
+        "status_counts": {
+          "200": 60957
+        },
+        "sample_body": "status=200,bytes=42",
+        "rss_kb": 69284
+      },
+      "streaming_sse": {
+        "url": "http://127.0.0.1:18080/events",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 336949,
+        "ok": 336949,
+        "errors": 0,
+        "rps": 134712.2,
+        "p50_ms": 0.22,
+        "p95_ms": 0.371,
+        "p99_ms": 0.579,
+        "bytes_read": 13477960,
+        "status_counts": {
+          "200": 336949
+        },
+        "sample_body": "status=200,bytes=40",
+        "rss_kb": 88932
+      },
+      "ssr": {
+        "url": "http://127.0.0.1:18080/ssr",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.514,
+        "requests": 3648,
+        "ok": 3648,
+        "errors": 0,
+        "rps": 1451.2,
+        "p50_ms": 21.98,
+        "p95_ms": 22.765,
+        "p99_ms": 23.169,
+        "bytes_read": 3914304,
+        "status_counts": {
+          "200": 3648
+        },
+        "sample_body": "status=200,bytes=1073",
+        "rss_kb": 89224
+      }
+    },
+    "elysia": {
+      "plaintext": {
+        "url": "http://127.0.0.1:18081/plaintext",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 201561,
+        "ok": 201561,
+        "errors": 0,
+        "rps": 80594.8,
+        "p50_ms": 0.372,
+        "p95_ms": 0.698,
+        "p99_ms": 0.839,
+        "bytes_read": 2620293,
+        "status_counts": {
+          "200": 201561
+        },
+        "sample_body": "status=200,bytes=13",
+        "rss_kb": 58288
+      },
+      "json_valid": {
+        "url": "http://127.0.0.1:18081/api/validate",
+        "method": "POST",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 150940,
+        "ok": 150940,
+        "errors": 0,
+        "rps": 60357.7,
+        "p50_ms": 0.51,
+        "p95_ms": 0.864,
+        "p99_ms": 1.109,
+        "bytes_read": 6037600,
+        "status_counts": {
+          "200": 150940
+        },
+        "sample_body": "status=200,bytes=40",
+        "rss_kb": 61408
+      },
+      "json_422": {
+        "url": "http://127.0.0.1:18081/api/validate",
+        "method": "POST",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 147263,
+        "ok": 147263,
+        "errors": 0,
+        "rps": 58885.5,
+        "p50_ms": 0.524,
+        "p95_ms": 0.871,
+        "p99_ms": 1.145,
+        "bytes_read": 4270627,
+        "status_counts": {
+          "422": 147263
+        },
+        "sample_body": "status=422,bytes=29",
+        "rss_kb": 61468
+      },
+      "auth_sql": {
+        "url": "http://127.0.0.1:18081/api/notes",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 116507,
+        "ok": 116507,
+        "errors": 0,
+        "rps": 46584,
+        "p50_ms": 0.662,
+        "p95_ms": 1.039,
+        "p99_ms": 1.407,
+        "bytes_read": 87962785,
+        "status_counts": {
+          "200": 116507
+        },
+        "sample_body": "status=200,bytes=755",
+        "rss_kb": 65160
+      },
+      "outbound_http": {
+        "url": "http://127.0.0.1:18081/proxy",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 135841,
+        "ok": 135841,
+        "errors": 0,
+        "rps": 54318,
+        "p50_ms": 0.533,
+        "p95_ms": 1.003,
+        "p99_ms": 1.368,
+        "bytes_read": 5705322,
+        "status_counts": {
+          "200": 135841
+        },
+        "sample_body": "status=200,bytes=42",
+        "rss_kb": 78444
+      },
+      "streaming_sse": {
+        "url": "http://127.0.0.1:18081/events",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 183067,
+        "ok": 183067,
+        "errors": 0,
+        "rps": 73205.6,
+        "p50_ms": 0.416,
+        "p95_ms": 0.744,
+        "p99_ms": 0.914,
+        "bytes_read": 7322680,
+        "status_counts": {
+          "200": 183067
+        },
+        "sample_body": "status=200,bytes=40",
+        "rss_kb": 76564
+      },
+      "ssr": {
+        "url": "http://127.0.0.1:18081/ssr",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 98925,
+        "ok": 98925,
+        "errors": 0,
+        "rps": 39551.3,
+        "p50_ms": 0.784,
+        "p95_ms": 1.108,
+        "p99_ms": 1.673,
+        "bytes_read": 100804575,
+        "status_counts": {
+          "200": 98925
+        },
+        "sample_body": "status=200,bytes=1019",
+        "rss_kb": 79400
+      }
+    },
+    "atreugo": {
+      "plaintext": {
+        "url": "http://127.0.0.1:18082/plaintext",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 233632,
+        "ok": 233632,
+        "errors": 0,
+        "rps": 93415.2,
+        "p50_ms": 0.326,
+        "p95_ms": 0.651,
+        "p99_ms": 0.782,
+        "bytes_read": 3037216,
+        "status_counts": {
+          "200": 233632
+        },
+        "sample_body": "status=200,bytes=13",
+        "rss_kb": 14016
+      },
+      "json_valid": {
+        "url": "http://127.0.0.1:18082/api/validate",
+        "method": "POST",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 165824,
+        "ok": 165824,
+        "errors": 0,
+        "rps": 66302.8,
+        "p50_ms": 0.467,
+        "p95_ms": 0.909,
+        "p99_ms": 1.022,
+        "bytes_read": 6798784,
+        "status_counts": {
+          "200": 165824
+        },
+        "sample_body": "status=200,bytes=41",
+        "rss_kb": 18672
+      },
+      "json_422": {
+        "url": "http://127.0.0.1:18082/api/validate",
+        "method": "POST",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 163526,
+        "ok": 163526,
+        "errors": 0,
+        "rps": 65384.7,
+        "p50_ms": 0.471,
+        "p95_ms": 0.929,
+        "p99_ms": 1.046,
+        "bytes_read": 4905780,
+        "status_counts": {
+          "422": 163526
+        },
+        "sample_body": "status=422,bytes=30",
+        "rss_kb": 18712
+      },
+      "auth_sql": {
+        "url": "http://127.0.0.1:18082/api/notes",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.502,
+        "requests": 50662,
+        "ok": 50662,
+        "errors": 0,
+        "rps": 20248.7,
+        "p50_ms": 1.561,
+        "p95_ms": 2.968,
+        "p99_ms": 3.31,
+        "bytes_read": 38300472,
+        "status_counts": {
+          "200": 50662
+        },
+        "sample_body": "status=200,bytes=756",
+        "rss_kb": 20816
+      },
+      "outbound_http": {
+        "url": "http://127.0.0.1:18082/proxy",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 66326,
+        "ok": 66326,
+        "errors": 0,
+        "rps": 26518.5,
+        "p50_ms": 1.126,
+        "p95_ms": 2.078,
+        "p99_ms": 2.439,
+        "bytes_read": 2785692,
+        "status_counts": {
+          "200": 66326
+        },
+        "sample_body": "status=200,bytes=42",
+        "rss_kb": 21168
+      },
+      "streaming_sse": {
+        "url": "http://127.0.0.1:18082/events",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 224656,
+        "ok": 224656,
+        "errors": 0,
+        "rps": 89829.2,
+        "p50_ms": 0.339,
+        "p95_ms": 0.679,
+        "p99_ms": 0.807,
+        "bytes_read": 8986240,
+        "status_counts": {
+          "200": 224656
+        },
+        "sample_body": "status=200,bytes=40",
+        "rss_kb": 21172
+      },
+      "ssr": {
+        "url": "http://127.0.0.1:18082/ssr",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.502,
+        "requests": 36445,
+        "ok": 36445,
+        "errors": 0,
+        "rps": 14565.3,
+        "p50_ms": 2.192,
+        "p95_ms": 4.05,
+        "p99_ms": 4.493,
+        "bytes_read": 37173900,
+        "status_counts": {
+          "200": 36445
+        },
+        "sample_body": "status=200,bytes=1020",
+        "rss_kb": 21256
+      }
+    },
+    "ntex": {
+      "plaintext": {
+        "url": "http://127.0.0.1:18083/plaintext",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 302337,
+        "ok": 302337,
+        "errors": 0,
+        "rps": 120883.4,
+        "p50_ms": 0.251,
+        "p95_ms": 0.399,
+        "p99_ms": 0.623,
+        "bytes_read": 3930381,
+        "status_counts": {
+          "200": 302337
+        },
+        "sample_body": "status=200,bytes=13",
+        "rss_kb": 9316
+      },
+      "json_valid": {
+        "url": "http://127.0.0.1:18083/api/validate",
+        "method": "POST",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 245409,
+        "ok": 245409,
+        "errors": 0,
+        "rps": 98126.2,
+        "p50_ms": 0.311,
+        "p95_ms": 0.475,
+        "p99_ms": 0.663,
+        "bytes_read": 9816360,
+        "status_counts": {
+          "200": 245409
+        },
+        "sample_body": "status=200,bytes=40",
+        "rss_kb": 9652
+      },
+      "json_422": {
+        "url": "http://127.0.0.1:18083/api/validate",
+        "method": "POST",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 245789,
+        "ok": 245789,
+        "errors": 0,
+        "rps": 98276.3,
+        "p50_ms": 0.31,
+        "p95_ms": 0.474,
+        "p99_ms": 0.653,
+        "bytes_read": 7127881,
+        "status_counts": {
+          "422": 245789
+        },
+        "sample_body": "status=422,bytes=29",
+        "rss_kb": 9656
+      },
+      "auth_sql": {
+        "url": "http://127.0.0.1:18083/api/notes",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 170026,
+        "ok": 170026,
+        "errors": 0,
+        "rps": 67985.8,
+        "p50_ms": 0.465,
+        "p95_ms": 0.577,
+        "p99_ms": 0.78,
+        "bytes_read": 128369630,
+        "status_counts": {
+          "200": 170026
+        },
+        "sample_body": "status=200,bytes=755",
+        "rss_kb": 9660
+      },
+      "outbound_http": {
+        "url": "http://127.0.0.1:18083/proxy",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 92534,
+        "ok": 92534,
+        "errors": 0,
+        "rps": 37004.2,
+        "p50_ms": 0.876,
+        "p95_ms": 0.964,
+        "p99_ms": 1.045,
+        "bytes_read": 3886428,
+        "status_counts": {
+          "200": 92534
+        },
+        "sample_body": "status=200,bytes=42",
+        "rss_kb": 10932
+      },
+      "streaming_sse": {
+        "url": "http://127.0.0.1:18083/events",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 289334,
+        "ok": 289334,
+        "errors": 0,
+        "rps": 115681.5,
+        "p50_ms": 0.265,
+        "p95_ms": 0.412,
+        "p99_ms": 0.627,
+        "bytes_read": 11573360,
+        "status_counts": {
+          "200": 289334
+        },
+        "sample_body": "status=200,bytes=40",
+        "rss_kb": 10932
+      },
+      "ssr": {
+        "url": "http://127.0.0.1:18083/ssr",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.501,
+        "requests": 167952,
+        "ok": 167952,
+        "errors": 0,
+        "rps": 67159.7,
+        "p50_ms": 0.47,
+        "p95_ms": 0.572,
+        "p99_ms": 0.773,
+        "bytes_read": 170807184,
+        "status_counts": {
+          "200": 167952
+        },
+        "sample_body": "status=200,bytes=1017",
+        "rss_kb": 10932
+      }
+    }
+  },
+  "scaling_1_2_4": {
+    "edvin": {
+      "1": {
+        "plaintext_rps": 137105.5,
+        "auth_sql_rps": 1863.2,
+        "rss_kb": 62188
+      },
+      "2": {
+        "plaintext_rps": 197508.6,
+        "auth_sql_rps": 4185.7,
+        "rss_kb": 46648
+      },
+      "4": {
+        "plaintext_rps": 198064,
+        "auth_sql_rps": 6345.8,
+        "rss_kb": 55332
+      }
+    },
+    "elysia": {
+      "1": {
+        "plaintext_rps": 80594.8,
+        "auth_sql_rps": 46584,
+        "rss_kb": 65160
+      },
+      "2": {
+        "plaintext_rps": 81262.4,
+        "auth_sql_rps": 47267.6,
+        "rss_kb": 66588
+      },
+      "4": {
+        "plaintext_rps": 80566.2,
+        "auth_sql_rps": 47640.4,
+        "rss_kb": 66420
+      }
+    },
+    "atreugo": {
+      "1": {
+        "plaintext_rps": 93415.2,
+        "auth_sql_rps": 20248.7,
+        "rss_kb": 20816
+      },
+      "2": {
+        "plaintext_rps": 165938.3,
+        "auth_sql_rps": 29527.4,
+        "rss_kb": 29396
+      },
+      "4": {
+        "plaintext_rps": 190466.8,
+        "auth_sql_rps": 44442.8,
+        "rss_kb": 29332
+      }
+    },
+    "ntex": {
+      "1": {
+        "plaintext_rps": 120883.4,
+        "auth_sql_rps": 67985.8,
+        "rss_kb": 9660
+      },
+      "2": {
+        "plaintext_rps": 192006.8,
+        "auth_sql_rps": 100917.7,
+        "rss_kb": 9024
+      },
+      "4": {
+        "plaintext_rps": 196807.7,
+        "auth_sql_rps": 103529.1,
+        "rss_kb": 9496
+      }
+    }
+  },
+  "remote_lan_w1": {
+    "edvin": {
+      "plaintext": {
+        "url": "http://192.168.1.71:18080/plaintext",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.503,
+        "requests": 59976,
+        "ok": 59976,
+        "errors": 0,
+        "rps": 23957.4,
+        "p50_ms": 0.875,
+        "p95_ms": 3.056,
+        "p99_ms": 4.794,
+        "bytes_read": 779688,
+        "status_counts": {
+          "200": 59976
+        },
+        "sample_body": "status=200,bytes=13"
+      },
+      "auth_sql": {
+        "url": "http://192.168.1.71:18080/api/notes",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.509,
+        "requests": 3423,
+        "ok": 3423,
+        "errors": 0,
+        "rps": 1364.3,
+        "p50_ms": 23.335,
+        "p95_ms": 24.813,
+        "p99_ms": 26.585,
+        "bytes_read": 2584365,
+        "status_counts": {
+          "200": 3423
+        },
+        "sample_body": "status=200,bytes=755"
+      }
+    },
+    "elysia": {
+      "plaintext": {
+        "url": "http://192.168.1.71:18081/plaintext",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.502,
+        "requests": 60461,
+        "ok": 60461,
+        "errors": 0,
+        "rps": 24168.7,
+        "p50_ms": 0.858,
+        "p95_ms": 3.018,
+        "p99_ms": 4.868,
+        "bytes_read": 785993,
+        "status_counts": {
+          "200": 60461
+        },
+        "sample_body": "status=200,bytes=13"
+      },
+      "auth_sql": {
+        "url": "http://192.168.1.71:18081/api/notes",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.502,
+        "requests": 53549,
+        "ok": 53549,
+        "errors": 0,
+        "rps": 21405.7,
+        "p50_ms": 0.959,
+        "p95_ms": 3.628,
+        "p99_ms": 5.919,
+        "bytes_read": 40429495,
+        "status_counts": {
+          "200": 53549
+        },
+        "sample_body": "status=200,bytes=755"
+      }
+    },
+    "atreugo": {
+      "plaintext": {
+        "url": "http://192.168.1.71:18082/plaintext",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.502,
+        "requests": 50957,
+        "ok": 50957,
+        "errors": 0,
+        "rps": 20363.9,
+        "p50_ms": 0.933,
+        "p95_ms": 4.011,
+        "p99_ms": 6.844,
+        "bytes_read": 662441,
+        "status_counts": {
+          "200": 50957
+        },
+        "sample_body": "status=200,bytes=13"
+      },
+      "auth_sql": {
+        "url": "http://192.168.1.71:18082/api/notes",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.502,
+        "requests": 52438,
+        "ok": 52438,
+        "errors": 0,
+        "rps": 20957.2,
+        "p50_ms": 1.153,
+        "p95_ms": 3.407,
+        "p99_ms": 5.209,
+        "bytes_read": 39643128,
+        "status_counts": {
+          "200": 52438
+        },
+        "sample_body": "status=200,bytes=756"
+      }
+    },
+    "ntex": {
+      "plaintext": {
+        "url": "http://192.168.1.71:18083/plaintext",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.502,
+        "requests": 45332,
+        "ok": 45332,
+        "errors": 0,
+        "rps": 18119.1,
+        "p50_ms": 0.991,
+        "p95_ms": 4.932,
+        "p99_ms": 8.461,
+        "bytes_read": 589316,
+        "status_counts": {
+          "200": 45332
+        },
+        "sample_body": "status=200,bytes=13"
+      },
+      "auth_sql": {
+        "url": "http://192.168.1.71:18083/api/notes",
+        "method": "GET",
+        "concurrency": 32,
+        "duration_s": 2.502,
+        "requests": 39997,
+        "ok": 39997,
+        "errors": 0,
+        "rps": 15988.8,
+        "p50_ms": 1.127,
+        "p95_ms": 5.192,
+        "p99_ms": 8.192,
+        "bytes_read": 30197735,
+        "status_counts": {
+          "200": 39997
+        },
+        "sample_body": "status=200,bytes=755"
+      }
+    }
+  },
+  "resilience_w1": {
+    "edvin": {
+      "slow_client": {
+        "disconnected": true,
+        "elapsed_ms": 3004.76,
+        "health_ms": 0.27,
+        "health_status": 200
+      },
+      "stalled_upstream": {
+        "status_counts": {
+          "200": 16
+        },
+        "p50_ms": 602.877,
+        "rss_kb": 89228
+      }
+    },
+    "elysia": {
+      "slow_client": {
+        "disconnected": false,
+        "elapsed_ms": 6501.82,
+        "health_ms": 0.32,
+        "health_status": 200
+      },
+      "stalled_upstream": {
+        "status_counts": {
+          "504": 64
+        },
+        "p50_ms": 151.055,
+        "rss_kb": 53848
+      }
+    },
+    "atreugo": {
+      "slow_client": {
+        "disconnected": false,
+        "elapsed_ms": 3000.6,
+        "health_ms": 0.27,
+        "health_status": 200
+      },
+      "stalled_upstream": {
+        "status_counts": {
+          "504": 64
+        },
+        "p50_ms": 151.173,
+        "rss_kb": 21444
+      }
+    },
+    "ntex": {
+      "slow_client": {
+        "disconnected": false,
+        "elapsed_ms": 1293.18,
+        "health_ms": 0.26,
+        "health_status": 200
+      },
+      "stalled_upstream": {
+        "status_counts": {
+          "504": 64
+        },
+        "p50_ms": 152.016,
+        "rss_kb": 10916
+      }
+    }
+  },
+  "unsupported_or_deferred": {
+    "zzz": "tardy-org/zzz targets Zig 0.14/0.15 std.Io APIs and does not compile under sholl's Zig 0.17.0 without upstream port; deferred until zzz supports Zig 0.17 or a pinned Zig 0.14 toolchain is added.",
+    "lithium": "C++ Lithium requires Boost/libmicrohttpd/epoll headers not packaged in sholl's default Nix profile and lacks built-in SSE/SSR; documented as unsupported in this profile."
+  }
+}

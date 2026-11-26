@@ -1,0 +1,29 @@
+name = edvin_bench_server
+version = 0.1.0
+edva = 1.6.3
+
+dependencies =
+  edvin =
+    path = ../../../..
+  vid =
+    path = ../../../../../vid
+  db =
+    path = ../../../../../db
+
+targets =
+  server =
+    src = src
+    out = edvin_bench
+    opt = -O2
+    cflags =
+      = -L.native-sqlite
+
+generate =
+  sqlite =
+    src = tools/link-sqlite.sh
+    out = .native-sqlite/libsqlite3.a
+    cmd = sh $src $out
+  board_tpl =
+    src = views/board.vid
+    out = src/board_tpl.dva
+    cmd = @vid $src $out

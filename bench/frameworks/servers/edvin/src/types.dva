@@ -1,0 +1,7 @@
+#public
+
+#type Draft (title: String, body: String)
+#type ValidOk (ok: <>, title: String, len: Int)
+#type Note (id: Int, title: String, body: String)
+#type Notes Note{}
+#type Board (notes: Notes, count: Int)

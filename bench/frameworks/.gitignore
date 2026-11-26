@@ -1,0 +1,10 @@
+loadgen/loadgen
+servers/edvin/.edva/
+servers/edvin/.native-sqlite/
+servers/edvin/edvin_bench
+servers/edvin/edvin_bench.ll
+servers/edvin/src/board_tpl.dva
+servers/elysia/node_modules/
+servers/elysia/bun.lock
+servers/atreugo/atreugo_bench
+servers/ntex/target/

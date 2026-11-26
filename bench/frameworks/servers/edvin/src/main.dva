@@ -1,0 +1,167 @@
+#use cli
+#use crypto
+#use io
+#use json
+#use str
+#use sys
+#use @db/sqlite
+#use db_types = @db/types
+#use @edvin
+#use @edvin/config
+#use @edvin/contract
+#use @edvin/handler
+#use @edvin/http
+#use ./board_tpl
+#use ./types
+
+BENCH_USER = "bench"
+BENCH_PASS = "bench-secret-pass"
+
+seed_db: sqlite::SqliteConfig => < <> | db_types::DbError >
+seed_db = cfg =>
+   conn = sqlite::sqlite_open_with(cfg)--!
+   _c = sqlite::sqlite_exec_simple(conn, """
+      CREATE TABLE IF NOT EXISTS notes (
+         id INTEGER PRIMARY KEY AUTOINCREMENT,
+         title TEXT NOT NULL,
+         body TEXT NOT NULL
+      );
+      """)--!
+   res = sqlite::sqlite_query(conn, "SELECT COUNT(*) AS n FROM notes")--!
+   cnt = ?res.rows > 0
+      | (db_types::row_int(res.rows(0) |_| #zero db_types::Row, "n") |_| 0)
+      | 0
+   cnt == 0
+      |
+         10 @ i =>
+            n = i + 1
+            _ins = sqlite::sqlite_exec_simple(conn,
+               "INSERT INTO notes (title, body) VALUES ('Note ${n}', 'Benchmark field observation number ${n}.')")
+   sqlite::sqlite_close(conn)
+   <+ <+> ->
+
+read_board: sqlite::SqliteConfig => < types::Board | db_types::DbError >
+read_board = cfg =>
+   conn = sqlite::sqlite_open_with(cfg)--!
+   res = sqlite::sqlite_query(conn, "SELECT id, title, body FROM notes ORDER BY id ASC LIMIT 10")
+   out = res
+      | q =>
+         db_types::decode_rows(types::Note, q.rows)
+            | rows => <+ types::Board(rows, ?rows) ->
+            | err => <- err +>
+      | err => <- err +>
+   sqlite::sqlite_close(conn)
+   out
+
+check_auth: handler::OwnedRequest => <>
+check_auth = req =>
+   handler::owned_basic_auth(req)
+      | creds => crypto::ct_eq(creds.0, BENCH_USER) && crypto::ct_eq(creds.1, BENCH_PASS)
+      | <->
+
+unauthorized: () => http::Response
+unauthorized = !=>
+   res = http::ok_json(contract::encode_contract_error(contract::err_unauthorized("Unauthorized")))
+   http::with_header(res(status = 401), "WWW-Authenticate", "Basic realm=\"bench\"")
+
+validate_handler: handler::RequestContext => < http::Response | http::HttpError >
+validate_handler = ctx =>
+   decoded = json::decode(types::Draft, ctx.body)
+   decoded
+      | raw =>
+         t = str::trim(raw.title)
+         b = str::trim(raw.body)
+         (?t < 3 || ?t > 80 || ?b == 0 || ?b > 1000)
+            |
+               issues = contract::ValidationIssues()
+               (?t < 3 || ?t > 80) | issues += contract::issue("body", "title", "length", "title 3..80")
+               (?b == 0 || ?b > 1000) | issues += contract::issue("body", "body", "length", "body 1..1000")
+               res = http::ok_json(contract::encode_contract_error(contract::err_validation(issues)))
+               <+ res(status = 422) ->
+            |
+               <+ edvin::ok_json_val(types::ValidOk(<+>, t, ?b)) ->
+      |
+         res = http::ok_json(contract::encode_contract_error(contract::err_bad_request("invalid json")))
+         <+ res(status = 400) ->
+
+notes_blocking: sqlite::SqliteConfig => handler::BlockingHandler
+notes_blocking = db_cfg => req =>
+   !check_auth(req) | --| unauthorized!
+   read_board(db_cfg)
+      | board => edvin::ok_json_val(board)
+      | err => http::response_error(503, "db error: ${err.code}")
+
+ssr_blocking: sqlite::SqliteConfig => handler::BlockingHandler
+ssr_blocking = db_cfg => _req =>
+   read_board(db_cfg)
+      | board => edvin::ok_html(board_tpl::render(board))
+      | err => http::response_error(503, "db error: ${err.code}")
+
+proxy_next: handler::OutboundOutcome => handler::TaskStep
+proxy_next = outc =>
+   outc
+      [Response r]
+         body = r.body [Bytes b] b | ""
+         handler::task_done(http::response_bytes(200, "application/json", body))
+      [Timeout]
+         handler::task_done(http::response_error(504, "upstream timeout"))
+      |
+         handler::task_done(http::response_error(502, "upstream error"))
+
+health_h: handler::RequestContext => < http::Response | http::HttpError >
+health_h = _ctx => <+ http::response_bytes(200, "text/plain", "ok") ->
+
+plaintext_h: handler::RequestContext => < http::Response | http::HttpError >
+plaintext_h = _ctx => <+ http::response_bytes(200, "text/plain", "Hello, World!") ->
+
+events_h: handler::RequestContext => < http::Response | http::HttpError >
+events_h = _ctx => <+ edvin::ok_sse("retry: 1250\nid: 1\nevent: board\ndata: 1\n\n") ->
+
+proxy_task: Int, String, Int => handler::TaskHandler
+proxy_task = upstream_port, path, timeout_ms => _ctx =>
+   req = handler::outbound_get("127.0.0.1", upstream_port, path)
+      $> handler::with_outbound_timeout(timeout_ms)
+   handler::task_await_http(req, proxy_next)
+
+run: () => Int
+run = !=>
+   opts = cli::Opts(
+      cli::opt("H:host", "0.0.0.0", "Bind host"),
+      cli::opt("p:port", 18080, "Listen port"),
+      cli::opt("w:workers", 1, "Worker processes"),
+      cli::opt("d:db", "/tmp/edvin_bench.sqlite3", "SQLite DB path"),
+      cli::opt("u:upstream-port", 18099, "Local stub upstream port")
+   )
+   p = cli::parse(opts, "Edvin DVA-92 multi-workload benchmark server", "0.1.0")
+   host = cli::str(p, "host")
+   port = cli::int(p, "port")
+   workers = cli::int(p, "workers")
+   db_path = cli::str(p, "db")
+   up_port = cli::int(p, "upstream-port")
+
+   db_cfg = sqlite::sqlite_default_config(db_path)(busy_timeout_ms = 500)
+   seed_db(db_cfg)
+      !| err =>
+         io::err("SQLite seed failed: ${err.message}")
+         --| 1
+
+   limits = config::default_limits!
+   a = edvin::app(host, port)
+      $> edvin::with_limits(limits(
+         max_connections = 512,
+         max_blocking_jobs = 16,
+         blocking_handler_deadline = 3,
+         time_to_complete_headers = 3,
+         keep_alive_idle_timeout = 15
+      ))
+      $> edvin::get("/health", health_h)
+      $> edvin::get("/plaintext", plaintext_h)
+      $> edvin::post("/api/validate", validate_handler)
+      $> edvin::get_blocking("/api/notes", notes_blocking(db_cfg))
+      $> edvin::get_blocking("/ssr", ssr_blocking(db_cfg))
+      $> edvin::get_task("/proxy", proxy_task(up_port, "/fast", 2000))
+      $> edvin::get_task("/proxy-slow", proxy_task(up_port, "/slow?ms=600", 150))
+      $> edvin::get("/events", events_h)
+   edvin::serve(a, workers)
+
+sys::exit(run!)

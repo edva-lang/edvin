@@ -1,0 +1,21 @@
+#use str
+#use(import) @vid
+#use ./types
+
+#param board: types::Board
+
+#doctype html
+html(lang="en")
+   head
+      meta(charset="utf-8")
+      title Edvin Bench SSR
+   body
+      main
+         h1 Edvin Fieldnotes Bench
+         count_text = "${str::from_int(board.count)} notes"
+         p#count= count_text
+         ul#notes
+            board.notes @ item =>
+               li.note
+                  h3= item.title
+                  p= item.body
