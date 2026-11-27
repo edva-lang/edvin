@@ -1,0 +1,184 @@
+// tests/test_h2.dva - RFC 9113 HTTP/2 & RFC 7541 HPACK conformance tests +
+// live h2c end-to-end verification over io_uring and epoll (DVA-93).
+
+#use test
+#use str
+#use os
+#use libc
+#use ../src/h2
+#use ../src/ring_buf
+#use ../src/http
+#use ../src/handler
+#use ../src/edvin
+#use ../src/server
+
+// Helper to build a raw HTTP/2 frame into a Builder
+append_frame: Builder, Int, Int, Int, String => ()
+append_frame = b, ftype, flags, sid, payload =>
+   h2::write_frame_header(b, ?payload, ftype, flags, sid)
+   ?payload > 0 | b += payload
+
+// 1. Preface + SETTINGS + PING conformance
+test_preface_and_control: () => ()
+test_preface_and_control = !=>
+   h2c = h2::h2_conn_new(4, 65536)
+   rb = ring_buf::new(4096)
+   out = {1024}
+
+   // Feed valid client preface + empty client SETTINGS + 8-byte PING
+   wire = {512}
+   wire += h2::CLIENT_PREFACE
+   append_frame(wire, h2::FRAME_SETTINGS, 0, 0, "")
+   append_frame(wire, h2::FRAME_PING, 0, 0, "12345678")
+   ring_buf::write_str(rb, +wire)
+
+   res = h2::h2_step(h2c, rb, out)
+   is_need = res [NeedMore]
+   test::check(is_need, "control frames leave connection awaiting requests")
+   out_s = +out
+   // Expected output: server SETTINGS (9+18=27) + SETTINGS ACK (9) + PING ACK (9+8=17) = 53 bytes
+   test::check(?out_s == 53, "server emitted initial SETTINGS + SETTINGS ACK + PING ACK (len=${str::from_int(?out_s)})")
+   test::check((out_s(3) .&. 0xff) == h2::FRAME_SETTINGS, "first frame is SETTINGS")
+   test::check((out_s(27 + 3) .&. 0xff) == h2::FRAME_SETTINGS && (out_s(27 + 4) .&. 0xff) == h2::FLAG_ACK, "second frame is SETTINGS ACK")
+   test::check((out_s(36 + 3) .&. 0xff) == h2::FRAME_PING && (out_s(36 + 4) .&. 0xff) == h2::FLAG_ACK, "third frame is PING ACK")
+   test::check(out_s(45..53) == "12345678", "PING ACK echoed exact 8-byte payload")
+
+// 2. Invalid preface triggers GOAWAY(PROTOCOL_ERROR)
+test_invalid_preface: () => ()
+test_invalid_preface = !=>
+   h2c = h2::h2_conn_new(4, 65536)
+   rb = ring_buf::new(1024)
+   out = {256}
+   ring_buf::write_str(rb, "GET / HTTP/1.1\r\nHost: x\r\n")
+   res = h2::h2_step(h2c, rb, out)
+   is_closed = res [Closed]
+   test::check(is_closed, "invalid preface closes connection")
+   out_s = +out
+   test::check(?out_s == 17 && (out_s(3) .&. 0xff) == h2::FRAME_GOAWAY, "invalid preface emits GOAWAY")
+
+// 3. HPACK static + dynamic + Huffman + bounded MAX_CONCURRENT_STREAMS
+test_hpack_and_max_streams: () => ()
+test_hpack_and_max_streams = !=>
+   h2c = h2::h2_conn_new(1, 65536) // limit to 1 concurrent stream
+   rb = ring_buf::new(4096)
+   out = {1024}
+
+   // Build HPACK header block: :method GET (0x82), :path / (0x84), :scheme http (0x86),
+   // plus incremental-indexed custom header x-test: ok
+   hb = {128}
+   hb += str::from_byte(0x82)
+   hb += str::from_byte(0x84)
+   hb += str::from_byte(0x86)
+   hb += str::from_byte(0x40)
+   h2::hpack_encode_str(hb, "x-test")
+   h2::hpack_encode_str(hb, "ok")
+   hb_s = +hb
+
+   wire = {512}
+   wire += h2::CLIENT_PREFACE
+   // Stream 1: HEADERS without END_STREAM (stays active)
+   append_frame(wire, h2::FRAME_HEADERS, h2::FLAG_END_HEADERS, 1, hb_s)
+   // Stream 3: HEADERS while stream 1 is still active -> exceeds max_concurrent_streams=1!
+   append_frame(wire, h2::FRAME_HEADERS, h2::FLAG_END_HEADERS .|. h2::FLAG_END_STREAM, 3, hb_s)
+   ring_buf::write_str(rb, +wire)
+
+   res = h2::h2_step(h2c, rb, out)
+   is_need = res [NeedMore]
+   test::check(is_need, "stream 1 awaiting DATA while stream 3 refused")
+   test::check(h2c.active_streams == 1, "active_streams bounded at 1")
+   out_s = +out
+   // After 27-byte initial SETTINGS, expect 13-byte RST_STREAM(stream=3, REFUSED_STREAM=7)
+   test::check(?out_s == 40, "emitted SETTINGS + RST_STREAM (len=${str::from_int(?out_s)})")
+   test::check((out_s(27 + 3) .&. 0xff) == h2::FRAME_RST_STREAM, "frame is RST_STREAM")
+   test::check((out_s(27 + 8) .&. 0xff) == 3, "RST_STREAM targets stream 3")
+   test::check((out_s(27 + 12) .&. 0xff) == h2::ERR_REFUSED_STREAM, "RST_STREAM code is REFUSED_STREAM")
+
+   // Now send DATA(END_STREAM) on stream 1 and verify RequestReady + WINDOW_UPDATE
+   out2 = {256}
+   dwire = {128}
+   append_frame(dwire, h2::FRAME_DATA, h2::FLAG_END_STREAM, 1, "hello-h2")
+   ring_buf::write_str(rb, +dwire)
+   res2 = h2::h2_step(h2c, rb, out2)
+   got_req' = <->
+   res2
+      [RequestReady req]
+         got_req' = req.stream_id == 1 && req.method == "GET" && req.path == "/" && req.body == "hello-h2"
+      | _u = 0
+   test::check(got_req', "stream 1 DATA completed RequestReady with body 'hello-h2'")
+   out2_s = +out2
+   test::check(?out2_s == 13 && (out2_s(3) .&. 0xff) == h2::FRAME_WINDOW_UPDATE, "DATA emitted connection WINDOW_UPDATE")
+
+// 4. Flow-control WINDOW_UPDATE overflow triggers GOAWAY(FLOW_CONTROL_ERROR)
+test_flow_control_overflow: () => ()
+test_flow_control_overflow = !=>
+   h2c = h2::h2_conn_new(10, 65536)
+   rb = ring_buf::new(1024)
+   out = {256}
+   wire = {128}
+   wire += h2::CLIENT_PREFACE
+   // WINDOW_UPDATE with increment 0x7fffffff overflows 65535 + 0x7fffffff > 0x7fffffff
+   h2::write_window_update(wire, 0, 0x7fffffff)
+   ring_buf::write_str(rb, +wire)
+   res = h2::h2_step(h2c, rb, out)
+   is_closed = res [Closed]
+   test::check(is_closed, "WINDOW_UPDATE overflow closes connection with GOAWAY")
+   out_s = +out
+   // 27-byte SETTINGS + 17-byte GOAWAY(FLOW_CONTROL_ERROR=3)
+   test::check(?out_s == 44 && (out_s(27 + 3) .&. 0xff) == h2::FRAME_GOAWAY, "emitted GOAWAY on flow overflow")
+   test::check((out_s(27 + 16) .&. 0xff) == h2::ERR_FLOW_CONTROL_ERROR, "GOAWAY code is FLOW_CONTROL_ERROR")
+
+// 5. Live h2c end-to-end test via curl --http2-prior-knowledge over io_uring and epoll
+h2_echo_h: handler::RequestContext => < http::Response | http::HttpError >
+h2_echo_h = ctx =>
+   <+ http::response_bytes(200, "text/plain", "h2:${ctx.head.path}:${ctx.body}") ->
+
+test_live_h2c: String, Int => ()
+test_live_h2c = mode, port =>
+   a = edvin::app("127.0.0.1", port)
+      $> edvin::with_io_backend(mode)
+      $> edvin::get("/hello", h2_echo_h)
+      $> edvin::post("/echo", h2_echo_h)
+   srv = edvin::to_server(a, 1)
+      | s => s
+      |
+         test::check(<->, "server_new failed")
+         --|
+
+   out_file = "/tmp/edvin_h2_out_${mode}.txt"
+   pid = os::fork!
+   pid == 0
+      |
+         url = "http://127.0.0.1:${str::from_int(port)}/hello"
+         _r = os::exec("curl -s --http2-prior-knowledge '${url}' > '${out_file}'")
+         os::exit_now(0)
+   300 @ _i =>
+      server::server_step(srv, 0)
+      os::try_wait_pid(pid) | _st => -->
+      libc::poll_sleep(5)
+   got = os::exec("cat '${out_file}'") | r => r.output | ""
+   test::check(got == "h2:/hello:", "live h2c GET /hello over ${mode} (got='${got}')")
+
+   out_file2 = "/tmp/edvin_h2_post_${mode}.txt"
+   pid2 = os::fork!
+   pid2 == 0
+      |
+         url2 = "http://127.0.0.1:${str::from_int(port)}/echo"
+         _r = os::exec("curl -s --http2-prior-knowledge -X POST -d 'ping123' '${url2}' > '${out_file2}'")
+         os::exit_now(0)
+   300 @ _i =>
+      server::server_step(srv, 0)
+      os::try_wait_pid(pid2) | _st => -->
+      libc::poll_sleep(5)
+   got2 = os::exec("cat '${out_file2}'") | r => r.output | ""
+   test::check(got2 == "h2:/echo:ping123", "live h2c POST /echo over ${mode} (got='${got2}')")
+
+   10 @ _i => server::server_step(srv, 0)
+   server::server_close(srv)
+
+test_preface_and_control!
+test_invalid_preface!
+test_hpack_and_max_streams!
+test_flow_control_overflow!
+test_live_h2c("uring", 19321)
+test_live_h2c("epoll", 19322)
+test::summary!

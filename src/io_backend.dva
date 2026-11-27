@@ -1,0 +1,441 @@
+// src/io_backend.dva - Portable I/O backend abstraction (Linux io_uring + readiness epoll).
+// Decouples worker scheduling from backend-specific completion/readiness mechanics (DVA-93).
+
+#use libc
+#use mem
+#use uring
+#use ./cabi
+
+#private
+
+#foreign("c")
+   c_accept4 = accept4: (sockfd: Int, addr: < Addr | >, addrlen: < Addr | >, flags: Int) => Int
+   c_send_addr = send: (sockfd: Int, buf: Addr, len: Int, flags: Int) => Int
+   c_pread = pread: (fd: Int, buf: Addr, count: Int, offset: Int) => Int
+
+// Linux epoll constants
+EPOLL_CLOEXEC = 0x80000
+EPOLL_CTL_ADD = 1
+EPOLL_CTL_DEL = 2
+EPOLL_CTL_MOD = 3
+EPOLLIN = 0x001
+EPOLLOUT = 0x004
+EPOLLERR = 0x008
+EPOLLHUP = 0x010
+EPOLLONESHOT = 0x40000000
+
+EEXIST = 17
+EAGAIN = 11
+EINTR = 4
+
+// Internal epoll op kinds
+EP_OP_NONE = 0
+EP_OP_ACCEPT = 1
+EP_OP_RECV = 2
+EP_OP_SEND = 3
+EP_OP_POLL = 4
+
+EP_MAX_EVENTS = 128
+EP_CQ_CAP = 8192
+
+#type(packed) EpollEvent (
+   events: u32,
+   data: u64
+)
+
+#public
+
+#type BackendKind <
+   IoUring,
+   Epoll
+>
+
+// One completion (user_data, res). Matches worker.dva's Cqe layout.
+#type Cqe (ud: Int, res: Int)
+#type Cqes Cqe{}
+
+#type EpollOp: (
+   active: <>,
+   kind: Int,
+   fd: Int,
+   buf: Addr,
+   len: Int,
+   flags: Int,
+   addr_opt: < Addr | >,
+   addrlen_opt: < Addr | >,
+   ud: Int
+)
+#type EpollOps EpollOp{}
+
+#type IoBackend: (
+   kind: BackendKind,
+   ring: uring::Ring,
+   epfd: Int,
+   ep_ops: EpollOps,
+   ep_free_head: Int,
+   ep_cq: Cqes,
+   ep_cq_head: Int,
+   ep_cq_tail: Int,
+   ep_ev_buf: Builder
+)
+
+backend_name: IoBackend => String
+backend_name = b =>
+   b.kind
+      [IoUring] "io_uring"
+      [Epoll] "epoll"
+
+is_uring: IoBackend => <>
+is_uring = b => b.kind [IoUring]
+
+// Returns a pollable file descriptor representing completion readiness for server_wait().
+wait_fd: IoBackend => Int
+wait_fd = b =>
+   b.kind
+      [IoUring] b.ring.fd
+      [Epoll] b.epfd
+
+// Returns an empty/closed placeholder Ring for Epoll mode.
+empty_ring: () => uring::Ring
+empty_ring = !=> uring::Ring(
+   -1, Addr(1), 0, Addr(1), 0, Addr(1), 0,
+   0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+)
+
+// Creates an Epoll readiness backend with pre-allocated op table and completion ring.
+new_epoll: Int => < IoBackend | String >
+new_epoll = max_ops =>
+   epfd = cabi::c_int(libc::epoll_create1(EPOLL_CLOEXEC))
+   epfd < 0 | --| <- "epoll_create1 failed" +>
+   cap = max_ops < 256 | 256 | max_ops
+   ops = EpollOps()
+   cap @ i =>
+      ops += (
+         active = <->,
+         kind = EP_OP_NONE,
+         fd = -1,
+         buf = Addr(1),
+         len = 0,
+         flags = 0,
+         addr_opt = <-->,
+         addrlen_opt = <-->,
+         ud = 0
+      )
+   cq = Cqes()
+   EP_CQ_CAP @ cq += Cqe(0, 0)
+   ev_buf = mem::zero_buf(EP_MAX_EVENTS * 12)
+   <+ (
+      kind = BackendKind(Epoll),
+      ring = empty_ring!,
+      epfd = epfd,
+      ep_ops = ops,
+      ep_free_head = 0,
+      ep_cq = cq,
+      ep_cq_head = 0,
+      ep_cq_tail = 0,
+      ep_ev_buf = ev_buf
+   ) ->
+
+// Creates an IoBackend according to `mode`:
+// - `"uring"`: Linux io_uring only
+// - `"epoll"`: Linux epoll readiness backend
+// - `"auto"` (or empty): tries io_uring first, falls back cleanly to epoll
+new: String, Int, Int => < IoBackend | String >
+new = mode, ring_entries, max_ops =>
+   mode == "epoll" | --| new_epoll(max_ops)
+   ring_res = uring::new(ring_entries)
+   ring_res
+      | ring =>
+         <+ (
+            kind = BackendKind(IoUring),
+            ring = ring,
+            epfd = -1,
+            ep_ops = EpollOps(),
+            ep_free_head = 0,
+            ep_cq = Cqes(),
+            ep_cq_head = 0,
+            ep_cq_tail = 0,
+            ep_ev_buf = {0}
+         ) ->
+      | uerr =>
+         mode == "uring" | --| <- "Failed to create io_uring: " + uerr +>
+         new_epoll(max_ops)
+
+#private
+
+ep_push_cqe: IoBackend, Int, Int => ()
+ep_push_cqe = b, ud, res =>
+   cap = ?b.ep_cq
+   b.ep_cq_tail - b.ep_cq_head !< cap | --|
+   slot = b.ep_cq(b.ep_cq_tail % cap).expect("missing ep_cq")
+   slot.ud = ud
+   slot.res = res
+   b.ep_cq_tail = b.ep_cq_tail + 1
+
+ep_alloc_op: IoBackend => Int
+ep_alloc_op = b =>
+   n = ?b.ep_ops
+   n == 0 | --| -1
+   start = b.ep_free_head % n
+   n @ off =>
+      idx = (start + off) % n
+      op = b.ep_ops(idx).expect("missing ep_ops")
+      !op.active
+         |
+            b.ep_free_head = (idx + 1) % n
+            --| idx
+   -1
+
+ep_arm: IoBackend, Int, Int, Int => <>
+ep_arm = b, fd, events, op_idx =>
+   ev' = EpollEvent(u32(events .|. EPOLLONESHOT), u64(op_idx))
+   rc = cabi::c_int(libc::epoll_ctl(b.epfd, EPOLL_CTL_ADD, fd, &ev'))
+   rc == 0 | --| <+>
+   err = libc::errno!
+   err == EEXIST
+      |
+         rc2 = cabi::c_int(libc::epoll_ctl(b.epfd, EPOLL_CTL_MOD, fd, &ev'))
+         --| rc2 == 0
+   <->
+
+ep_dispatch_ready: IoBackend, Int, Int => ()
+ep_dispatch_ready = b, op_idx, revents =>
+   op_idx ![0..?b.ep_ops] | --|
+   op = b.ep_ops(op_idx).expect("missing ep_ops")
+   !op.active | --|
+   op.kind
+      [EP_OP_ACCEPT]
+         rc = cabi::c_int(c_accept4(op.fd, op.addr_opt, op.addrlen_opt, op.flags))
+         rc < 0
+            |
+               err = libc::errno!
+               (err [EAGAIN, EINTR])
+                  |
+                     ep_arm(b, op.fd, EPOLLIN, op_idx) | --|
+                     op.active = <->
+                     ep_push_cqe(b, op.ud, -err)
+                  |
+                     op.active = <->
+                     ep_push_cqe(b, op.ud, -err)
+            |
+               op.active = <->
+               ep_push_cqe(b, op.ud, rc)
+      [EP_OP_RECV]
+         rc = cabi::c_int(libc::recv(op.fd, op.buf, op.len, op.flags))
+         rc < 0
+            |
+               err = libc::errno!
+               (err [EAGAIN, EINTR])
+                  |
+                     ep_arm(b, op.fd, EPOLLIN, op_idx) | --|
+                     op.active = <->
+                     ep_push_cqe(b, op.ud, -err)
+                  |
+                     op.active = <->
+                     ep_push_cqe(b, op.ud, -err)
+            |
+               op.active = <->
+               ep_push_cqe(b, op.ud, rc)
+      [EP_OP_SEND]
+         rc = cabi::c_int(c_send_addr(op.fd, op.buf, op.len, op.flags))
+         rc < 0
+            |
+               err = libc::errno!
+               (err [EAGAIN, EINTR])
+                  |
+                     ep_arm(b, op.fd, EPOLLOUT, op_idx) | --|
+                     op.active = <->
+                     ep_push_cqe(b, op.ud, -err)
+                  |
+                     op.active = <->
+                     ep_push_cqe(b, op.ud, -err)
+            |
+               op.active = <->
+               ep_push_cqe(b, op.ud, rc)
+      [EP_OP_POLL]
+         op.active = <->
+         ep_push_cqe(b, op.ud, revents)
+      | op.active = <->
+
+ep_poll_once: IoBackend, Int => Int
+ep_poll_once = b, timeout_ms =>
+   ev_raw = &b.ep_ev_buf
+   n = cabi::c_int(libc::epoll_wait(b.epfd, ev_raw, EP_MAX_EVENTS, timeout_ms))
+   n !> 0 | --| n
+   n @ i =>
+      base = ev_raw + i * 12
+      revents = Int(@[base u32])
+      op_idx = Int(@[base + 4 u64])
+      ep_dispatch_ready(b, op_idx, revents)
+   n
+
+#public
+
+sq_space: IoBackend => Int
+sq_space = b =>
+   b.kind
+      [IoUring] uring::sq_space(b.ring)
+      [Epoll] ?b.ep_ops
+
+sq_pending: IoBackend => Int
+sq_pending = b =>
+   b.kind
+      [IoUring] b.ring.sq_entries - uring::sq_space(b.ring)
+      [Epoll] 1
+
+prep_accept: IoBackend, Int, < Addr | >, < Addr | >, Int, Int => <>
+prep_accept = b, lfd, addr_opt, addrlen_opt, flags, ud =>
+   b.kind
+      [IoUring] uring::prep_accept(b.ring, lfd, addr_opt, addrlen_opt, flags, ud)
+      [Epoll]
+         idx = ep_alloc_op(b)
+         idx < 0 | --| <->
+         op = b.ep_ops(idx).expect("missing ep_ops")
+         op.active = <+>
+         op.kind = EP_OP_ACCEPT
+         op.fd = lfd
+         op.flags = flags
+         op.addr_opt = addr_opt
+         op.addrlen_opt = addrlen_opt
+         op.ud = ud
+         ok = ep_arm(b, lfd, EPOLLIN, idx)
+         !ok | op.active = <->
+         ok
+
+prep_recv: IoBackend, Int, Addr, Int, Int, Int => <>
+prep_recv = b, fd, buf, len, flags, ud =>
+   b.kind
+      [IoUring] uring::prep_recv(b.ring, fd, buf, len, flags, ud)
+      [Epoll]
+         idx = ep_alloc_op(b)
+         idx < 0 | --| <->
+         op = b.ep_ops(idx).expect("missing ep_ops")
+         op.active = <+>
+         op.kind = EP_OP_RECV
+         op.fd = fd
+         op.buf = buf
+         op.len = len
+         op.flags = flags
+         op.ud = ud
+         ok = ep_arm(b, fd, EPOLLIN, idx)
+         !ok | op.active = <->
+         ok
+
+prep_send: IoBackend, Int, Addr, Int, Int, Int => <>
+prep_send = b, fd, buf, len, flags, ud =>
+   b.kind
+      [IoUring] uring::prep_send(b.ring, fd, buf, len, flags, ud)
+      [Epoll]
+         // Try immediate non-blocking send first to avoid an extra epoll round-trip
+         // when the kernel socket send buffer already has room.
+         rc = cabi::c_int(c_send_addr(fd, buf, len, flags))
+         rc !< 0
+            |
+               ep_push_cqe(b, ud, rc)
+               --| <+>
+         err = libc::errno!
+         !(err [EAGAIN, EINTR])
+            |
+               ep_push_cqe(b, ud, -err)
+               --| <+>
+         idx = ep_alloc_op(b)
+         idx < 0 | --| <->
+         op = b.ep_ops(idx).expect("missing ep_ops")
+         op.active = <+>
+         op.kind = EP_OP_SEND
+         op.fd = fd
+         op.buf = buf
+         op.len = len
+         op.flags = flags
+         op.ud = ud
+         ok = ep_arm(b, fd, EPOLLOUT, idx)
+         !ok | op.active = <->
+         ok
+
+prep_poll_add: IoBackend, Int, Int, Int => <>
+prep_poll_add = b, fd, poll_mask, ud =>
+   b.kind
+      [IoUring] uring::prep_poll_add(b.ring, fd, poll_mask, ud)
+      [Epoll]
+         idx = ep_alloc_op(b)
+         idx < 0 | --| <->
+         op = b.ep_ops(idx).expect("missing ep_ops")
+         op.active = <+>
+         op.kind = EP_OP_POLL
+         op.fd = fd
+         op.ud = ud
+         ok = ep_arm(b, fd, poll_mask, idx)
+         !ok | op.active = <->
+         ok
+
+prep_read: IoBackend, Int, Int, Addr, Int, Int => <>
+prep_read = b, fd, offset, buf, len, ud =>
+   b.kind
+      [IoUring] uring::prep_sqe_flags(b.ring, uring::OP_READ, fd, offset, ptr(buf), len, 0, ud)
+      [Epoll]
+         // Regular files are always ready on Linux and cannot be added to epoll;
+         // perform pread(2) directly and enqueue its completion.
+         rc = cabi::c_int(c_pread(fd, buf, len, offset))
+         res = rc < 0 | -libc::errno! | rc
+         ep_push_cqe(b, ud, res)
+         <+>
+
+// Zero-allocation completion pop into `dst`.
+pop_cqe_into: IoBackend, Cqe => <>
+pop_cqe_into = b, dst =>
+   b.kind
+      [IoUring]
+         ring = b.ring
+         head = @[ring.cq_ptr + ring.cq_head_off u32]
+         tail = @[ring.cq_ptr + ring.cq_tail_off u32]
+         head == tail | --| <->
+         mask = @[ring.cq_ptr + ring.cq_mask_off u32]
+         idx = Int(head .&. mask)
+         cqe_ptr = ring.cq_ptr + ring.cq_cqes_off + idx * 16
+         dst.ud = Int(@[cqe_ptr i64])
+         dst.res = Int(@[cqe_ptr + 8 i32])
+         @[ring.cq_ptr + ring.cq_head_off] = head + 1u32
+         <+>
+      [Epoll]
+         b.ep_cq_head == b.ep_cq_tail | --| <->
+         cap = ?b.ep_cq
+         slot = b.ep_cq(b.ep_cq_head % cap).expect("missing ep_cq")
+         dst.ud = slot.ud
+         dst.res = slot.res
+         b.ep_cq_head = b.ep_cq_head + 1
+         b.ep_cq_head == b.ep_cq_tail
+            |
+               b.ep_cq_head = 0
+               b.ep_cq_tail = 0
+         <+>
+
+submit_and_wait: IoBackend, Int => Int
+submit_and_wait = b, wait_nr =>
+   b.kind
+      [IoUring] uring::submit_and_wait(b.ring, wait_nr)
+      [Epoll]
+         // If completions are already queued in ep_cq, do a non-blocking poll.
+         timeout = (wait_nr > 0 && b.ep_cq_head == b.ep_cq_tail) | 50 | 0
+         n = ep_poll_once(b, timeout)
+         n < 0 | --| -1
+         n
+
+flush_overflow: IoBackend => ()
+flush_overflow = b =>
+   b.kind
+      [IoUring]
+         libc::syscall(uring::SYS_IO_URING_ENTER, ptr(b.ring.fd), ptr(0), ptr(0),
+            ptr(uring::IORING_ENTER_GETEVENTS), ptr(0), ptr(0))
+      [Epoll]
+         ep_poll_once(b, 0)
+
+close: IoBackend => ()
+close = b =>
+   b.kind
+      [IoUring]
+         b.ring.fd !< 0 | uring::close(b.ring)
+      [Epoll]
+         b.epfd !< 0
+            |
+               libc::close(b.epfd)
+               b.epfd = -1

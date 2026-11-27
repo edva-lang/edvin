@@ -1,0 +1,956 @@
+// src/h2.dva - RFC 9113 HTTP/2 framing, bounded stream concurrency, flow control,
+// and RFC 7541 HPACK (static table, dynamic table, and Huffman decoding) (DVA-93).
+
+#use str
+#use mem
+#use ./http
+#use ./ring_buf
+
+#public
+
+CLIENT_PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+// Frame types (RFC 9113 Section 6)
+FRAME_DATA          = 0
+FRAME_HEADERS       = 1
+FRAME_PRIORITY      = 2
+FRAME_RST_STREAM    = 3
+FRAME_SETTINGS      = 4
+FRAME_PUSH_PROMISE  = 5
+FRAME_PING          = 6
+FRAME_GOAWAY        = 7
+FRAME_WINDOW_UPDATE = 8
+FRAME_CONTINUATION  = 9
+
+// Frame flags
+FLAG_END_STREAM  = 0x01
+FLAG_ACK         = 0x01
+FLAG_END_HEADERS = 0x04
+FLAG_PADDED      = 0x08
+FLAG_PRIORITY    = 0x20
+
+// Error codes (RFC 9113 Section 7)
+ERR_NO_ERROR            = 0
+ERR_PROTOCOL_ERROR      = 1
+ERR_INTERNAL_ERROR      = 2
+ERR_FLOW_CONTROL_ERROR  = 3
+ERR_SETTINGS_TIMEOUT    = 4
+ERR_STREAM_CLOSED       = 5
+ERR_FRAME_SIZE_ERROR    = 6
+ERR_REFUSED_STREAM      = 7
+ERR_CANCEL              = 8
+ERR_COMPRESSION_ERROR   = 9
+ERR_ENHANCE_YOUR_CALM   = 11
+
+// Settings identifiers (RFC 9113 Section 6.5.2)
+SETTINGS_HEADER_TABLE_SIZE      = 1
+SETTINGS_ENABLE_PUSH            = 2
+SETTINGS_MAX_CONCURRENT_STREAMS = 3
+SETTINGS_INITIAL_WINDOW_SIZE    = 4
+SETTINGS_MAX_FRAME_SIZE         = 5
+SETTINGS_MAX_HEADER_LIST_SIZE   = 6
+
+DEFAULT_MAX_FRAME_SIZE         = 16384
+MAX_ALLOWED_FRAME_SIZE         = 16777215
+DEFAULT_INITIAL_WINDOW         = 65535
+MAX_FLOW_WINDOW                = 2147483647
+DEFAULT_MAX_CONCURRENT_STREAMS = 100
+DEFAULT_HPACK_TABLE_SIZE       = 4096
+
+#type HpackEntry: (
+   name: String,
+   value: String,
+   size: Int
+)
+#type HpackEntries HpackEntry{}
+
+#type H2Request: (
+   stream_id: Int,
+   method: String,
+   path: String,
+   authority: String,
+   scheme: String,
+   headers: http::Headers,
+   body: String
+)
+
+#type H2Stream: (
+   id: Int,
+   method: String,
+   path: String,
+   authority: String,
+   scheme: String,
+   headers: http::Headers,
+   body: Builder,
+   header_block: Builder,
+   end_headers: <>,
+   end_stream: <>,
+   send_window: Int,
+   recv_window: Int,
+   closed: <>
+)
+#type H2Streams H2Stream{}
+
+#type H2Conn: (
+   preface_done: <>,
+   settings_sent: <>,
+   max_concurrent_streams: Int,
+   peer_max_frame_size: Int,
+   peer_initial_window: Int,
+   send_window: Int,
+   recv_window: Int,
+   last_stream_id: Int,
+   active_streams: Int,
+   goaway_sent: <>,
+   dyn_table: HpackEntries,
+   dyn_size: Int,
+   dyn_max_size: Int,
+   streams: H2Streams,
+   max_body_size: Int
+)
+
+#type H2StepOutcome <
+   NeedMore,
+   RequestReady(H2Request),
+   Closed
+>
+
+h2_conn_new: Int, Int => H2Conn
+h2_conn_new = max_streams, max_body => (
+   preface_done = <->,
+   settings_sent = <->,
+   max_concurrent_streams = max_streams > 0 | max_streams | DEFAULT_MAX_CONCURRENT_STREAMS,
+   peer_max_frame_size = DEFAULT_MAX_FRAME_SIZE,
+   peer_initial_window = DEFAULT_INITIAL_WINDOW,
+   send_window = DEFAULT_INITIAL_WINDOW,
+   recv_window = DEFAULT_INITIAL_WINDOW,
+   last_stream_id = 0,
+   active_streams = 0,
+   goaway_sent = <->,
+   dyn_table = HpackEntries(),
+   dyn_size = 0,
+   dyn_max_size = DEFAULT_HPACK_TABLE_SIZE,
+   streams = H2Streams(),
+   max_body_size = max_body > 0 | max_body | 16777216
+)
+
+// Returns `<+>` when `in_buf` starts with the 24-byte HTTP/2 cleartext client preface.
+has_preface: ring_buf::RingBuf => <>
+has_preface = rb =>
+   ring_buf::count(rb) < 24 | --| <->
+   head = ring_buf::extract_string(rb, 0, 24)
+   head == CLIENT_PREFACE
+
+#private
+
+push_u8: Builder, Int => ()
+push_u8 = b, v =>
+   b += str::from_byte(v .&. 0xff)
+
+push_u16_be: Builder, Int => ()
+push_u16_be = b, v =>
+   push_u8(b, (v .>. 8) .&. 0xff)
+   push_u8(b, v .&. 0xff)
+
+push_u24_be: Builder, Int => ()
+push_u24_be = b, v =>
+   push_u8(b, (v .>. 16) .&. 0xff)
+   push_u8(b, (v .>. 8) .&. 0xff)
+   push_u8(b, v .&. 0xff)
+
+push_u32_be: Builder, Int => ()
+push_u32_be = b, v =>
+   push_u8(b, (v .>. 24) .&. 0xff)
+   push_u8(b, (v .>. 16) .&. 0xff)
+   push_u8(b, (v .>. 8) .&. 0xff)
+   push_u8(b, v .&. 0xff)
+
+read_u16_be: String, Int => Int
+read_u16_be = s, off =>
+   ((s(off) .&. 0xff) .<. 8) .|. (s(off + 1) .&. 0xff)
+
+read_u24_be: String, Int => Int
+read_u24_be = s, off =>
+   ((s(off) .&. 0xff) .<. 16) .|. ((s(off + 1) .&. 0xff) .<. 8) .|. (s(off + 2) .&. 0xff)
+
+read_u32_be: String, Int => Int
+read_u32_be = s, off =>
+   ((s(off) .&. 0xff) .<. 24) .|. ((s(off + 1) .&. 0xff) .<. 16) .|. ((s(off + 2) .&. 0xff) .<. 8) .|. (s(off + 3) .&. 0xff)
+
+#public
+
+write_frame_header: Builder, Int, Int, Int, Int => ()
+write_frame_header = out, payload_len, ftype, flags, stream_id =>
+   push_u24_be(out, payload_len)
+   push_u8(out, ftype)
+   push_u8(out, flags)
+   push_u32_be(out, stream_id .&. 0x7fffffff)
+
+write_settings_initial: H2Conn, Builder => ()
+write_settings_initial = h2c, out =>
+   // 3 settings * 6 bytes = 18 bytes
+   write_frame_header(out, 18, FRAME_SETTINGS, 0, 0)
+   push_u16_be(out, SETTINGS_MAX_CONCURRENT_STREAMS)
+   push_u32_be(out, h2c.max_concurrent_streams)
+   push_u16_be(out, SETTINGS_INITIAL_WINDOW_SIZE)
+   push_u32_be(out, DEFAULT_INITIAL_WINDOW)
+   push_u16_be(out, SETTINGS_MAX_FRAME_SIZE)
+   push_u32_be(out, DEFAULT_MAX_FRAME_SIZE)
+
+write_settings_ack: Builder => ()
+write_settings_ack = out =>
+   write_frame_header(out, 0, FRAME_SETTINGS, FLAG_ACK, 0)
+
+write_ping_ack: Builder, String => ()
+write_ping_ack = out, opaque8 =>
+   write_frame_header(out, 8, FRAME_PING, FLAG_ACK, 0)
+   out += opaque8(0..8)
+
+write_rst_stream: Builder, Int, Int => ()
+write_rst_stream = out, stream_id, err_code =>
+   write_frame_header(out, 4, FRAME_RST_STREAM, 0, stream_id)
+   push_u32_be(out, err_code)
+
+write_window_update: Builder, Int, Int => ()
+write_window_update = out, stream_id, inc =>
+   write_frame_header(out, 4, FRAME_WINDOW_UPDATE, 0, stream_id)
+   push_u32_be(out, inc .&. 0x7fffffff)
+
+write_goaway: Builder, Int, Int => ()
+write_goaway = out, last_stream_id, err_code =>
+   write_frame_header(out, 8, FRAME_GOAWAY, 0, 0)
+   push_u32_be(out, last_stream_id .&. 0x7fffffff)
+   push_u32_be(out, err_code)
+
+// --- HPACK (RFC 7541) ---
+
+#private
+
+hpack_static_entry: Int => (String, String)
+hpack_static_entry = idx =>
+   idx
+      [1] (":authority", "")
+      [2] (":method", "GET")
+      [3] (":method", "POST")
+      [4] (":path", "/")
+      [5] (":path", "/index.html")
+      [6] (":scheme", "http")
+      [7] (":scheme", "https")
+      [8] (":status", "200")
+      [9] (":status", "204")
+      [10] (":status", "206")
+      [11] (":status", "304")
+      [12] (":status", "400")
+      [13] (":status", "404")
+      [14] (":status", "500")
+      [15] ("accept-charset", "")
+      [16] ("accept-encoding", "gzip, deflate")
+      [17] ("accept-language", "")
+      [18] ("accept-ranges", "")
+      [19] ("accept", "")
+      [20] ("access-control-allow-origin", "")
+      [21] ("age", "")
+      [22] ("allow", "")
+      [23] ("authorization", "")
+      [24] ("cache-control", "")
+      [25] ("content-disposition", "")
+      [26] ("content-encoding", "")
+      [27] ("content-language", "")
+      [28] ("content-length", "")
+      [29] ("content-location", "")
+      [30] ("content-range", "")
+      [31] ("content-type", "")
+      [32] ("cookie", "")
+      [33] ("date", "")
+      [34] ("etag", "")
+      [35] ("expect", "")
+      [36] ("expires", "")
+      [37] ("from", "")
+      [38] ("host", "")
+      [39] ("if-match", "")
+      [40] ("if-modified-since", "")
+      [41] ("if-none-match", "")
+      [42] ("if-range", "")
+      [43] ("if-unmodified-since", "")
+      [44] ("last-modified", "")
+      [45] ("link", "")
+      [46] ("location", "")
+      [47] ("max-forwards", "")
+      [48] ("proxy-authenticate", "")
+      [49] ("proxy-authorization", "")
+      [50] ("range", "")
+      [51] ("referer", "")
+      [52] ("refresh", "")
+      [53] ("retry-after", "")
+      [54] ("server", "")
+      [55] ("set-cookie", "")
+      [56] ("strict-transport-security", "")
+      [57] ("transfer-encoding", "")
+      [58] ("user-agent", "")
+      [59] ("vary", "")
+      [60] ("via", "")
+      [61] ("www-authenticate", "")
+      | ("", "")
+
+// RFC 7541 Appendix B Huffman code lookup for common HTTP ASCII bytes (32..126).
+// Returns `(code, bit_len)` for symbol `sym`, or `(-1, 0)` for non-ASCII.
+hpack_huff_sym: Int => (Int, Int)
+hpack_huff_sym = sym =>
+   sym
+      [32] (0x14, 6)
+      [33] (0x3f8, 10)
+      [34] (0x3f9, 10)
+      [35] (0xffa, 12)
+      [36] (0x1ff9, 13)
+      [37] (0x15, 6)
+      [38] (0xf8, 8)
+      [39] (0x7fa, 11)
+      [40] (0x3fa, 10)
+      [41] (0x3fb, 10)
+      [42] (0xf9, 8)
+      [43] (0x7fb, 11)
+      [44] (0xfa, 8)
+      [45] (0x16, 6)
+      [46] (0x17, 6)
+      [47] (0x18, 6)
+      [48] (0x0, 5)
+      [49] (0x1, 5)
+      [50] (0x2, 5)
+      [51] (0x19, 6)
+      [52] (0x1a, 6)
+      [53] (0x1b, 6)
+      [54] (0x1c, 6)
+      [55] (0x1d, 6)
+      [56] (0x1e, 6)
+      [57] (0x1f, 6)
+      [58] (0x5c, 7)
+      [59] (0xfb, 8)
+      [60] (0x7ffc, 15)
+      [61] (0x20, 6)
+      [62] (0xffb, 12)
+      [63] (0x3fc, 10)
+      [64] (0x1ffa, 13)
+      [65] (0x21, 6)
+      [66] (0x5d, 7)
+      [67] (0x5e, 7)
+      [68] (0x5f, 7)
+      [69] (0x60, 7)
+      [70] (0x61, 7)
+      [71] (0x62, 7)
+      [72] (0x63, 7)
+      [73] (0x64, 7)
+      [74] (0x65, 7)
+      [75] (0x66, 7)
+      [76] (0x67, 7)
+      [77] (0x68, 7)
+      [78] (0x69, 7)
+      [79] (0x6a, 7)
+      [80] (0x6b, 7)
+      [81] (0x6c, 7)
+      [82] (0x6d, 7)
+      [83] (0x6e, 7)
+      [84] (0x6f, 7)
+      [85] (0x70, 7)
+      [86] (0x71, 7)
+      [87] (0x72, 7)
+      [88] (0xfc, 8)
+      [89] (0x73, 7)
+      [90] (0xfd, 8)
+      [91] (0x1ffb, 13)
+      [92] (0x7fff0, 19)
+      [93] (0x1ffc, 13)
+      [94] (0x3ffc, 14)
+      [95] (0x22, 6)
+      [96] (0x7ffd, 15)
+      [97] (0x3, 5)
+      [98] (0x23, 6)
+      [99] (0x4, 5)
+      [100] (0x24, 6)
+      [101] (0x5, 5)
+      [102] (0x25, 6)
+      [103] (0x26, 6)
+      [104] (0x27, 6)
+      [105] (0x6, 5)
+      [106] (0x74, 7)
+      [107] (0x75, 7)
+      [108] (0x28, 6)
+      [109] (0x29, 6)
+      [110] (0x2a, 6)
+      [111] (0x7, 5)
+      [112] (0x2b, 6)
+      [113] (0x76, 7)
+      [114] (0x2c, 6)
+      [115] (0x8, 5)
+      [116] (0x9, 5)
+      [117] (0x2d, 6)
+      [118] (0x77, 7)
+      [119] (0x78, 7)
+      [120] (0x79, 7)
+      [121] (0x7a, 7)
+      [122] (0x7b, 7)
+      [123] (0x7ffe, 15)
+      [124] (0x7fc, 11)
+      [125] (0x3ffd, 14)
+      [126] (0x1ffd, 13)
+      | (-1, 0)
+
+hpack_decode_huffman: String => < String | String >
+hpack_decode_huffman = raw =>
+   out = {?raw * 2}
+   bits' = 0
+   nbits' = 0
+   raw @ byte_val =>
+      bits' = (bits' .<. 8) .|. (byte_val .&. 0xff)
+      nbits' = nbits' + 8
+      0.. @
+         nbits' < 5 | -->
+         matched' = -1
+         mlen' = 0
+         // Match shortest prefix code (5..19 bits)
+         32...126 @ sym =>
+            pair = hpack_huff_sym(sym)
+            blen = pair.1
+            (blen > 0 && blen !> nbits')
+               |
+                  top = (bits' .>. (nbits' - blen)) .&. ((1 .<. blen) - 1)
+                  top == pair.0
+                     |
+                        matched' = sym
+                        mlen' = blen
+                        -->
+         matched' < 0 | -->
+         push_u8(out, matched')
+         nbits' = nbits' - mlen'
+         bits' = nbits' > 0 | (bits' .&. ((1 .<. nbits') - 1)) | 0
+   // Remaining bits (0..7) must be all-1s EOS padding per RFC 7541 Section 5.2
+   nbits' > 7 | --| <- "Invalid HPACK Huffman padding" +>
+   nbits' > 0
+      |
+         pad_mask = (1 .<. nbits') - 1
+         (bits' .&. pad_mask) != pad_mask | --| <- "Non-1 HPACK Huffman padding" +>
+   <+ +out ->
+
+hpack_dyn_evict: H2Conn => ()
+hpack_dyn_evict = h2c =>
+   0.. @
+      h2c.dyn_size !> h2c.dyn_max_size || ?h2c.dyn_table == 0 | -->
+      last_idx = ?h2c.dyn_table - 1
+      last = h2c.dyn_table(last_idx).expect("missing dyn entry")
+      h2c.dyn_size = h2c.dyn_size - last.size
+      // Rebuild without last element
+      next = HpackEntries()
+      last_idx @ i =>
+         next += h2c.dyn_table(i).expect("missing dyn entry")
+      h2c.dyn_table = next
+
+hpack_dyn_insert: H2Conn, String, String => ()
+hpack_dyn_insert = h2c, name, val =>
+   entry_sz = ?name + ?val + 32
+   entry_sz > h2c.dyn_max_size
+      |
+         h2c.dyn_table = HpackEntries()
+         h2c.dyn_size = 0
+         --|
+   // Prepend at index 0 (newest entry is index 62 in HPACK)
+   next = HpackEntries()
+   next += (name = name, value = val, size = entry_sz)
+   h2c.dyn_table @ e => next += e
+   h2c.dyn_table = next
+   h2c.dyn_size = h2c.dyn_size + entry_sz
+   hpack_dyn_evict(h2c)
+
+hpack_lookup: H2Conn, Int => < (String, String) | String >
+hpack_lookup = h2c, idx =>
+   idx !> 0 | --| <- "HPACK index 0 is invalid" +>
+   idx !> 61 | --| <+ hpack_static_entry(idx) ->
+   didx = idx - 62
+   didx !< ?h2c.dyn_table | --| <- "HPACK dynamic index out of bounds" +>
+   ent = h2c.dyn_table(didx).expect("missing dyn entry")
+   <+ (ent.name, ent.value) ->
+
+// Decodes an HPACK integer with `prefix_bits` starting at `pos`. Returns `(val, next_pos)`.
+hpack_decode_int: String, Int, Int => < (Int, Int) | String >
+hpack_decode_int = buf, pos, prefix_bits =>
+   pos !< ?buf | --| <- "Truncated HPACK integer" +>
+   mask = (1 .<. prefix_bits) - 1
+   val' = buf(pos) .&. mask
+   p' = pos + 1
+   val' < mask | --| <+ (val', p') ->
+   shift' = 0
+   0.. @
+      p' !< ?buf | --| <- "Truncated HPACK multi-byte integer" +>
+      b = buf(p') .&. 0xff
+      p' = p' + 1
+      shift' > 28 | --| <- "HPACK integer overflow" +>
+      val' = val' + ((b .&. 0x7f) .<. shift')
+      shift' = shift' + 7
+      (b .&. 0x80) == 0 | -->
+   <+ (val', p') ->
+
+hpack_decode_str: String, Int => < (String, Int) | String >
+hpack_decode_str = buf, pos =>
+   pos !< ?buf | --| <- "Truncated HPACK string" +>
+   is_huff = (buf(pos) .&. 0x80) != 0
+   pair = hpack_decode_int(buf, pos, 7)--!
+   slen = pair.0
+   start = pair.1
+   start + slen > ?buf | --| <- "HPACK string exceeds buffer" +>
+   raw = slen == 0 | "" | buf(start..(start + slen))
+   is_huff
+      |
+         dec = hpack_decode_huffman(raw)--!
+         <+ (dec, start + slen) ->
+      | <+ (raw, start + slen) ->
+
+#public
+
+// Encodes an HPACK integer with `prefix_bits` and leading `prefix_mask` into `out`.
+hpack_encode_int: Builder, Int, Int, Int => ()
+hpack_encode_int = out, val, prefix_bits, prefix_mask =>
+   max_p = (1 .<. prefix_bits) - 1
+   val < max_p
+      |
+         push_u8(out, prefix_mask .|. val)
+         --|
+   push_u8(out, prefix_mask .|. max_p)
+   rem' = val - max_p
+   0.. @
+      rem' < 128 | -->
+      push_u8(out, (rem' .&. 0x7f) .|. 0x80)
+      rem' = rem' .>. 7
+   push_u8(out, rem')
+
+hpack_encode_str: Builder, String => ()
+hpack_encode_str = out, s =>
+   hpack_encode_int(out, ?s, 7, 0)
+   ?s > 0 | out += s
+
+// Decodes an HPACK header block into `(method, path, authority, scheme, headers)`.
+hpack_decode_block: H2Conn, String => < http::Headers | String >
+hpack_decode_block = h2c, block =>
+   out = http::Headers()
+   pos' = 0
+   blen = ?block
+   0.. @
+      pos' !< blen | -->
+      b = block(pos') .&. 0xff
+      (b .&. 0x80) != 0
+         |
+            // Indexed Header Field (Section 6.1)
+            ip = hpack_decode_int(block, pos', 7)--!
+            kv = hpack_lookup(h2c, ip.0)--!
+            out += (kv.0, kv.1)
+            pos' = ip.1
+         |
+            (b .&. 0xc0) == 0x40
+               |
+                  // Literal Header Field with Incremental Indexing (Section 6.2.1)
+                  ip = hpack_decode_int(block, pos', 6)--!
+                  p1' = ip.1
+                  name' = ++""
+                  ip.0 == 0
+                     |
+                        np = hpack_decode_str(block, p1')--!
+                        name' = np.0
+                        p1' = np.1
+                     |
+                        kv = hpack_lookup(h2c, ip.0)--!
+                        name' = kv.0
+                  vp = hpack_decode_str(block, p1')--!
+                  hpack_dyn_insert(h2c, name', vp.0)
+                  out += (name', vp.0)
+                  pos' = vp.1
+               |
+                  (b .&. 0xe0) == 0x20
+                     |
+                        // Dynamic Table Size Update (Section 6.3)
+                        ip = hpack_decode_int(block, pos', 5)--!
+                        ip.0 > DEFAULT_HPACK_TABLE_SIZE | --| <- "Dynamic table size update exceeds limit" +>
+                        h2c.dyn_max_size = ip.0
+                        hpack_dyn_evict(h2c)
+                        pos' = ip.1
+                     |
+                        // Literal without indexing (0x00) or never indexed (0x10)
+                        ip = hpack_decode_int(block, pos', 4)--!
+                        p1' = ip.1
+                        name' = ++""
+                        ip.0 == 0
+                           |
+                              np = hpack_decode_str(block, p1')--!
+                              name' = np.0
+                              p1' = np.1
+                           |
+                              kv = hpack_lookup(h2c, ip.0)--!
+                              name' = kv.0
+                        vp = hpack_decode_str(block, p1')--!
+                        out += (name', vp.0)
+                        pos' = vp.1
+   <+ out ->
+
+// Encodes HTTP/2 response status + headers into an HPACK header block.
+hpack_encode_response: Int, http::Headers, Builder => ()
+hpack_encode_response = status, headers, out =>
+   status
+      [200] push_u8(out, 0x88)
+      [204] push_u8(out, 0x89)
+      [206] push_u8(out, 0x8a)
+      [304] push_u8(out, 0x8b)
+      [400] push_u8(out, 0x8c)
+      [404] push_u8(out, 0x8d)
+      [500] push_u8(out, 0x8e)
+      |
+         push_u8(out, 0x08) // literal without indexing, name index 8 (:status)
+         hpack_encode_str(out, str::from_int(status))
+   headers @ h =>
+      lname = str::lower(h.name)
+      // RFC 9113 Section 8.2.2: strip connection-specific HTTP/1.1 headers
+      !(lname ["connection", "keep-alive", "transfer-encoding", "upgrade", "proxy-connection"])
+         |
+            push_u8(out, 0x00)
+            hpack_encode_str(out, lname)
+            hpack_encode_str(out, h.value)
+
+#private
+
+find_stream_idx: H2Conn, Int => Int
+find_stream_idx = h2c, sid =>
+   h2c.streams @ st, i =>
+      !st.closed && st.id == sid | --| i
+   -1
+
+close_stream_at: H2Conn, Int => ()
+close_stream_at = h2c, idx =>
+   idx ![0..?h2c.streams] | --|
+   st = h2c.streams(idx).expect("missing stream")
+   !st.closed
+      |
+         st.closed = <+>
+         h2c.active_streams > 0 | h2c.active_streams = h2c.active_streams - 1
+
+finalize_stream_headers: H2Conn, H2Stream => < | String >
+finalize_stream_headers = h2c, st =>
+   hdrs = hpack_decode_block(h2c, +st.header_block)--!
+   hdrs @ h =>
+      h.name
+         [":method"] st.method = h.value
+         [":path"] st.path = h.value
+         [":authority"] st.authority = h.value
+         [":scheme"] st.scheme = h.value
+         | st.headers += h
+   ?st.method == 0 || ?st.path == 0 | --| <- "Missing required HTTP/2 pseudo-headers" ->
+   st.end_headers = <+>
+   <++>
+
+stream_to_request: H2Stream => H2Request
+stream_to_request = st => (
+   stream_id = st.id,
+   method = st.method,
+   path = st.path,
+   authority = st.authority,
+   scheme = st.scheme,
+   headers = st.headers,
+   body = +st.body
+)
+
+#public
+
+// Encodes and writes an HTTP/2 response (HEADERS + chunked DATA frames) for `stream_id`
+// into `out`, respecting connection and peer frame/window limits.
+h2_write_response: H2Conn, Int, http::Response, Builder => ()
+h2_write_response = h2c, stream_id, res, out =>
+   body_bytes = res.body
+      [Bytes b] b
+      | ""
+   hblock = {256}
+   hpack_encode_response(res.status, res.headers, hblock)
+   hflags = ?body_bytes == 0 | (FLAG_END_HEADERS .|. FLAG_END_STREAM) | FLAG_END_HEADERS
+   write_frame_header(out, ?hblock, FRAME_HEADERS, hflags, stream_id)
+   out += +hblock
+   ?body_bytes > 0
+      |
+         pos' = 0
+         blen = ?body_bytes
+         max_chunk = %max(1024, h2c.peer_max_frame_size)
+         0.. @
+            pos' !< blen | -->
+            rem = blen - pos'
+            chunk_n = rem > max_chunk | max_chunk | rem
+            is_last = pos' + chunk_n !< blen
+            dflags = is_last | FLAG_END_STREAM | 0
+            write_frame_header(out, chunk_n, FRAME_DATA, dflags, stream_id)
+            out += body_bytes(pos'..(pos' + chunk_n))
+            h2c.send_window = h2c.send_window - chunk_n
+            pos' = pos' + chunk_n
+
+// Advances the HTTP/2 connection state machine by consuming buffered bytes from `in_buf`
+// and appending control frames (SETTINGS, SETTINGS ACK, PING ACK, WINDOW_UPDATE,
+// RST_STREAM, GOAWAY) into `out`.
+h2_step: H2Conn, ring_buf::RingBuf, Builder => H2StepOutcome
+h2_step = h2c, in_buf, out =>
+   h2c.goaway_sent | --| H2StepOutcome(Closed)
+   !h2c.preface_done
+      |
+         ring_buf::count(in_buf) < 24 | --| H2StepOutcome(NeedMore)
+         pref = ring_buf::extract_string(in_buf, 0, 24)
+         pref != CLIENT_PREFACE
+            |
+               write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+               h2c.goaway_sent = <+>
+               --| H2StepOutcome(Closed)
+         ring_buf::advance(in_buf, 24)
+         h2c.preface_done = <+>
+         !h2c.settings_sent
+            |
+               write_settings_initial(h2c, out)
+               h2c.settings_sent = <+>
+   0.. @
+      avail = ring_buf::count(in_buf)
+      avail < 9 | --| H2StepOutcome(NeedMore)
+      fhdr = ring_buf::extract_string(in_buf, 0, 9)
+      plen = read_u24_be(fhdr, 0)
+      ftype = fhdr(3) .&. 0xff
+      flags = fhdr(4) .&. 0xff
+      sid = read_u32_be(fhdr, 5) .&. 0x7fffffff
+      plen > DEFAULT_MAX_FRAME_SIZE
+         |
+            write_goaway(out, h2c.last_stream_id, ERR_FRAME_SIZE_ERROR)
+            h2c.goaway_sent = <+>
+            --| H2StepOutcome(Closed)
+      avail < 9 + plen | --| H2StepOutcome(NeedMore)
+      payload = plen > 0 | ring_buf::extract_string(in_buf, 9, plen) | ""
+      ring_buf::advance(in_buf, 9 + plen)
+      ftype
+         [FRAME_SETTINGS]
+            sid != 0
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            (flags .&. FLAG_ACK) != 0
+               |
+                  plen != 0
+                     |
+                        write_goaway(out, h2c.last_stream_id, ERR_FRAME_SIZE_ERROR)
+                        h2c.goaway_sent = <+>
+                        --| H2StepOutcome(Closed)
+               |
+                  (plen % 6) != 0
+                     |
+                        write_goaway(out, h2c.last_stream_id, ERR_FRAME_SIZE_ERROR)
+                        h2c.goaway_sent = <+>
+                        --| H2StepOutcome(Closed)
+                  nset = plen / 6
+                  nset @ si =>
+                     id_s = read_u16_be(payload, si * 6)
+                     val_s = read_u32_be(payload, si * 6 + 2)
+                     id_s
+                        [SETTINGS_INITIAL_WINDOW_SIZE]
+                           val_s > MAX_FLOW_WINDOW
+                              |
+                                 write_goaway(out, h2c.last_stream_id, ERR_FLOW_CONTROL_ERROR)
+                                 h2c.goaway_sent = <+>
+                                 --| H2StepOutcome(Closed)
+                           h2c.peer_initial_window = val_s
+                        [SETTINGS_MAX_FRAME_SIZE]
+                           (val_s < DEFAULT_MAX_FRAME_SIZE || val_s > MAX_ALLOWED_FRAME_SIZE)
+                              |
+                                 write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+                                 h2c.goaway_sent = <+>
+                                 --| H2StepOutcome(Closed)
+                           h2c.peer_max_frame_size = val_s
+                        | _u = 0
+                  write_settings_ack(out)
+         [FRAME_PING]
+            (sid != 0 || plen != 8)
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_FRAME_SIZE_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            (flags .&. FLAG_ACK) == 0 | write_ping_ack(out, payload)
+         [FRAME_WINDOW_UPDATE]
+            plen != 4
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_FRAME_SIZE_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            inc = read_u32_be(payload, 0) .&. 0x7fffffff
+            inc == 0
+               |
+                  sid == 0
+                     |
+                        write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+                        h2c.goaway_sent = <+>
+                        --| H2StepOutcome(Closed)
+                     | write_rst_stream(out, sid, ERR_PROTOCOL_ERROR)
+               |
+                  sid == 0
+                     |
+                        h2c.send_window + inc > MAX_FLOW_WINDOW
+                           |
+                              write_goaway(out, h2c.last_stream_id, ERR_FLOW_CONTROL_ERROR)
+                              h2c.goaway_sent = <+>
+                              --| H2StepOutcome(Closed)
+                        h2c.send_window = h2c.send_window + inc
+                     |
+                        sidx = find_stream_idx(h2c, sid)
+                        sidx !< 0
+                           |
+                              st = h2c.streams(sidx).expect("missing stream")
+                              st.send_window + inc > MAX_FLOW_WINDOW
+                                 |
+                                    write_rst_stream(out, sid, ERR_FLOW_CONTROL_ERROR)
+                                    close_stream_at(h2c, sidx)
+                                 | st.send_window = st.send_window + inc
+         [FRAME_RST_STREAM]
+            (sid == 0 || plen != 4)
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            sidx = find_stream_idx(h2c, sid)
+            sidx !< 0 | close_stream_at(h2c, sidx)
+         [FRAME_GOAWAY]
+            h2c.goaway_sent = <+>
+            --| H2StepOutcome(Closed)
+         [FRAME_HEADERS]
+            (sid == 0 || (sid .&. 1) == 0 || sid !> h2c.last_stream_id)
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            h2c.active_streams !< h2c.max_concurrent_streams
+               |
+                  // Enforce bounded stream concurrency (RFC 9113 Section 5.1.2)
+                  write_rst_stream(out, sid, ERR_REFUSED_STREAM)
+                  --^
+            off' = 0
+            pad_len' = 0
+            (flags .&. FLAG_PADDED) != 0
+               |
+                  plen < 1
+                     |
+                        write_goaway(out, h2c.last_stream_id, ERR_FRAME_SIZE_ERROR)
+                        h2c.goaway_sent = <+>
+                        --| H2StepOutcome(Closed)
+                  pad_len' = payload(0) .&. 0xff
+                  off' = 1
+            (flags .&. FLAG_PRIORITY) != 0
+               | off' = off' + 5
+            off' + pad_len' > plen
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            h2c.last_stream_id = sid
+            hb = {256}
+            frag_end = plen - pad_len'
+            frag_end > off' | hb += payload(off'..frag_end)
+            st = (
+               id = sid,
+               method = "",
+               path = "",
+               authority = "",
+               scheme = "http",
+               headers = http::Headers(),
+               body = {0},
+               header_block = hb,
+               end_headers = <->,
+               end_stream = (flags .&. FLAG_END_STREAM) != 0,
+               send_window = h2c.peer_initial_window,
+               recv_window = DEFAULT_INITIAL_WINDOW,
+               closed = <->
+            )
+            h2c.streams += st
+            h2c.active_streams = h2c.active_streams + 1
+            (flags .&. FLAG_END_HEADERS) != 0
+               |
+                  finalize_stream_headers(h2c, st) !| _herr =>
+                     write_goaway(out, h2c.last_stream_id, ERR_COMPRESSION_ERROR)
+                     h2c.goaway_sent = <+>
+                     --| H2StepOutcome(Closed)
+                  st.end_stream
+                     |
+                        req = stream_to_request(st)
+                        close_stream_at(h2c, ?h2c.streams - 1)
+                        --| H2StepOutcome(RequestReady, req)
+         [FRAME_CONTINUATION]
+            sidx = find_stream_idx(h2c, sid)
+            sidx < 0
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            st = h2c.streams(sidx).expect("missing stream")
+            ?payload > 0 | st.header_block += payload
+            (flags .&. FLAG_END_HEADERS) != 0
+               |
+                  finalize_stream_headers(h2c, st) !| _herr =>
+                     write_goaway(out, h2c.last_stream_id, ERR_COMPRESSION_ERROR)
+                     h2c.goaway_sent = <+>
+                     --| H2StepOutcome(Closed)
+                  st.end_stream
+                     |
+                        req = stream_to_request(st)
+                        close_stream_at(h2c, sidx)
+                        --| H2StepOutcome(RequestReady, req)
+         [FRAME_DATA]
+            sid == 0
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            sidx = find_stream_idx(h2c, sid)
+            sidx < 0
+               |
+                  write_rst_stream(out, sid, ERR_STREAM_CLOSED)
+                  --^
+            st = h2c.streams(sidx).expect("missing stream")
+            // Flow control accounting (RFC 9113 Section 6.9)
+            plen > h2c.recv_window || plen > st.recv_window
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_FLOW_CONTROL_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            h2c.recv_window = h2c.recv_window - plen
+            st.recv_window = st.recv_window - plen
+            off' = 0
+            pad_len' = 0
+            (flags .&. FLAG_PADDED) != 0
+               |
+                  plen < 1
+                     |
+                        write_goaway(out, h2c.last_stream_id, ERR_FRAME_SIZE_ERROR)
+                        h2c.goaway_sent = <+>
+                        --| H2StepOutcome(Closed)
+                  pad_len' = payload(0) .&. 0xff
+                  off' = 1
+            off' + pad_len' > plen
+               |
+                  write_goaway(out, h2c.last_stream_id, ERR_PROTOCOL_ERROR)
+                  h2c.goaway_sent = <+>
+                  --| H2StepOutcome(Closed)
+            data_end = plen - pad_len'
+            data_len = data_end - off'
+            ?st.body + data_len > h2c.max_body_size
+               |
+                  write_rst_stream(out, sid, ERR_ENHANCE_YOUR_CALM)
+                  close_stream_at(h2c, sidx)
+                  --^
+            data_len > 0 | st.body += payload(off'..data_end)
+            // Replenish connection and stream flow-control windows
+            plen > 0
+               |
+                  write_window_update(out, 0, plen)
+                  h2c.recv_window = h2c.recv_window + plen
+                  (flags .&. FLAG_END_STREAM) == 0
+                     |
+                        write_window_update(out, sid, plen)
+                        st.recv_window = st.recv_window + plen
+            (flags .&. FLAG_END_STREAM) != 0
+               |
+                  st.end_stream = <+>
+                  req = stream_to_request(st)
+                  close_stream_at(h2c, sidx)
+                  --| H2StepOutcome(RequestReady, req)
+         | _u = 0
+   H2StepOutcome(NeedMore)

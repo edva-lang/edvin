@@ -1,0 +1,77 @@
+// tests/test_io_backend.dva - End-to-end verification of portable I/O backends (io_uring + epoll) (DVA-93).
+
+#use test
+#use str
+#use mem
+#use sys
+#use libc
+#use net
+#use ../src/edvin
+#use ../src/handler
+#use ../src/http
+#use ../src/io_backend
+#use ../src/server
+
+ping_h: String => (handler::RequestContext => < http::Response | http::HttpError >)
+ping_h = mode => _ctx => <+ http::response_bytes(200, "text/plain", "pong:${mode}") ->
+
+run_backend_e2e: String, Int => ()
+run_backend_e2e = mode, port =>
+   a = edvin::app("127.0.0.1", port)
+      $> edvin::with_io_backend(mode)
+      $> edvin::get("/ping", ping_h(mode))
+   srv_res = edvin::to_server(a, 1)
+   srv = srv_res
+      | s => s
+      |
+         test::check(<->, "server_new failed for backend ${mode}")
+         --|
+   w = srv.workers(0).expect("missing worker")
+   expected_name = mode == "epoll" | "epoll" | "io_uring"
+   test::check(io_backend::backend_name(w.io) == expected_name, "backend name matches ${expected_name}")
+
+   c_fd = net::tcp_connect("127.0.0.1", port) | s => s | -1
+   test::check(c_fd !< 0, "client connected over ${mode}")
+   c_fd < 0
+      |
+         server::server_close(srv)
+         --|
+   net::set_nonblocking(c_fd, <+>)
+   req = "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"
+   libc::send(c_fd, req, ?req, 0)
+
+   rbuf = mem::zero_buf(1024)
+   got' = ++""
+   200 @ _i =>
+      server::server_step(srv, 0)
+      n = libc::recv(c_fd, &rbuf, 1024, 0)
+      n > 0
+         |
+            got' = got' + rbuf(0..n)
+            str::contains(got', "pong:${mode}") | -->
+      libc::poll_sleep(1)
+   test::check(str::contains(got', "200 OK"), "200 OK over ${mode}")
+   test::check(str::contains(got', "pong:${mode}"), "body matches over ${mode}")
+
+   // Second request over the same keep-alive connection
+   req2 = "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+   libc::send(c_fd, req2, ?req2, 0)
+   got2' = ++""
+   200 @ _i =>
+      server::server_step(srv, 0)
+      n = libc::recv(c_fd, &rbuf, 1024, 0)
+      n > 0
+         |
+            got2' = got2' + rbuf(0..n)
+            str::contains(got2', "pong:${mode}") | -->
+      libc::poll_sleep(1)
+   test::check(str::contains(got2', "pong:${mode}"), "keep-alive second request over ${mode}")
+
+   libc::close(c_fd)
+   10 @ _i => server::server_step(srv, 0)
+   server::server_close(srv)
+
+run_backend_e2e("uring", 19301)
+run_backend_e2e("epoll", 19302)
+run_backend_e2e("auto", 19303)
+test::summary!

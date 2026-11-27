@@ -43,12 +43,28 @@
 
 #type Sites SiteConfig{}
 
+// Library-agnostic TLS engine hooks (DVA-93). Installed by `@edvin/tls` (OpenSSL 3)
+// so apps that do not enable direct TLS never link `libssl`/`libcrypto`.
+#type TlsHooks: (
+   handshake_timeout_sec: Int,
+   session_new: (() => < Addr | String >),
+   session_free: (Addr => ()),
+   // (session, raw_in, raw_len, plain_out, net_out) => status (0=in_progress, 1=ready, -1=err)
+   session_feed: (Addr, Addr, Int, Builder, Builder => Int),
+   // (session, plain_in, plain_len, net_out) => 0 on ok, -1 on err
+   session_encrypt: (Addr, Addr, Int, Builder => Int),
+   session_alpn: (Addr => String),
+   session_shutdown: (Addr, Builder => ())
+)
+
 #type Config: (
    listen: ListenConfig,
    limits: ServerLimits,
    sites: Sites,
    log_file: String,
-   trusted_proxies: handler::TrustedProxies
+   trusted_proxies: handler::TrustedProxies,
+   io_backend: String,
+   tls_hooks: < TlsHooks | >
 )
 
 default_limits: () => ServerLimits
@@ -75,7 +91,9 @@ default_config = !=> (
    default_limits!,
    Sites(),
    "",
-   handler::trusted_proxies_none!
+   handler::trusted_proxies_none!,
+   "auto",
+   <-->
 )
 
 // Configures std/log for this server instance: routes to cfg.log_file if set,

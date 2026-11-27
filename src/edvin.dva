@@ -82,6 +82,8 @@
    root: String,
    log_file: String,
    trusted_proxies: handler::TrustedProxies,
+   io_backend: String,
+   tls_hooks: < config::TlsHooks | >,
    router: router::Router,
    registry: handler::Registry,
    api_spec: contract::ApiSpec
@@ -101,6 +103,8 @@ app = address, port =>
       root = "",
       log_file = "",
       trusted_proxies = handler::trusted_proxies_none!,
+      io_backend = "auto",
+      tls_hooks = <-->,
       router = router::router_new!,
       registry = handler::registry_new!,
       api_spec = contract::spec_new("Edvin API", "1.0.0", "")
@@ -121,6 +125,16 @@ with_limits = a, limits =>
 with_trusted_proxies: App, handler::TrustedProxies => App
 with_trusted_proxies = a, proxies =>
    a.trusted_proxies = proxies
+   a
+
+with_io_backend: App, String => App
+with_io_backend = a, backend =>
+   a.io_backend = backend
+   a
+
+with_tls_hooks: App, config::TlsHooks => App
+with_tls_hooks = a, hooks =>
+   a.tls_hooks = <+ hooks +>
    a
 
 add_app_route: App, http::Method, String, (handler::RequestContext => < http::Response | http::HttpError >) => App
@@ -330,7 +344,9 @@ build_config = a =>
       limits = a.limits,
       sites = sites,
       log_file = a.log_file,
-      trusted_proxies = a.trusted_proxies
+      trusted_proxies = a.trusted_proxies,
+      io_backend = a.io_backend,
+      tls_hooks = a.tls_hooks
    )
 
 to_server: App, Int => < server::Server | String >

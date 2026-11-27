@@ -10,6 +10,7 @@
 #use net
 #use ./worker
 #use ./conn
+#use ./io_backend
 #use ./observability
 
 #public
@@ -69,7 +70,7 @@ server_new_unchecked = cfg, reg, num_workers =>
          pfd = {n * 8}
          n @ i =>
             w = w_list(i).expect("missing w list")
-            binary::write_i32_le(pfd, i32(w.ring.fd))
+            binary::write_i32_le(pfd, i32(io_backend::wait_fd(w.io)))
             binary::write_i16_le(pfd, 1i16)
             binary::write_i16_le(pfd, 0i16)
          <+ (

@@ -9,6 +9,7 @@
 #use ./parser
 #use ./http
 #use ./handler
+#use ./h2
 #use db_types = @db/types
 #use @db/pool
 
@@ -190,7 +191,16 @@ default_db_error = db_types::err_protocol("No error")
    // DVA-89: zero-allocation per-request ID buffer, start timestamp, and cancellation count
    req_id_buf: Builder,
    req_started_ms: Int,
-   cancelled_tasks: Int
+   cancelled_tasks: Int,
+   // DVA-93: optional per-connection TLS session state (library-agnostic)
+   tls_session: < Addr | >,
+   tls_handshake_done: <>,
+   tls_alpn: String,
+   tls_free_cb: < (Addr => ()) | >,
+   // DVA-93: HTTP/2 connection state
+   is_h2: <>,
+   h2_closing: <>,
+   h2_state: < h2::H2Conn | >
 )
 
 #type Connections Connection{}
@@ -308,7 +318,14 @@ conn_new = fd, cid, in_cap, limits =>
       stream_cb = noop_stream_cb,
       req_id_buf = {128},
       req_started_ms = 0,
-      cancelled_tasks = 0
+      cancelled_tasks = 0,
+      tls_session = <-->,
+      tls_handshake_done = <->,
+      tls_alpn = "",
+      tls_free_cb = <-->,
+      is_h2 = <->,
+      h2_closing = <->,
+      h2_state = <-->
    ) ->
 
 conn_set_req_id: Connection, String => ()
@@ -549,6 +566,15 @@ conn_reset_for_next = c =>
 conn_close: Connection => ()
 conn_close = c =>
    conn_cancel_task(c)
+   c.tls_session | sess =>
+      c.tls_free_cb | free_fn => free_fn(sess)
+   c.tls_session = <-->
+   c.tls_handshake_done = <->
+   c.tls_alpn = ""
+   c.tls_free_cb = <-->
+   c.is_h2 = <->
+   c.h2_closing = <->
+   c.h2_state = <-->
    c.state = state_closed
    c.upload_active
       |
