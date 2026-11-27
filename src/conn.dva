@@ -154,6 +154,9 @@ default_db_error = db_types::err_protocol("No error")
    task_cleanup_ran: <>,
    cleanup_count: Int,
    outbound_fd: Int,
+   outbound_ip_u32: Int,
+   outbound_port: Int,
+   outbound_reused: <>,
    outbound_pending_ops: Int,
    outbound_stale_ops: Int,
    outbound_stale_fd: Int,
@@ -272,6 +275,9 @@ conn_new = fd, cid, in_cap, limits =>
       task_cleanup_ran = <->,
       cleanup_count = 0,
       outbound_fd = -1,
+      outbound_ip_u32 = 0,
+      outbound_port = 0,
+      outbound_reused = <->,
       outbound_pending_ops = 0,
       outbound_stale_ops = 0,
       outbound_stale_fd = -1,
@@ -357,6 +363,9 @@ conn_retire_outbound_fd = c =>
             |
                libc::close(c.outbound_fd)
                c.outbound_fd = -1
+   c.outbound_ip_u32 = 0
+   c.outbound_port = 0
+   c.outbound_reused = <->
    c.outbound_deadline_ms = 0
 
 // Releases or evicts the connection's currently leased PostgreSQL pool slot (or cancels its pool waiter).

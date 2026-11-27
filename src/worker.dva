@@ -69,6 +69,18 @@ get_conn_id = ud => ud .&. 0xFFFFFFFFFFFF
 #type Cqe (ud: Int, res: Int)
 #type Cqes Cqe{}
 
+MAX_OUTBOUND_POOL = 64
+OUTBOUND_IDLE_TTL_SEC = 30
+
+// One idle keep-alive outbound HTTP/1.1 socket owned by a worker.
+#type OutboundIdleConn: (
+   fd: Int,
+   ip_u32: Int,
+   port: Int,
+   idle_since: Int
+)
+#type OutboundIdleConns OutboundIdleConn{}
+
 #type WorkerStats: (
    active_connections: Int,
    max_connections: Int,
@@ -125,7 +137,9 @@ get_conn_id = ud => ud .&. 0xFFFFFFFFFFFF
    cqe_buf: Cqes,
    cqe_head: Int,
    cqe_tail: Int,
-   scratch_cqe: Cqe
+   scratch_cqe: Cqe,
+   // Bounded per-worker keep-alive pool for outbound HTTP/1.1 sockets (DVA-130).
+   outbound_pool: OutboundIdleConns
 )
 
 worker_stats: Worker => WorkerStats
@@ -225,6 +239,8 @@ worker_new = wid, cpuid, cfg, reg =>
                jobs = Jobs()
                max_j @ jobs += 0
                max_out = cfg.limits.max_outbound_tasks > 0 | cfg.limits.max_outbound_tasks | 64
+               out_pool = OutboundIdleConns()
+               MAX_OUTBOUND_POOL @ out_pool += (fd = -1, ip_u32 = 0, port = 0, idle_since = 0)
                acc_buf = mem::zero_buf(32)
                w = (
                   worker_id = wid,
@@ -272,7 +288,8 @@ worker_new = wid, cpuid, cfg, reg =>
                   cqe_buf = cqe_ring,
                   cqe_head = 0,
                   cqe_tail = 0,
-                  scratch_cqe = Cqe(0, 0)
+                  scratch_cqe = Cqe(0, 0),
+                  outbound_pool = out_pool
                )
                submit_accept(w)
                <+ w ->
@@ -1101,6 +1118,107 @@ handle_cqe = w, ud, res =>
       [9] handle_cold_read(w, cid, res)
       | --|
 
+// --- Per-worker Outbound HTTP/1.1 Keep-Alive Pool (DVA-130) ---
+
+outbound_pool_sweep: Worker, Int => ()
+outbound_pool_sweep = w, now =>
+   w.outbound_pool @ slot =>
+      slot.fd !< 0 && now - slot.idle_since !< OUTBOUND_IDLE_TTL_SEC
+         |
+            libc::close(slot.fd)
+            slot.fd = -1
+
+outbound_pool_close_all: Worker => ()
+outbound_pool_close_all = w =>
+   w.outbound_pool @ slot =>
+      slot.fd !< 0
+         |
+            libc::close(slot.fd)
+            slot.fd = -1
+
+outbound_pool_take: Worker, Int, Int, Int => Int
+outbound_pool_take = w, ip_u32, port, now =>
+   w.outbound_pool @ slot =>
+      slot.fd !< 0
+         |
+            now - slot.idle_since !< OUTBOUND_IDLE_TTL_SEC
+               |
+                  libc::close(slot.fd)
+                  slot.fd = -1
+               |
+                  slot.ip_u32 == ip_u32 && slot.port == port
+                     |
+                        peek_b = 0u8
+                        pr = cabi::c_int(libc::recv(slot.fd, &peek_b, 1, 0x42))
+                        perr = pr < 0 | libc::errno! | 0
+                        (pr < 0 && (perr [EAGAIN, EINTR]))
+                           |
+                              fd = slot.fd
+                              slot.fd = -1
+                              --| fd
+                           |
+                              libc::close(slot.fd)
+                              slot.fd = -1
+   -1
+
+outbound_pool_put: Worker, Int, Int, Int, Int => ()
+outbound_pool_put = w, fd, ip_u32, port, now =>
+   fd < 0 | --|
+   (!w.is_running || w.draining || ip_u32 == 0 || port !> 0)
+      |
+         libc::close(fd)
+         --|
+   free_idx' = -1
+   oldest_idx' = 0
+   oldest_ts' = now + 1
+   w.outbound_pool @ slot, i =>
+      slot.fd < 0
+         |
+            free_idx' = i
+            -->
+         |
+            slot.idle_since < oldest_ts'
+               |
+                  oldest_ts' = slot.idle_since
+                  oldest_idx' = i
+   free_idx' !< 0
+      |
+         slot = w.outbound_pool(free_idx').expect("missing outbound pool")
+         slot.fd = fd
+         slot.ip_u32 = ip_u32
+         slot.port = port
+         slot.idle_since = now
+      |
+         slot = w.outbound_pool(oldest_idx').expect("missing outbound pool")
+         slot.fd !< 0 | libc::close(slot.fd)
+         slot.fd = fd
+         slot.ip_u32 = ip_u32
+         slot.port = port
+         slot.idle_since = now
+
+// Opens a non-blocking TCP socket to `(ip_u32, port)` and starts connect().
+// Returns `(fd, connected_immediately)` or an error message.
+open_outbound_socket: Int, Int => < (Int, <>) | String >
+open_outbound_socket = ip_u32, port =>
+   // SOCK_STREAM (1) | SOCK_NONBLOCK (0o4000) | SOCK_CLOEXEC (0o2000000)
+   sock_type = net::SOCK_STREAM .|. 0o4000 .|. 0o2000000
+   sfd = cabi::c_int(libc::socket(net::AF_INET, sock_type, net::IPPROTO_TCP))
+   sfd < 0 | --| <- "Outbound socket creation failed" +>
+   net::set_nodelay(sfd, <+>)
+   addr = net::SockAddrIn(
+      net::sin_fam_inet!,
+      u16(net::htons(port)),
+      net::in_addr_u32(ip_u32),
+      0u64
+   )
+   rc = cabi::c_int(libc::connect(sfd, &addr, 16))
+   err_no = rc < 0 | libc::errno! | 0
+   (rc < 0 && err_no != EINPROGRESS)
+      |
+         libc::close(sfd)
+         --| <- "Outbound connect failed immediately" +>
+   <+ (sfd, rc == 0) ->
+
 // Checks connection deadlines (keep-alive idle timeout, header timeout, body timeout,
 // blocking job deadline, and outbound HTTP task deadline).
 // For suspended outbound tasks whose deadline has expired, resumes their continuation
@@ -1162,6 +1280,7 @@ worker_check_timeouts = w, now =>
                   w.timed_out_connections = w.timed_out_connections + 1
                   closed_count' = closed_count' + 1
    worker_check_pg_waiters(w)
+   outbound_pool_sweep(w, now)
    closed_count'
 
 // Earliest absolute deadline (monotonic seconds) among live connections, or -1
@@ -1270,6 +1389,7 @@ worker_begin_drain: Worker => ()
 worker_begin_drain = w =>
    w.draining | --|
    w.draining = <+>
+   outbound_pool_close_all(w)
    w.listen_fd !< 0 | libc::shutdown(w.listen_fd, 2)
    w.conns.conns @ c =>
       c.registered && !conn::is_closed(c)
@@ -1284,6 +1404,7 @@ worker_close = w =>
    w.listen_fd < 0 && !w.is_running | --|
    w.is_running = <->
    w.draining = <+>
+   outbound_pool_close_all(w)
    // Wake the outstanding accept and socket operations, including queued SQEs.
    w.listen_fd !< 0 | libc::shutdown(w.listen_fd, 2)
    w.conns.conns @ c =>
@@ -1517,7 +1638,7 @@ serialize_outbound_request = req, out =>
       | "${req.host}:${str::from_int(req.port)}"
    out += "${http::method_to_str(req.method)} ${path_str} HTTP/1.1\r\n"
    out += "Host: ${host_hdr}\r\n"
-   out += "Connection: close\r\n"
+   out += "Connection: keep-alive\r\n"
    has_cl' = <->
    req.headers @ h =>
       str::lower(h.name) == "content-length" | has_cl' = <+>
@@ -1528,10 +1649,10 @@ serialize_outbound_request = req, out =>
    ?req.body > 0 | out += req.body
 
 // Parses an outbound HTTP/1.1 response buffer:
-// - Returns `<+ <+ Response +> ->` when headers and the expected body are complete.
+// - Returns `<+ <+ (Response, can_keep_alive) +> ->` when headers and the expected body are complete.
 // - Returns `<+ <--> ->` when more bytes are still needed (`eof == <->`).
 // - Returns `<- reason +>` on malformed HTTP/1.1 framing or truncated body at EOF.
-parse_outbound_response: String, <> => < < http::Response | > | String >
+parse_outbound_response: String, <> => < < (http::Response, <>) | > | String >
 parse_outbound_response = raw, is_eof =>
    rlen = ?raw
    // Locate "\r\n\r\n" header terminator
@@ -1564,6 +1685,7 @@ parse_outbound_response = raw, is_eof =>
    status_line = raw(0..status_line_end)
    !str::starts_with(status_line, "HTTP/1.") || ?status_line < 12
       | --| <- "Invalid upstream HTTP status line" +>
+   is_http11 = status_line(7) == '1
    d0 = status_line(9) - '0
    d1 = status_line(10) - '0
    d2 = status_line(11) - '0
@@ -1573,6 +1695,8 @@ parse_outbound_response = raw, is_eof =>
    // Parse headers
    hdrs = http::Headers()
    content_len' = -1
+   conn_close' = <->
+   conn_keep' = <->
    pos' = line_end' < 0 | hdr_end' | line_end' + 2
    0.. @
       pos' !< hdr_end' | -->
@@ -1594,13 +1718,19 @@ parse_outbound_response = raw, is_eof =>
             hname = str::trim(hline(0..colon'))
             hval = str::trim(hline(colon' + 1..))
             hdrs += (hname, hval)
-            str::lower(hname) == "content-length"
+            lname = str::lower(hname)
+            lname == "content-length"
                |
                   handler::parse_int_strict(hval)
                      | cl =>
                         cl < 0 | --| <- "Negative upstream Content-Length" +>
                         content_len' = cl
                      | --| <- "Malformed upstream Content-Length" +>
+            lname == "connection"
+               |
+                  lval = str::lower(hval)
+                  str::contains(lval, "close") | conn_close' = <+>
+                  str::contains(lval, "keep-alive") | conn_keep' = <+>
       pos' = nl' + 2
    avail_body = rlen - body_start
    content_len' !< 0
@@ -1616,7 +1746,8 @@ parse_outbound_response = raw, is_eof =>
             headers = hdrs,
             body = (content_len' == 0 | http::ResponseBody(Empty) | http::ResponseBody(Bytes, body_str))
          )
-         <+ <+ res +> ->
+         can_keep = !is_eof && avail_body == content_len' && !conn_close' && (is_http11 || conn_keep')
+         <+ <+ (res, can_keep) +> ->
       |
          !is_eof | --| <+ <--> ->
          body_str = avail_body > 0 | raw(body_start..rlen) | ""
@@ -1625,7 +1756,7 @@ parse_outbound_response = raw, is_eof =>
             headers = hdrs,
             body = (avail_body == 0 | http::ResponseBody(Empty) | http::ResponseBody(Bytes, body_str))
          )
-         <+ <+ res +> ->
+         <+ <+ (res, <->) +> ->
 
 submit_outbound_connect_poll: Worker, conn::Connection => <>
 submit_outbound_connect_poll = w, c =>
@@ -1986,38 +2117,37 @@ start_task_step = w, c, head, site_host, route_name, step =>
                start_task_step(w, c, head, site_host, route_name, next_step)
                --|
          ip_u32 = ip_opt.expect("missing ip opt")
-         // SOCK_STREAM (1) | SOCK_NONBLOCK (0o4000) | SOCK_CLOEXEC (0o2000000)
-         sock_type = net::SOCK_STREAM .|. 0o4000 .|. 0o2000000
-         sfd = cabi::c_int(libc::socket(net::AF_INET, sock_type, net::IPPROTO_TCP))
-         sfd < 0
+         now_sec = conn::monotonic_sec!
+         pooled_fd = outbound_pool_take(w, ip_u32, req.port, now_sec)
+         sfd' = -1
+         connected' = <->
+         reused' = <->
+         pooled_fd !< 0
             |
-               next_step = spec.next(handler::OutboundOutcome(ConnectError, "Outbound socket creation failed"))
-               start_task_step(w, c, head, site_host, route_name, next_step)
-               --|
-         net::set_nodelay(sfd, <+>)
-         addr = net::SockAddrIn(
-            net::sin_fam_inet!,
-            u16(net::htons(req.port)),
-            net::in_addr_u32(ip_u32),
-            0u64
-         )
-         rc = cabi::c_int(libc::connect(sfd, &addr, 16))
-         err_no = rc < 0 | libc::errno! | 0
-         (rc < 0 && err_no != EINPROGRESS)
+               sfd' = pooled_fd
+               connected' = <+>
+               reused' = <+>
             |
-               libc::close(sfd)
-               next_step = spec.next(handler::OutboundOutcome(ConnectError, "Outbound connect failed immediately"))
-               start_task_step(w, c, head, site_host, route_name, next_step)
-               --|
+               open_outbound_socket(ip_u32, req.port)
+                  | pair =>
+                     sfd' = pair.0
+                     connected' = pair.1
+                  | oerr =>
+                     next_step = spec.next(handler::OutboundOutcome(ConnectError, oerr))
+                     start_task_step(w, c, head, site_host, route_name, next_step)
+                     --|
          serialize_outbound_request(req, c.outbound_out_buf)
          c.outbound_out_pos = 0
          ob_in = c.outbound_in_buf
          mem::clear(ob_in)
          timeout_ms = req.timeout_ms > 0 | req.timeout_ms | 5000
          deadline_ms = conn::monotonic_ms! + timeout_ms
-         conn::conn_suspend_task(c, sfd, deadline_ms, spec.next, spec.cleanup)
+         c.outbound_ip_u32 = ip_u32
+         c.outbound_port = req.port
+         c.outbound_reused = reused'
+         conn::conn_suspend_task(c, sfd', deadline_ms, spec.next, spec.cleanup)
          w.outbound_count = w.outbound_count + 1
-         queued = rc == 0
+         queued = connected'
             | submit_outbound_send(w, c)
             | submit_outbound_connect_poll(w, c)
          !queued
@@ -2197,6 +2327,27 @@ handle_outbound_connect = w, cid, res =>
                   | cerr => handle_pg_error(w, c, cerr)
       | --|
 
+// Transparently retries once on a fresh TCP socket if a reused keep-alive socket
+// was closed by the upstream before delivering any response bytes.
+retry_stale_outbound: Worker, conn::Connection => <>
+retry_stale_outbound = w, c =>
+   !c.outbound_reused || c.outbound_ip_u32 == 0 || c.outbound_port !> 0 | --| <->
+   c.outbound_fd !< 0
+      |
+         libc::close(c.outbound_fd)
+         c.outbound_fd = -1
+   c.outbound_reused = <->
+   open_outbound_socket(c.outbound_ip_u32, c.outbound_port)
+      | pair =>
+         c.outbound_fd = pair.0
+         c.outbound_out_pos = 0
+         ob_in = c.outbound_in_buf
+         mem::clear(ob_in)
+         pair.1
+            | submit_outbound_send(w, c)
+            | submit_outbound_connect_poll(w, c)
+      | <->
+
 handle_outbound_send: Worker, Int, Int => ()
 handle_outbound_send = w, cid, bytes_sent =>
    c_opt = conn::table_complete_outbound(w.conns, cid)
@@ -2207,6 +2358,7 @@ handle_outbound_send = w, cid, bytes_sent =>
             |
                bytes_sent !> 0
                   |
+                     retry_stale_outbound(w, c) | --|
                      resume_outbound_task(w, c, handler::OutboundOutcome(ConnectError, "Upstream send failed"))
                      --|
                c.outbound_out_pos = c.outbound_out_pos + bytes_sent
@@ -2239,8 +2391,10 @@ handle_outbound_recv = w, cid, bytes_read =>
             |
                bytes_read < 0
                   |
+                     (?c.outbound_in_buf == 0 && retry_stale_outbound(w, c)) | --|
                      resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Upstream recv failed"))
                      --|
+               (bytes_read == 0 && ?c.outbound_in_buf == 0 && retry_stale_outbound(w, c)) | --|
                prev = mem::set_current(c.req_arena_val.raw)
                bytes_read > 0
                   |
@@ -2258,9 +2412,16 @@ handle_outbound_recv = w, cid, bytes_read =>
                parsed_res = parse_outbound_response(raw_str, is_eof)
                mem::set_current(prev)
                parsed_res
-                  | opt_resp =>
-                     opt_resp
-                        | resp =>
+                  | opt_pair =>
+                     opt_pair
+                        | pair =>
+                           resp = pair.0
+                           can_keep = pair.1
+                           (can_keep && c.outbound_fd !< 0 && c.outbound_pending_ops == 0)
+                              |
+                                 keep_fd = c.outbound_fd
+                                 c.outbound_fd = -1
+                                 outbound_pool_put(w, keep_fd, c.outbound_ip_u32, c.outbound_port, conn::monotonic_sec!)
                            resume_outbound_task(w, c, handler::OutboundOutcome(Response, resp))
                         |
                            !submit_outbound_recv(w, c)

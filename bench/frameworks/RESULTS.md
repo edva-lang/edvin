@@ -25,16 +25,16 @@ Raw JSON: [results/latest.json](results/latest.json) · Reproducible Nushell run
 
 | Workload | Edvin (Edva) | Elysia (Bun) | Atreugo (Go) | ntex (Rust) |
 | --- | ---: | ---: | ---: | ---: |
-| **`plaintext`** (`GET /plaintext`) | **138,715 rps** (`0.214 / 0.549 ms`) | 79,472 rps (`0.376 / 0.852 ms`) | 93,539 rps (`0.325 / 0.777 ms`) | 120,722 rps (`0.253 / 0.615 ms`) |
-| **`json_valid`** (`POST /api/validate`, 200) | **120,728 rps** (`0.244 / 0.616 ms`) | 60,673 rps (`0.507 / 1.102 ms`) | 65,690 rps (`0.469 / 1.027 ms`) | 97,184 rps (`0.314 / 0.663 ms`) |
-| **`json_422`** (`POST /api/validate`, 422) | **113,987 rps** (`0.259 / 0.625 ms`) | 57,805 rps (`0.533 / 1.157 ms`) | 65,068 rps (`0.475 / 1.045 ms`) | 99,446 rps (`0.306 / 0.663 ms`) |
-| **`streaming_sse`** (`GET /events`) | **135,628 rps** (`0.218 / 0.587 ms`) | 73,076 rps (`0.418 / 0.915 ms`) | 89,045 rps (`0.342 / 0.809 ms`) | 116,245 rps (`0.263 / 0.639 ms`) |
-| **`outbound_http`** (`GET /proxy`) | 24,487 rps (`1.294 / 1.501 ms`) | **54,640 rps** (`0.531 / 1.355 ms`) | 26,442 rps (`1.125 / 2.424 ms`) | 37,486 rps (`0.865 / 1.039 ms`) |
-| **`auth_sql`** (`GET /api/notes`, Basic + SQLite) | 58,977 rps (`0.524 / 0.820 ms`) | 47,777 rps (`0.647 / 1.376 ms`) | 20,531 rps (`1.536 / 3.284 ms`) | **69,362 rps** (`0.457 / 0.766 ms`) |
-| **`ssr`** (`GET /ssr`, SQLite + HTML) | **66,088 rps** (`0.468 / 0.740 ms`) | 40,411 rps (`0.768 / 1.632 ms`) | 14,661 rps (`2.184 / 4.432 ms`) | 61,030 rps (`0.514 / 0.824 ms`) |
+| **`plaintext`** (`GET /plaintext`) | **139,180 rps** (`0.213 / 0.547 ms`) | 79,472 rps (`0.376 / 0.852 ms`) | 93,539 rps (`0.325 / 0.777 ms`) | 120,722 rps (`0.253 / 0.615 ms`) |
+| **`json_valid`** (`POST /api/validate`, 200) | **120,926 rps** (`0.243 / 0.616 ms`) | 60,673 rps (`0.507 / 1.102 ms`) | 65,690 rps (`0.469 / 1.027 ms`) | 97,184 rps (`0.314 / 0.663 ms`) |
+| **`json_422`** (`POST /api/validate`, 422) | **113,905 rps** (`0.259 / 0.630 ms`) | 57,805 rps (`0.533 / 1.157 ms`) | 65,068 rps (`0.475 / 1.045 ms`) | 99,446 rps (`0.306 / 0.663 ms`) |
+| **`streaming_sse`** (`GET /events`) | **135,999 rps** (`0.217 / 0.580 ms`) | 73,076 rps (`0.418 / 0.915 ms`) | 89,045 rps (`0.342 / 0.809 ms`) | 116,245 rps (`0.263 / 0.639 ms`) |
+| **`outbound_http`** (`GET /proxy`) | **60,223 rps** (`0.400 / 4.566 ms`) | 54,640 rps (`0.531 / 1.355 ms`) | 26,442 rps (`1.125 / 2.424 ms`) | 37,486 rps (`0.865 / 1.039 ms`) |
+| **`auth_sql`** (`GET /api/notes`, Basic + SQLite) | 59,088 rps (`0.527 / 0.744 ms`) | 47,777 rps (`0.647 / 1.376 ms`) | 20,531 rps (`1.536 / 3.284 ms`) | **69,362 rps** (`0.457 / 0.766 ms`) |
+| **`ssr`** (`GET /ssr`, SQLite + HTML) | **66,648 rps** (`0.467 / 0.714 ms`) | 40,411 rps (`0.768 / 1.632 ms`) | 14,661 rps (`2.184 / 4.432 ms`) | 61,030 rps (`0.514 / 0.824 ms`) |
 | **Error rate** | `0.00%` | `0.00%` | `0.00%` | `0.00%` |
 
-*(Latencies shown as `p50 / p99 ms`. Full 4-framework back-to-back run after `DVA-127`, `DVA-128`, and `DVA-129` fixes.)*
+*(Latencies shown as `p50 / p99 ms`. Edvin updated after `DVA-127`, `DVA-128`, `DVA-129`, and `DVA-130` outbound keep-alive pool.)*
 
 ---
 
@@ -82,6 +82,7 @@ Raw JSON: [results/latest.json](results/latest.json) · Reproducible Nushell run
    - **`DVA-127` (Persistent per-worker SQLite)**: Added fork-safe `sqlite::SqlitePool` (`@db/sqlite`) and fixed `acquire_sqlite_stmt` to update `last_used` in-place and store cached statement keys in `global_arena`. `auth_sql` jumped `1,863 → 59,155 rps` (1w) and `135,511 rps` (4w, beating ntex's `103,529 rps`), and `ssr` jumped `1,451 → 66,994 rps` (46.2x).
    - **`DVA-128` (Zero global-arena leak on hot path)**: Eliminated per-request value-record return boxing of `conn::request_arena(c)` (`mem::Arena` `{ ptr, i64 }`) in `handle_recv`, `handle_send`, and `conn_reset_for_next` by reading `c.req_arena_val` directly. 1w RSS dropped from `27.9–89.2 MiB` (linear growth) to a flat `7.8–10.3 MiB`.
    - **`DVA-129` (Sub-second outbound HTTP timeouts)**: Added millisecond-resolution `worker_next_deadline_ms` / `server_next_deadline_ms` and post-wait outbound timeout checks in `process_workers::run_loop`. `/proxy-slow` now returns `504: 64` at `150.8 ms`.
+   - **`DVA-130` (Per-worker outbound HTTP/1.1 keep-alive pool)**: Added a bounded 64-slot per-worker keep-alive pool keyed by `(ipv4, port)` with `MSG_PEEK` liveness checks, 30s idle TTL, automatic single retry on stale pooled sockets, and clean drain/close teardown. `outbound_http` jumped `24,487 → 60,223 rps` (`p50 1.294 → 0.400 ms`, #1 overall ahead of Elysia `54,640 rps` and ntex `37,486 rps`).
 
 ## 6. Regression Thresholds (Observed-Variance Baseline)
 
