@@ -1,6 +1,6 @@
 # DVA-92 Realistic Framework Benchmarks (`edvin` vs Elysia, Atreugo, ntex)
 
-Generated: `2026-11-26T22:34:02Z` on `sholl` (`Intel Core i5-10600KF`, 6 cores / 12 threads) with separate LAN load host `xigu.local` (`192.168.22.202` → `192.168.1.71`, `0.36 ms` LAN RTT).
+Generated: `2026-11-27T10:03:14Z` on `sholl` (`Intel Core i5-10600KF`, 6 cores / 12 threads) with separate LAN load host `xigu.local` (`192.168.22.202` → `192.168.1.71`, `0.36 ms` LAN RTT).
 
 ## Test Configuration & Pinned Toolchains
 
@@ -25,16 +25,16 @@ Raw JSON: [results/latest.json](results/latest.json) · Reproducible Nushell run
 
 | Workload | Edvin (Edva) | Elysia (Bun) | Atreugo (Go) | ntex (Rust) |
 | --- | ---: | ---: | ---: | ---: |
-| **`plaintext`** (`GET /plaintext`) | **138,471 rps** (`0.214 / 0.561 ms`) | 80,595 rps (`0.372 / 0.839 ms`) | 93,415 rps (`0.326 / 0.782 ms`) | 120,883 rps (`0.251 / 0.623 ms`) |
-| **`json_valid`** (`POST /api/validate`, 200) | **120,373 rps** (`0.245 / 0.619 ms`) | 60,358 rps (`0.510 / 1.109 ms`) | 66,303 rps (`0.467 / 1.022 ms`) | 98,126 rps (`0.311 / 0.663 ms`) |
-| **`json_422`** (`POST /api/validate`, 422) | **113,407 rps** (`0.260 / 0.621 ms`) | 58,886 rps (`0.524 / 1.145 ms`) | 65,385 rps (`0.471 / 1.046 ms`) | 98,276 rps (`0.310 / 0.653 ms`) |
-| **`streaming_sse`** (`GET /events`) | **135,433 rps** (`0.217 / 0.579 ms`) | 73,206 rps (`0.416 / 0.914 ms`) | 89,829 rps (`0.339 / 0.807 ms`) | 115,682 rps (`0.265 / 0.627 ms`) |
-| **`outbound_http`** (`GET /proxy`) | 24,804 rps (`1.279 / 1.439 ms`) | **54,318 rps** (`0.533 / 1.368 ms`) | 26,519 rps (`1.126 / 2.439 ms`) | 37,004 rps (`0.876 / 1.045 ms`) |
-| **`auth_sql`** (`GET /api/notes`, Basic + SQLite) | 59,155 rps (`0.526 / 0.753 ms`) | 46,584 rps (`0.662 / 1.407 ms`) | 20,249 rps (`1.561 / 3.310 ms`) | **67,986 rps** (`0.465 / 0.780 ms`) |
-| **`ssr`** (`GET /ssr`, SQLite + HTML) | 66,994 rps (`0.465 / 0.722 ms`) | 39,551 rps (`0.784 / 1.673 ms`) | 14,565 rps (`2.192 / 4.493 ms`) | **67,160 rps** (`0.470 / 0.773 ms`) |
+| **`plaintext`** (`GET /plaintext`) | **138,715 rps** (`0.214 / 0.549 ms`) | 79,472 rps (`0.376 / 0.852 ms`) | 93,539 rps (`0.325 / 0.777 ms`) | 120,722 rps (`0.253 / 0.615 ms`) |
+| **`json_valid`** (`POST /api/validate`, 200) | **120,728 rps** (`0.244 / 0.616 ms`) | 60,673 rps (`0.507 / 1.102 ms`) | 65,690 rps (`0.469 / 1.027 ms`) | 97,184 rps (`0.314 / 0.663 ms`) |
+| **`json_422`** (`POST /api/validate`, 422) | **113,987 rps** (`0.259 / 0.625 ms`) | 57,805 rps (`0.533 / 1.157 ms`) | 65,068 rps (`0.475 / 1.045 ms`) | 99,446 rps (`0.306 / 0.663 ms`) |
+| **`streaming_sse`** (`GET /events`) | **135,628 rps** (`0.218 / 0.587 ms`) | 73,076 rps (`0.418 / 0.915 ms`) | 89,045 rps (`0.342 / 0.809 ms`) | 116,245 rps (`0.263 / 0.639 ms`) |
+| **`outbound_http`** (`GET /proxy`) | 24,487 rps (`1.294 / 1.501 ms`) | **54,640 rps** (`0.531 / 1.355 ms`) | 26,442 rps (`1.125 / 2.424 ms`) | 37,486 rps (`0.865 / 1.039 ms`) |
+| **`auth_sql`** (`GET /api/notes`, Basic + SQLite) | 58,977 rps (`0.524 / 0.820 ms`) | 47,777 rps (`0.647 / 1.376 ms`) | 20,531 rps (`1.536 / 3.284 ms`) | **69,362 rps** (`0.457 / 0.766 ms`) |
+| **`ssr`** (`GET /ssr`, SQLite + HTML) | **66,088 rps** (`0.468 / 0.740 ms`) | 40,411 rps (`0.768 / 1.632 ms`) | 14,661 rps (`2.184 / 4.432 ms`) | 61,030 rps (`0.514 / 0.824 ms`) |
 | **Error rate** | `0.00%` | `0.00%` | `0.00%` | `0.00%` |
 
-*(Latencies shown as `p50 / p99 ms`. Edvin numbers updated after `DVA-127`, `DVA-128`, and `DVA-129` fixes.)*
+*(Latencies shown as `p50 / p99 ms`. Full 4-framework back-to-back run after `DVA-127`, `DVA-128`, and `DVA-129` fixes.)*
 
 ---
 
@@ -42,10 +42,10 @@ Raw JSON: [results/latest.json](results/latest.json) · Reproducible Nushell run
 
 | Framework | `plaintext` 1w → 2w → 4w (rps) | `auth_sql` 1w → 2w → 4w (rps) | Peak RSS 1w → 4w |
 | --- | --- | --- | --- |
-| **Edvin** | **138,471 → 196,947 → 198,351** | **59,155 → 96,235 → 135,511** | **7.8–10.3 MiB → 28.7 MiB** |
-| **Elysia (Bun)** | 80,595 → 81,262 → 80,566 | 46,584 → 47,268 → 47,640 | 58.3–79.4 MiB → 66.4 MiB |
-| **Atreugo (Go)** | 93,415 → 165,938 → 190,467 | 20,249 → 29,527 → 44,443 | 14.0–21.3 MiB → 29.3 MiB |
-| **ntex (Rust)** | 120,883 → 192,007 → 196,808 | 67,986 → 100,918 → 103,529 | 9.3–10.9 MiB → **9.5 MiB** |
+| **Edvin** | **138,715 → 195,508 → 198,885** | **58,977 → 97,141 → 138,888** | **7.7–10.3 MiB** → 29.1 MiB |
+| **Elysia (Bun)** | 79,472 → 81,436 → 80,220 | 47,777 → 47,352 → 47,443 | 56.7–76.7 MiB → 65.0 MiB |
+| **Atreugo (Go)** | 93,539 → 164,128 → 189,764 | 20,531 → 29,169 → 43,951 | 13.7–21.0 MiB → 29.0 MiB |
+| **ntex (Rust)** | 120,722 → 189,565 → 196,083 | 69,362 → 99,463 → 103,955 | 9.2–10.8 MiB → **9.4 MiB** |
 
 ---
 
@@ -53,12 +53,12 @@ Raw JSON: [results/latest.json](results/latest.json) · Reproducible Nushell run
 
 | Framework | LAN `plaintext` (rps / p50) | LAN `auth_sql` (rps / p50) |
 | --- | ---: | ---: |
-| **Edvin** | 23,798 rps (`0.883 ms`) | **21,482 rps** (`0.955 ms`) |
-| **Elysia** | **24,169 rps** (`0.858 ms`) | 21,406 rps (`0.959 ms`) |
-| **Atreugo** | 20,364 rps (`0.933 ms`) | 20,957 rps (`1.153 ms`) |
-| **ntex** | 18,119 rps (`0.991 ms`) | 15,989 rps (`1.127 ms`) |
+| **Edvin** | 22,954 rps (`0.895 ms`) | **22,496 rps** (`0.932 ms`) |
+| **Elysia** | **23,476 rps** (`0.875 ms`) | 22,404 rps (`0.911 ms`) |
+| **Atreugo** | 20,624 rps (`0.969 ms`) | 20,592 rps (`1.130 ms`) |
+| **ntex** | 23,342 rps (`0.883 ms`) | 21,080 rps (`0.969 ms`) |
 
-*(LAN plaintext ceiling is bounded by `xigu.local`'s 4-core client + 1 GbE link at ~24k rps.)*
+*(LAN plaintext ceiling is bounded by `xigu.local`'s 4-core client + 1 GbE link at ~23.5k rps.)*
 
 ---
 
@@ -66,10 +66,10 @@ Raw JSON: [results/latest.json](results/latest.json) · Reproducible Nushell run
 
 | Framework | Slow-Header `/health` Latency | Slow-Header Disconnected (<6.5s) | Stalled Upstream (`/proxy-slow`, 150ms deadline) |
 | --- | ---: | :---: | --- |
-| **Edvin** | `0.28 ms` | **Yes** (`time_to_complete_headers = 3s`) | **`504: 64`** (`150.8 ms`) |
-| **Elysia** | `0.32 ms` | No | `504: 64` |
-| **Atreugo** | `0.27 ms` | No | `504: 64` |
-| **ntex** | `0.26 ms` | No | `504: 64` |
+| **Edvin** | `0.27 ms` | **Yes** (`time_to_complete_headers = 3s`) | **`504: 64`** (`150.8 ms`) |
+| **Elysia** | `0.29 ms` | No | `504: 64` |
+| **Atreugo** | `0.30 ms` | No | `504: 64` |
+| **ntex** | `0.27 ms` | No | `504: 64` |
 
 ---
 
