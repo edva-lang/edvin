@@ -40,22 +40,20 @@ seed_db = cfg =>
    sqlite::sqlite_close(conn)
    <+ <+> ->
 
-read_board: sqlite::SqliteConfig => < types::Board | db_types::DbError >
-read_board = cfg =>
-   conn = sqlite::sqlite_open_with(cfg)--!
+read_board: sqlite::SqlitePool => < types::Board | db_types::DbError >
+read_board = pool =>
+   conn = sqlite::sqlite_pool_get(pool)--!
    res = sqlite::sqlite_query(conn, "SELECT id, title, body FROM notes ORDER BY id ASC LIMIT 10")
-   out = res
+   res
       | q =>
          db_types::decode_rows(types::Note, q.rows)
             | rows => <+ types::Board(rows, ?rows) ->
             | err => <- err +>
       | err => <- err +>
-   sqlite::sqlite_close(conn)
-   out
 
-check_auth: handler::OwnedRequest => <>
-check_auth = req =>
-   handler::owned_basic_auth(req)
+check_auth: handler::RequestContext => <>
+check_auth = ctx =>
+   handler::basic_auth(ctx)
       | creds => crypto::ct_eq(creds.0, BENCH_USER) && crypto::ct_eq(creds.1, BENCH_PASS)
       | <->
 
@@ -84,18 +82,18 @@ validate_handler = ctx =>
          res = http::ok_json(contract::encode_contract_error(contract::err_bad_request("invalid json")))
          <+ res(status = 400) ->
 
-notes_blocking: sqlite::SqliteConfig => handler::BlockingHandler
-notes_blocking = db_cfg => req =>
-   !check_auth(req) | --| unauthorized!
-   read_board(db_cfg)
-      | board => edvin::ok_json_val(board)
-      | err => http::response_error(503, "db error: ${err.code}")
+notes_h: sqlite::SqlitePool => (handler::RequestContext => < http::Response | http::HttpError >)
+notes_h = pool => ctx =>
+   !check_auth(ctx) | --| <+ unauthorized! ->
+   read_board(pool)
+      | board => <+ edvin::ok_json_val(board) ->
+      | err => <+ http::response_error(503, "db error: ${err.code}") ->
 
-ssr_blocking: sqlite::SqliteConfig => handler::BlockingHandler
-ssr_blocking = db_cfg => _req =>
-   read_board(db_cfg)
-      | board => edvin::ok_html(board_tpl::render(board))
-      | err => http::response_error(503, "db error: ${err.code}")
+ssr_h: sqlite::SqlitePool => (handler::RequestContext => < http::Response | http::HttpError >)
+ssr_h = pool => _ctx =>
+   read_board(pool)
+      | board => <+ edvin::ok_html(board_tpl::render(board)) ->
+      | err => <+ http::response_error(503, "db error: ${err.code}") ->
 
 proxy_next: handler::OutboundOutcome => handler::TaskStep
 proxy_next = outc =>
@@ -145,6 +143,7 @@ run = !=>
          io::err("SQLite seed failed: ${err.message}")
          --| 1
 
+   pool = sqlite::sqlite_pool(db_cfg)
    limits = config::default_limits!
    a = edvin::app(host, port)
       $> edvin::with_limits(limits(
@@ -157,8 +156,8 @@ run = !=>
       $> edvin::get("/health", health_h)
       $> edvin::get("/plaintext", plaintext_h)
       $> edvin::post("/api/validate", validate_handler)
-      $> edvin::get_blocking("/api/notes", notes_blocking(db_cfg))
-      $> edvin::get_blocking("/ssr", ssr_blocking(db_cfg))
+      $> edvin::get("/api/notes", notes_h(pool))
+      $> edvin::get("/ssr", ssr_h(pool))
       $> edvin::get_task("/proxy", proxy_task(up_port, "/fast", 2000))
       $> edvin::get_task("/proxy-slow", proxy_task(up_port, "/slow?ms=600", 150))
       $> edvin::get("/events", events_h)

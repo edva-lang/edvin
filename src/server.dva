@@ -104,7 +104,7 @@ server_step = srv, wait_nr =>
       total_cqes' = total_cqes' + worker::worker_step(w, wait_nr)
    total_cqes'
 
-// Earliest pending deadline across all workers, or -1 if none.
+// Earliest pending deadline (monotonic seconds) across all workers, or -1 if none.
 server_next_deadline: Server, Int => Int
 server_next_deadline = srv, now =>
    next' = -1
@@ -116,14 +116,31 @@ server_next_deadline = srv, now =>
             due < next' | next' = due
    next'
 
+// Earliest pending deadline (monotonic milliseconds) across all workers, or -1 if none.
+server_next_deadline_ms: Server, Int => Int
+server_next_deadline_ms = srv, now_ms =>
+   next' = -1
+   srv.workers @ w =>
+      due = worker::worker_next_deadline_ms(w, now_ms)
+      due !< 0
+         |
+            next' < 0 | next' = due
+            due < next' | next' = due
+   next'
+
+server_has_outbound: Server => <>
+server_has_outbound = srv =>
+   srv.workers @ w =>
+      worker::worker_has_outbound(w) | --| <+>
+   <->
+
 // Blocks until any worker has completion activity or the earliest pending
 // deadline arrives, whichever is first. Capped at 1 s so shutdown stays prompt.
 server_wait_deadline: Server, Int => ()
 server_wait_deadline = srv, now =>
-   next = server_next_deadline(srv, now)
-   wait_ms = next < 0 | 1000 | (next - now) * 1000
-   wait_ms > 1000 | wait_ms = 1000
-   wait_ms < 1 | wait_ms = 1
+   now_ms = conn::monotonic_ms!
+   next_ms = server_next_deadline_ms(srv, now_ms)
+   wait_ms = next_ms < 0 | 1000 | %clamp(next_ms - now_ms, 1, 1000)
    server_wait(srv, wait_ms)
 
 // Checks timeouts and deadlines across all worker connection tables.

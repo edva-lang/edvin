@@ -49,7 +49,8 @@ announce = cfg, count =>
 
 run_loop: server::Server => ()
 run_loop = srv =>
-   last_timeout' = conn::monotonic_sec!
+   last_timeout_sec' = conn::monotonic_sec!
+   last_timeout_ms' = conn::monotonic_ms!
    0.. @
       stopping | -->
       cqes = server::server_step(srv, 0)
@@ -57,12 +58,16 @@ run_loop = srv =>
          |
             stopping ::= <+>
             -->
-      now = conn::monotonic_sec!
-      cqes == 0 | server::server_wait_deadline(srv, now)
-      now != last_timeout'
+      cqes == 0 | server::server_wait_deadline(srv, conn::monotonic_sec!)
+      now_ms = conn::monotonic_ms!
+      now_sec = now_ms / 1000
+      check_sec = now_sec != last_timeout_sec'
+      check_out = server::server_has_outbound(srv) && (cqes == 0 || now_ms - last_timeout_ms' !< 10)
+      (check_sec || check_out)
          |
-            server::server_check_timeouts(srv, now)
-            last_timeout' = now
+            server::server_check_timeouts(srv, now_sec)
+            last_timeout_sec' = now_sec
+            last_timeout_ms' = now_ms
    drain_ms = %max(1, srv.config.limits.drain_timeout) * 1000
    server::server_drain(srv, drain_ms)
    server::server_close(srv)

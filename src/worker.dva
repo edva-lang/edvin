@@ -152,7 +152,7 @@ worker_metrics = w =>
       cancelled' = cancelled' + c.cancelled_tasks
       c.registered && !conn::is_closed(c)
          |
-            ast = mem::stats(conn::request_arena(c))
+            ast = mem::stats(c.req_arena_val)
             arena_used' = arena_used' + ast.bytes_allocated
             arena_cap' = arena_cap' + ast.cap
    observability::MetricsSnapshot(
@@ -855,7 +855,7 @@ handle_recv = w, cid, bytes_read =>
                conn::table_remove(w.conns, cid)
             |
                conn::conn_feed_recv_bytes(c, bytes_read)
-               prev_a = mem::set_current(conn::request_arena(c).raw)
+               prev_a = mem::set_current(c.req_arena_val.raw)
                c.is_websocket
                   | step_websocket(w, c)
                   | step_connection(w, c)
@@ -880,7 +880,7 @@ finish_file_response = w, c =>
          conn::conn_reset_for_next(c)
          ring_buf::count(c.in_buf) > 0
             |
-               prev_a = mem::set_current(conn::request_arena(c).raw)
+               prev_a = mem::set_current(c.req_arena_val.raw)
                step_connection(w, c)
                mem::set_current(prev_a)
             | submit_recv(w, c)
@@ -1046,10 +1046,10 @@ handle_send = w, cid, bytes_sent =>
                                  c.out_pos = 0
                                  c.state = conn::state_websocket
                                  c.last_active_ts = conn::monotonic_sec!
-                                 mem::restore_to(conn::request_arena(c), 0)
+                                 mem::restore_to(c.req_arena_val, 0)
                                  ring_buf::count(c.in_buf) > 0
                                     |
-                                       prev_a = mem::set_current(conn::request_arena(c).raw)
+                                       prev_a = mem::set_current(c.req_arena_val.raw)
                                        step_websocket(w, c)
                                        mem::set_current(prev_a)
                                     | submit_recv(w, c)
@@ -1059,7 +1059,7 @@ handle_send = w, cid, bytes_sent =>
                                  out = c.out_buf
                                  mem::clear(out)
                                  c.out_pos = 0
-                                 prev_a = mem::set_current(conn::request_arena(c).raw)
+                                 prev_a = mem::set_current(c.req_arena_val.raw)
                                  fill_stream_buffer(w, c)
                                  mem::set_current(prev_a)
                                  ?c.out_buf > 0
@@ -1077,7 +1077,7 @@ handle_send = w, cid, bytes_sent =>
                                              conn::conn_reset_for_next(c)
                                              ring_buf::count(c.in_buf) > 0
                                                 |
-                                                   prev_a = mem::set_current(conn::request_arena(c).raw)
+                                                   prev_a = mem::set_current(c.req_arena_val.raw)
                                                    step_connection(w, c)
                                                    mem::set_current(prev_a)
                                                 | submit_recv(w, c)
@@ -1168,35 +1168,45 @@ worker_check_timeouts = w, now =>
 // if none. Mirrors the limits applied by worker_check_timeouts.
 worker_next_deadline: Worker, Int => Int
 worker_next_deadline = w, now =>
+   next_ms = worker_next_deadline_ms(w, now * 1000)
+   next_ms < 0 | --| -1
+   (next_ms + 999) / 1000
+
+// Earliest absolute deadline (monotonic milliseconds) among live connections,
+// or -1 if none. Preserves sub-second outbound HTTP deadlines.
+worker_next_deadline_ms: Worker, Int => Int
+worker_next_deadline_ms = w, now_ms =>
    next' = -1
    w.conns.conns @ c =>
       !conn::is_closed(c)
          |
-            due' = now
+            due' = now_ms
             c.state
                 [ReadingHead]
                    is_idle = c.requests_served > 0 && ring_buf::count(c.in_buf) == 0
-                   due' = is_idle
+                   due_s = is_idle
                       | c.last_active_ts + w.config.limits.keep_alive_idle_timeout
                       | c.header_started_ts + w.config.limits.time_to_complete_headers
+                   due' = due_s * 1000
                 [ReadingBody]
-                   due' = c.last_active_ts + w.config.limits.body_no_progress_timeout
+                   due' = (c.last_active_ts + w.config.limits.body_no_progress_timeout) * 1000
                 [WaitingHandler]
                    c.task_state [Suspended] && c.outbound_deadline_ms > 0
-                      |
-                         due' = (c.outbound_deadline_ms + 999) / 1000
-                      |
-                         due' = c.job_started_ts + w.config.limits.blocking_handler_deadline
+                      | due' = c.outbound_deadline_ms
+                      | due' = (c.job_started_ts + w.config.limits.blocking_handler_deadline) * 1000
                 [WritingResponse]
                    w_lim = (c.stream_active || c.file_remaining > 0)
                       | w.config.limits.body_no_progress_timeout
                       | w.config.limits.time_to_complete_headers
-                   due' = c.last_active_ts + w_lim
+                   due' = (c.last_active_ts + w_lim) * 1000
                 [WebSocket]
-                   due' = c.last_active_ts + w.config.limits.keep_alive_idle_timeout
+                   due' = (c.last_active_ts + w.config.limits.keep_alive_idle_timeout) * 1000
             next' < 0 | next' = due'
             due' < next' | next' = due'
    next'
+
+worker_has_outbound: Worker => <>
+worker_has_outbound = w => w.outbound_count > 0
 
 // Reaps and dispatches ready completions without waiting or heap allocation.
 // Returns count of CQEs handled.
@@ -1464,7 +1474,7 @@ handle_job: Worker, Int, Int => ()
 handle_job = w, cid, n =>
    found = conn::table_complete(w.conns, cid)
    found | c =>
-      prev = mem::set_current(conn::request_arena(c).raw)
+      prev = mem::set_current(c.req_arena_val.raw)
       n !> 0
          | job_error(w, c, 500)
          |
@@ -1694,7 +1704,7 @@ finish_pg_query_task = w, c, res, force_evict =>
    next_fn = c.pg_query_next
    release_pg_slot_and_wake(w, c, force_evict)
    c.task_state = conn::task_state_active
-   prev = mem::set_current(conn::request_arena(c).raw)
+   prev = mem::set_current(c.req_arena_val.raw)
    site = find_site(w, c, c.parser.head)
    next_step = next_fn(res)
    start_task_step(w, c, c.parser.head, site.host, "pg_query", next_step)
@@ -1706,7 +1716,7 @@ finish_pg_tx_task = w, c, next_step, force_evict =>
    w.outbound_count > 0 | w.outbound_count = w.outbound_count - 1
    release_pg_slot_and_wake(w, c, force_evict)
    c.task_state = conn::task_state_active
-   prev = mem::set_current(conn::request_arena(c).raw)
+   prev = mem::set_current(c.req_arena_val.raw)
    site = find_site(w, c, c.parser.head)
    start_task_step(w, c, c.parser.head, site.host, "pg_tx", next_step)
    mem::set_current(prev)
@@ -1718,7 +1728,7 @@ finish_pg_tx_error = w, c, err, force_evict =>
    err_fn = c.pg_tx_on_error
    release_pg_slot_and_wake(w, c, force_evict)
    c.task_state = conn::task_state_active
-   prev = mem::set_current(conn::request_arena(c).raw)
+   prev = mem::set_current(c.req_arena_val.raw)
    site = find_site(w, c, c.parser.head)
    next_step = err_fn(err)
    start_task_step(w, c, c.parser.head, site.host, "pg_tx", next_step)
@@ -1884,7 +1894,7 @@ drive_pg_slot = w, c =>
                advance_pg_tx_step(w, c, pgc, c.pg_tx_step)
             [TxQuery]
                qnext = c.pg_tx_query_next
-               prev = mem::set_current(conn::request_arena(c).raw)
+               prev = mem::set_current(c.req_arena_val.raw)
                next_tx_step = qnext(exec_res)
                mem::set_current(prev)
                c.pg_tx_step = next_tx_step
@@ -2131,7 +2141,7 @@ resume_outbound_task = w, c, outcome =>
    next_fn = c.outbound_next
    retire_current_outbound_fd(c)
    c.task_state = conn::task_state_active
-   prev = mem::set_current(conn::request_arena(c).raw)
+   prev = mem::set_current(c.req_arena_val.raw)
    site = find_site(w, c, c.parser.head)
    next_step = next_fn(outcome)
    start_task_step(w, c, c.parser.head, site.host, "task", next_step)
@@ -2231,7 +2241,7 @@ handle_outbound_recv = w, cid, bytes_read =>
                   |
                      resume_outbound_task(w, c, handler::OutboundOutcome(ProtocolError, "Upstream recv failed"))
                      --|
-               prev = mem::set_current(conn::request_arena(c).raw)
+               prev = mem::set_current(c.req_arena_val.raw)
                bytes_read > 0
                   |
                      rb = c.recv_buf

@@ -146,6 +146,7 @@ default_db_error = db_types::err_protocol("No error")
    ws_closing: <>,
    ws_cb: (String => < String | >),
    req_arena: < mem::Arena | >,
+   req_arena_val: mem::Arena,
    // DVA-84 / DVA-85: request/task ownership, cancellation-safe lifetimes, and outbound I/O state
    task_gen: Int,
    task_state: TaskState,
@@ -235,6 +236,7 @@ conn_new = fd, cid, in_cap, limits =>
    arena_cap < (1 .<. 26) | arena_cap = 1 .<. 26
    arena_mem = mem::try_arena(arena_cap)
    !<>(arena_mem) | --| <- "Failed to allocate connection arena" +>
+   arena_val = arena_mem.expect("Failed to allocate connection arena")
    <+ (
       fd = fd,
       conn_id = cid,
@@ -263,6 +265,7 @@ conn_new = fd, cid, in_cap, limits =>
       ws_closing = <->,
       ws_cb = noop_ws_cb,
       req_arena = arena_mem,
+      req_arena_val = arena_val,
       task_gen = 0,
       task_state = task_state_idle,
       task_cleanup = <-->,
@@ -488,7 +491,7 @@ reset_output = c =>
 
 // Resets connection state to receive the next keep-alive request.
 request_arena: Connection => mem::Arena
-request_arena = c => c.req_arena.expect("active connection requires a request arena")
+request_arena = c => c.req_arena_val
 
 conn_reset_for_next: Connection => ()
 conn_reset_for_next = c =>
@@ -516,9 +519,9 @@ conn_reset_for_next = c =>
       |
          // Do not retain the physical pages of a large upload/response on keep-alive.
          c.parser.body_consumed > 65536 || ?c.out_buf > 65536 || ?c.outbound_in_buf > 65536
-            | mem::release(request_arena(c))
-         mem::restore_to(request_arena(c), 0)
-   prev_a = mem::set_current(request_arena(c).raw)
+            | mem::release(c.req_arena_val)
+         mem::restore_to(c.req_arena_val, 0)
+   prev_a = mem::set_current(c.req_arena_val.raw)
    parser::reset_for_next(c.parser)
    mem::set_current(prev_a)
    reset_output(c)
@@ -571,8 +574,8 @@ conn_close = c =>
    c.pending_ops == 0 && c.outbound_pending_ops == 0 && <>(c.req_arena)
       |
          c.parser.body_consumed > 65536 || ?c.out_buf > 65536 || ?c.outbound_in_buf > 65536
-            | mem::release(request_arena(c))
-         mem::restore_to(request_arena(c), 0)
+            | mem::release(c.req_arena_val)
+         mem::restore_to(c.req_arena_val, 0)
 
 // Final teardown only, after removal and retirement of every kernel operation.
 // Ordinary connection closure keeps the arena for slot reuse.
@@ -580,7 +583,7 @@ conn_destroy: Connection => ()
 conn_destroy = c =>
    c.registered || c.pending_ops > 0 || c.outbound_pending_ops > 0 || !<>(c.req_arena) | --|
    conn_run_task_cleanup(c)
-   mem::destroy(request_arena(c))
+   mem::destroy(c.req_arena_val)
    c.req_arena = <-->
 
 // Feeds raw received bytes from recv_buf into the connection's circular ring buffer.
@@ -611,8 +614,8 @@ table_add = tbl, fd, in_cap, limits =>
          c.in_buf.w_head = 0
          c.in_buf.count = 0
          c.in_buf.cap < in_cap | c.in_buf = ring_buf::new(in_cap)
-         mem::restore_to(request_arena(c), 0)
-         prev_a = mem::set_current(request_arena(c).raw)
+         mem::restore_to(c.req_arena_val, 0)
+         prev_a = mem::set_current(c.req_arena_val.raw)
          parser::reset_for_next(c.parser)
          mem::set_current(prev_a)
          c.parser.limits = limits
