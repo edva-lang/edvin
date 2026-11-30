@@ -1,75 +1,10 @@
-// src/tls.dva - Direct TLS 1.2/1.3 server integration backed by OpenSSL 3 (libssl/libcrypto)
-// using non-blocking memory BIOs so TLS runs identically over io_uring and epoll (DVA-93).
+// src/tls.dva - Direct TLS 1.2/1.3 server integration delegating to `std/tls`
+// (OpenSSL 3 non-blocking memory BIOs, identical over io_uring and epoll, DVA-93 / DVA-133).
 // Apps that do not import `@edvin/tls` never link libssl or libcrypto.
 
-#use libc
-#use mem
-#use str
-#use ./cabi
+#use tls
 #use ./config
 #use ./edvin
-
-#private
-
-#foreign("ssl")
-   TLS_server_method                 : () => < Addr | >
-   SSL_CTX_new                       : (method: Addr) => < Addr | >
-   SSL_CTX_free                      : (ctx: Addr) => ()
-   SSL_CTX_ctrl                      : (ctx: Addr, cmd: i32, larg: Int, parg: < Addr | >) => Int
-   SSL_CTX_use_certificate_chain_file: (ctx: Addr, file: String) => i32
-   SSL_CTX_use_PrivateKey_file       : (ctx: Addr, file: String, ftype: i32) => i32
-   SSL_CTX_check_private_key         : (ctx: Addr) => i32
-   SSL_CTX_set_alpn_select_cb        : (ctx: Addr, cb: Addr, arg: < Addr | >) => ()
-   SSL_new                           : (ctx: Addr) => < Addr | >
-   SSL_free                          : (ssl: Addr) => ()
-   SSL_set_accept_state              : (ssl: Addr) => ()
-   SSL_set_bio                       : (ssl: Addr, rbio: Addr, wbio: Addr) => ()
-   SSL_is_init_finished              : (ssl: Addr) => i32
-   SSL_do_handshake                  : (ssl: Addr) => i32
-   SSL_read                          : (ssl: Addr, buf: Addr, num: i32) => i32
-   SSL_write                         : (ssl: Addr, buf: Addr, num: i32) => i32
-   SSL_shutdown                      : (ssl: Addr) => i32
-   SSL_get_error                     : (ssl: Addr, ret: i32) => i32
-   SSL_get0_alpn_selected            : (ssl: Addr, data_out: Addr, len_out: Addr) => ()
-
-#foreign("crypto")
-   BIO_s_mem        : () => < Addr | >
-   BIO_new          : (bio_type: Addr) => < Addr | >
-   BIO_write        : (b: Addr, data: Addr, dlen: i32) => i32
-   BIO_read         : (b: Addr, data: Addr, dlen: i32) => i32
-   BIO_ctrl_pending : (b: Addr) => Int
-
-// OpenSSL constants
-SSL_FILETYPE_PEM = 1i32
-SSL_CTRL_SET_MIN_PROTO_VERSION = 123i32
-TLS1_2_VERSION = 0x0303
-SSL_ERROR_WANT_READ = 2
-SSL_ERROR_WANT_WRITE = 3
-SSL_ERROR_ZERO_RETURN = 6
-
-// Per-session state stored behind opaque Addr passed through config::TlsHooks.
-#type TlsSession: (
-   ssl: Addr,
-   rbio: Addr,
-   wbio: Addr
-)
-
-#type(packed) SessionPtrBox (
-   ssl: Addr,
-   rbio: Addr,
-   wbio: Addr
-)
-
-drain_wbio: Addr, Builder => ()
-drain_wbio = wbio, net_out =>
-   tmp = mem::zero_buf(4096)
-   0.. @
-      pend = BIO_ctrl_pending(wbio)
-      pend !> 0 | -->
-      want = pend > 4096 | 4096 | pend
-      n = Int(BIO_read(wbio, &tmp, i32(want)))
-      n !> 0 | -->
-      net_out += tmp(0..n)
 
 #public
 
@@ -94,134 +29,21 @@ with_handshake_timeout = cfg, sec => cfg(handshake_timeout_sec = %max(1, sec))
 with_h2: TlsConfig, <> => TlsConfig
 with_h2 = cfg, enabled => cfg(enable_h2 = enabled)
 
-// Builds an OpenSSL 3 SSL_CTX and returns library-agnostic `config::TlsHooks`
+// Builds a `std/tls` OpenSSL 3 ServerCtx and returns library-agnostic `config::TlsHooks`
 // suitable for `edvin::with_tls_hooks` or `tls::with_tls`.
 tls_hooks_from_config: TlsConfig => < config::TlsHooks | String >
 tls_hooks_from_config = cfg =>
-   meth = TLS_server_method! | m => m | --| <- "OpenSSL TLS_server_method() failed" +>
-   ctx = SSL_CTX_new(meth) | c => c | --| <- "OpenSSL SSL_CTX_new() failed" +>
-   // Enforce TLS 1.2+ minimum protocol version.
-   SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MIN_PROTO_VERSION, TLS1_2_VERSION, <-->)
-   Int(SSL_CTX_use_certificate_chain_file(ctx, cfg.cert_path)) != 1
-      |
-         SSL_CTX_free(ctx)
-         --| <- "Failed to load TLS certificate chain: ${cfg.cert_path}" +>
-   Int(SSL_CTX_use_PrivateKey_file(ctx, cfg.key_path, SSL_FILETYPE_PEM)) != 1
-      |
-         SSL_CTX_free(ctx)
-         --| <- "Failed to load TLS private key: ${cfg.key_path}" +>
-   Int(SSL_CTX_check_private_key(ctx)) != 1
-      |
-         SSL_CTX_free(ctx)
-         --| <- "TLS private key does not match certificate" +>
+   sc = tls::server_ctx(cfg.cert_path, cfg.key_path)--!
 
-   new_fn = !=>
-      ssl = SSL_new(ctx) | s => s | --| <- "SSL_new() failed" +>
-      bio_m = BIO_s_mem!
-         | m => m
-         |
-            SSL_free(ssl)
-            --| <- "BIO_s_mem() failed" +>
-      rbio = BIO_new(bio_m)
-         | b => b
-         |
-            SSL_free(ssl)
-            --| <- "BIO_new(rbio) failed" +>
-      wbio = BIO_new(bio_m)
-         | b => b
-         |
-            SSL_free(ssl)
-            --| <- "BIO_new(wbio) failed" +>
-      SSL_set_bio(ssl, rbio, wbio)
-      SSL_set_accept_state(ssl)
-      // Allocate 24-byte session box on C heap so it outlives per-request arenas.
-      raw = libc::malloc(24)
-      raw
-         | box_addr =>
-            @[box_addr] = ssl
-            @[box_addr + 8] = rbio
-            @[box_addr + 16] = wbio
-            <+ box_addr ->
-         |
-            SSL_free(ssl)
-            <- "Failed to allocate TLS session handle" +>
-
-   free_fn = box_addr =>
-      ssl = @[box_addr Addr]
-      SSL_free(ssl)
-      libc::free(box_addr)
-
+   new_fn = !=> tls::server_session_new(sc)
+   free_fn = box_addr => tls::session_free(box_addr)
    feed_fn = box_addr, raw_in, raw_len, plain_out, net_out =>
-      ssl = @[box_addr Addr]
-      rbio = @[box_addr + 8 Addr]
-      wbio = @[box_addr + 16 Addr]
-      raw_len > 0
-         |
-            wrc = Int(BIO_write(rbio, raw_in, i32(raw_len)))
-            wrc !> 0 | --| -1
-      Int(SSL_is_init_finished(ssl)) == 0
-         |
-            hrc = SSL_do_handshake(ssl)
-            drain_wbio(wbio, net_out)
-            Int(hrc) != 1
-               |
-                  err = Int(SSL_get_error(ssl, hrc))
-                  (err [SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE])
-                     | --| 0
-                     | --| -1
-      // Handshake complete: drain any decrypted application bytes.
-      tmp = mem::zero_buf(4096)
-      0.. @
-         rrc = SSL_read(ssl, &tmp, 4096i32)
-         n = Int(rrc)
-         n > 0
-            | plain_out += tmp(0..n)
-            |
-               drain_wbio(wbio, net_out)
-               err = Int(SSL_get_error(ssl, rrc))
-               (err [SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE]) | -->
-               err == SSL_ERROR_ZERO_RETURN | --| -1
-               --| -1
-      drain_wbio(wbio, net_out)
-      1
-
+      tls::session_feed(box_addr, raw_in, raw_len, plain_out, net_out)
    enc_fn: (Addr, Addr, Int, Builder => Int)
    enc_fn = box_addr, plain_in, plain_len, net_out =>
-      plain_len !> 0 | --| 0
-      ssl = @[box_addr Addr]
-      wbio = @[box_addr + 16 Addr]
-      pos' = 0
-      0.. @
-         pos' !< plain_len | -->
-         wrc = SSL_write(ssl, plain_in + pos', i32(plain_len - pos'))
-         n = Int(wrc)
-         n > 0
-            |
-               pos' = pos' + n
-               drain_wbio(wbio, net_out)
-            |
-               drain_wbio(wbio, net_out)
-               err = Int(SSL_get_error(ssl, wrc))
-               !(err [SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE]) | --| -1
-               -->
-      0
-
-   alpn_fn = box_addr =>
-      ssl = @[box_addr Addr]
-      data_ptr = 0
-      len_v = 0u32
-      SSL_get0_alpn_selected(ssl, &data_ptr, &len_v)
-      n = Int(len_v)
-      (data_ptr == 0 || n !> 0) | --| ""
-      buf = mem::zero_buf(n)
-      libc::memcpy(&buf, Addr(data_ptr), n)
-      +buf
-
-   shut_fn = box_addr, net_out =>
-      ssl = @[box_addr Addr]
-      wbio = @[box_addr + 16 Addr]
-      SSL_shutdown(ssl)
-      drain_wbio(wbio, net_out)
+      tls::session_encrypt(box_addr, plain_in, plain_len, net_out)
+   alpn_fn = box_addr => tls::session_alpn(box_addr)
+   shut_fn = box_addr, net_out => tls::session_shutdown(box_addr, net_out)
 
    <+ (
       handshake_timeout_sec = cfg.handshake_timeout_sec,
