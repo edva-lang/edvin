@@ -270,6 +270,36 @@ sites =
         mode = fast
 ```
 
+#### Virtual Hosts (Multi-Site `edvin.ccl`)
+
+Declare multiple hostnames under `sites =` to serve independent document roots and route tables from a single Edvin instance (evaluated in order; place specific hosts before `*`):
+
+```ccl
+sites =
+  edva.dev =
+    root = /srv/edva-site/public
+    routes =
+      health =
+        method = GET
+        path = /health
+        handler = app::health
+        mode = fast
+
+  api.edva.dev =
+    root =
+    routes =
+      notes =
+        method = GET
+        path = /v1/notes
+        handler = api::list_notes
+        mode = fast
+
+  * =
+    root = /srv/default/public
+```
+
+See [DEPLOYMENT.md](DEPLOYMENT.md) for the full programmatic `config::parse_config` + `process_workers::run` example, direct TLS, HTTP/2, and portable I/O backends.
+
 For full details on all options, thresholds, timeouts, and route configuration, see the [Configuration Guide](CONFIGURATION.md).
 
 ## Deployment
