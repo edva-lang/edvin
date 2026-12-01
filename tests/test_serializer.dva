@@ -22,7 +22,7 @@ main = !=>
    assert(contains_str(s1, "HTTP/1.1 200 OK\r\n"), "200 status line")
    assert(contains_str(s1, "Content-Type: text/plain\r\n"), "content-type header")
    assert(contains_str(s1, "Content-Length: 13\r\n"), "content-length header")
-   assert(contains_str(s1, "Server: Edvin/0.2.0\r\n"), "server header")
+   assert(contains_str(s1, "Server: Edvin/1.0.0\r\n"), "server header")
    assert(contains_str(s1, "\r\n\r\nHello, world!"), "response body")
 
    // 2. HEAD request: includes Content-Length, omits body

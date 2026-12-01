@@ -1,6 +1,6 @@
 name = edvin
-version = 0.2.0
-edva = 1.6.2
+version = 1.0.0
+edva = 1.6.4
 
 dependencies =
   db =

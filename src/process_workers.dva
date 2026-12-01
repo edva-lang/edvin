@@ -43,7 +43,7 @@ install_signals = !=>
 
 announce: config::Config, Int => ()
 announce = cfg, count =>
-   log::info $ "edvin 0.2.0 listening on http://" +
+   log::info $ "edvin 1.0.0 listening on http://" +
       cfg.listen.address + ":" + str::from_int(cfg.listen.port) +
       " (" + str::from_int(count) + " worker process" + (count == 1 | "" | "es") + ")"
 

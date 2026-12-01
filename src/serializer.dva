@@ -57,7 +57,7 @@ serialize_into = res, head_opt, out =>
       has_server' = has_server' || str_eq_ci(h.name, "server")
       has_conn' = has_conn' || str_eq_ci(h.name, "connection")
 
-   !has_server' | out += "Server: Edvin/0.2.0\r\n"
+   !has_server' | out += "Server: Edvin/1.0.0\r\n"
 
    !has_conn'
       |

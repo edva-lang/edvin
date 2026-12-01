@@ -14,7 +14,7 @@
 #use sys
 #use ./scaffold
 
-EDVIN_CLI_VERSION = "0.2.0"
+EDVIN_CLI_VERSION = "1.0.0"
 
 find_edva_bin: () => String
 find_edva_bin = !=>

@@ -195,7 +195,7 @@ main = !=>
    // Client reads response
    res1 = client_read_str(cfd)
    assert(str_starts_with(res1, "HTTP/1.1 200 OK\r\n"), "200 OK response")
-   assert(str_contains(res1, "Server: Edvin/0.2.0\r\n"), "Server header present")
+   assert(str_contains(res1, "Server: Edvin/1.0.0\r\n"), "Server header present")
    assert(str_contains(res1, "Content-Length: 13\r\n"), "Content-Length header present")
    assert(str_ends_with(res1, "\r\n\r\nHello, world!"), "Response body matches")
 

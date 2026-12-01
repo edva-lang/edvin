@@ -118,7 +118,7 @@ main = !=>
    opts = cli::Opts(
       cli::opt("s:serve", <->, "Run continuously on http://127.0.0.1:8080")
    )
-   p = cli::parse(opts, "Edvin RFC 6455 WebSocket + std/kv + std/img demo", "0.2.0")
+   p = cli::parse(opts, "Edvin RFC 6455 WebSocket + std/kv + std/img demo", "1.0.0")
    cli::flag(p, "serve")
       |
          a = edvin::app("127.0.0.1", 8080)
