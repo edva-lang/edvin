@@ -45,6 +45,81 @@ app = edvin::app("0.0.0.0", 8443)
 - **Over TLS (`h2`)**, connections negotiating ALPN `"h2"` route directly into `step_h2`.
 - Streams are bounded by `MAX_CONCURRENT_STREAMS` (excess streams are rejected with `RST_STREAM(REFUSED_STREAM)`) and enforce connection/stream flow-control windows (`FLOW_CONTROL_ERROR` on overflow, automatic `WINDOW_UPDATE` replenishment).
 
+### 4. Virtual Hosts (Multi-Site `Host` Routing)
+
+Edvin supports name-based virtual hosting via the `sites` section in `edvin.ccl`. Each site key is matched against the incoming HTTP `Host` header (with any `:port` suffix stripped). Sites are evaluated in declaration order; put specific hostnames before a wildcard `*` fallback:
+
+```ccl
+listen =
+  address = 0.0.0.0
+  port = 8080
+
+limits =
+  max_connections = 4096
+  keep_alive_idle_timeout = 30
+
+sites =
+  edva.dev =
+    root = /srv/edva-site/public
+    routes =
+      health =
+        method = GET
+        path = /health
+        handler = app::health
+        mode = fast
+
+  api.edva.dev =
+    root =
+    routes =
+      list_notes =
+        method = GET
+        path = /v1/notes
+        handler = api::list_notes
+        mode = fast
+      create_note =
+        method = POST
+        path = /v1/notes
+        handler = api::create_note
+        mode = blocking
+
+  * =
+    root = /srv/default/public
+```
+
+Loading and serving a multi-site `edvin.ccl` programmatically:
+
+```edva
+#use fs
+#use io
+#use sys
+#use @edvin/config
+#use @edvin/handler
+#use @edvin/process_workers
+
+src = fs::read_to_string("edvin.ccl") |_| ""
+cfg = config::parse_config(src)
+   | c => c
+   | err =>
+      io::err("Invalid edvin.ccl: ${err}")
+      sys::exit(1)
+
+reg = handler::registry_new!
+handler::register_fast(reg, "app::health", health_h)
+handler::register_fast(reg, "api::list_notes", list_notes_h)
+handler::register_blocking(reg, "api::create_note", create_note_h)
+
+config::validate_with_registry(cfg, reg) !| err =>
+   io::err("Route validation failed: ${err}")
+   sys::exit(1)
+
+sys::exit(process_workers::run(cfg, reg, 4))
+```
+
+**Matching rules & TLS notes:**
+- If only one site is configured, `Host` parsing is skipped as a zero-overhead fast path.
+- With multiple sites, `Host: api.edva.dev:8080` normalizes to `api.edva.dev`, matches `s.host == bare_host` or `s.host == "*"`, and falls back to the first declared site if no wildcard is present.
+- When serving multiple virtual hosts over direct TLS (`@edvin/tls`), use a multi-domain SAN or wildcard certificate (e.g. `edva.dev` + `*.edva.dev`), or terminate per-domain TLS at a reverse proxy.
+
 ---
 
 ## Verification Matrix
